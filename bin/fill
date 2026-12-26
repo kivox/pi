@@ -33,7 +33,8 @@ const free = seats.filter((s) => surplus(s) > 0).sort((a, b) => surplus(b) - sur
 
 const stateFile = join(STATE, "fill.json");
 const last = readJson(stateFile, {});
-const worker = "Read ~/src/kivox/skills/vendor/pstack/skills/poteto-mode/worker.md before anything else.";
+// A standard first line for seat briefs; configurable because the path is installation-specific.
+const worker = process.env.ORCH_WORKER_BRIEF ?? "Read ~/src/kivox/skills/vendor/pstack/skills/poteto-mode/worker.md before anything else.";
 const board = openBoard({ me: "hq" });
 const cards = board
   .cards({})
