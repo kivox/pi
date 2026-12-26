@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ChannelType, PermissionFlagsBits as P } from "discord.js";
 import { HOME, readJson, STATE } from "../lib/home.mjs";
+import { redact } from "./core.mjs";
 
 export function projectNames() {
   const { orchestrators } = JSON.parse(readFileSync(join(HOME, "projects.json"), "utf8"));
@@ -90,7 +91,7 @@ export async function syncCards(g, projects, s, save, { cards, events, end }) {
     if (!parent) return;
     let t = threads[c.id] && (await lookup(threads[c.id]));
     const suffix = ` (${c.project})`;
-    const name = `#${c.id} ${c.title}`.slice(0, 100 - suffix.length) + suffix;
+    const name = redact(`#${c.id} ${c.title}`.slice(0, 100 - suffix.length) + suffix);
     if (!t) {
       t = await parent.threads.create({ name, type: ChannelType.PublicThread });
       threads[c.id] = t.id;
@@ -102,7 +103,7 @@ export async function syncCards(g, projects, s, save, { cards, events, end }) {
   for (const e of events) {
     if (threads[e.id] || e.text === "taken" || / -> doing\b/.test(e.text)) {
       const t = await thread(e);
-      if (t) await t.send(`${e.who} · ${e.text}`.slice(0, 1990));
+      if (t) await t.send(redact(`${e.who} · ${e.text}`.slice(0, 1990)));
     }
     s.cursor = e.seq;
     save();
@@ -110,7 +111,7 @@ export async function syncCards(g, projects, s, save, { cards, events, end }) {
   for (const c of cards)
     if (c.col === "doing" && !threads[c.id]) {
       const t = await thread(c);
-      if (t) await t.send(`Doing · ${c.title}`);
+      if (t) await t.send(redact(`Doing · ${c.title}`));
     }
   const open = new Set(cards.map((c) => String(c.id)));
   for (const [id, tid] of Object.entries(threads)) {
@@ -138,7 +139,7 @@ export function renderBoard(status, seats, estate, cards, down) {
     `**Services** ${down == null ? "watch unavailable" : `${Object.keys(down).length} down`} · ${(estate || "estate unavailable").slice(0, 440)}`,
     `**Cards** ${count("doing")} doing, ${count("ready")} ready, ${urgent.length} urgent`,
     urgent
-      .map((c) => `#${c.id} ${c.title} (${c.project})`)
+      .map((c) => redact(`#${c.id} ${c.title} (${c.project})`))
       .join("\n")
       .slice(0, 550),
   ]
@@ -165,7 +166,7 @@ export async function refresh(core, layout, g, s, save) {
     const up = core.isUp(n);
     status[n] = up?.busy ? "busy" : up ? "up" : "off";
     const card = data.cards.find((x) => x.project === n && x.col === "doing");
-    const topic = `${n} · ${status[n]} · ${card ? `#${card.id} ${card.title}` : "no active card"} · !help`;
+    const topic = redact(`${n} · ${status[n]} · ${card ? `#${card.id} ${card.title}` : "no active card"} · !help`);
     if (c.topic !== topic && Date.now() - (s.topics?.[n] ?? 0) > 310000) {
       try {
         await c.setTopic(topic);

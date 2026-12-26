@@ -139,11 +139,13 @@ export function create(core, o) {
     async say(agent, text, { replyTo, files, loud, route } = {}) {
       const target = rooms[route ?? (loud ? "COMMAND/alerts" : "")];
       if (target) text = `**${agent}** · ${text}`;
+      // A reply here answers the owner (only owners may write in these channels), so it pings like a routed say.
+      const needsOwner = !!target || !!loud || !!replyTo;
       try {
-        return await send(agent, text, { target, replyTo, files, needsOwner: !!target || !!loud });
+        return await send(agent, text, { target, replyTo, files, needsOwner });
       } catch (e) {
         if (!files?.length) throw e;
-        return send(agent, `${text}\n[files not attached here: ${e.message}]`, { target, replyTo, needsOwner: !!target || !!loud });
+        return send(agent, `${text}\n[files not attached here: ${e.message}]`, { target, replyTo, needsOwner });
       }
     },
     async ask(q) {

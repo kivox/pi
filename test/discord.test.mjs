@@ -88,6 +88,26 @@ test("Discord card events reuse one thread through completion", async () => {
   assert.equal(t.archived, true);
   assert.equal(s.cursor, 3);
 });
+
+test("a secret in a card title or note never reaches Discord", async () => {
+  const sent = [];
+  const s = { cursor: 0, threads: {} };
+  const t = {
+    id: "thread",
+    send: (x) => sent.push(x),
+    setArchived: () => {},
+  };
+  const g = { channels: { fetch: () => t } };
+  const names = [];
+  const projects = { app: { threads: { create: ({ name }) => (names.push(name), t) } } };
+  const card = { id: 8, title: "rotate key sk-abcdefghijklmnopqrstuv", project: "app", col: "doing" };
+  const tick = (seq, text, cards) => syncCards(g, projects, s, save, { events: [{ ...card, who: "app", seq, text }], cards, end: seq });
+  await tick(1, "taken", [card]);
+  await tick(2, "used token sk-abcdefghijklmnopqrstuv in a note", [card]);
+  assert.match(names[0], /\[hidden\]/);
+  assert.ok(!names[0].includes("sk-abcdefghijklmnopqrstuv"));
+  for (const m of sent) assert.ok(!m.includes("sk-abcdefghijklmnopqrstuv"), m);
+});
 test("Discord board fixture and durable single message", async () => {
   const result = renderBoard(
     { app: "busy", hq: "up" },
