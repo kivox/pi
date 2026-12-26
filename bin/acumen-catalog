@@ -1,0 +1,28 @@
+#!/usr/bin/env node
+// acumen-catalog - print what the Acumen gateway serves right now. The thin live reader for routers;
+// ranking lives elsewhere (suite's intel). No default credentials here: pass them or their env vars.
+//   acumen-catalog --base URL --key-file F [--json]            the live model catalogue
+//   acumen-catalog --base URL --key-file F --offers MODEL      one model's live offers
+//   ACUMEN_BASE=https://... ACUMEN_KEY_FILE=~/.config/... acumen-catalog
+import { offers, models } from "../lib/acumen-catalog.mjs";
+
+const a = process.argv.slice(2);
+const flag = (k) => {
+  const i = a.indexOf(k);
+  return i >= 0 ? a[i + 1] : undefined;
+};
+const wantOffers = a.includes("--offers") ? flag("--offers") : undefined;
+const base = flag("--base") ?? process.env.ACUMEN_BASE;
+const keyFile = flag("--key-file") ?? process.env.ACUMEN_KEY_FILE;
+try {
+  const data = wantOffers ? await offers(wantOffers, { base, keyFile }) : await models({ base, keyFile });
+  const rows = wantOffers ? data?.offers ?? data : data?.items ?? data;
+  if (a.includes("--json")) console.log(JSON.stringify(rows, null, 1));
+  else if (Array.isArray(rows)) {
+    for (const r of rows)
+      console.log(wantOffers ? `${r.provider_id ?? r.vendor_model ?? "?"} · ${r.class ?? "?"} · in:${r.price_in ?? "?"} out:${r.price_out ?? "?"}` : `${r.id} · ${r.providers?.length ?? 0} providers · ${r.context_length ?? "?"} ctx`);
+  } else console.log(JSON.stringify(rows, null, 1));
+} catch (e) {
+  console.error(`acumen-catalog: ${e.message}`);
+  process.exit(1);
+}
