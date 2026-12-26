@@ -5,5 +5,6 @@ Description=Orchestra: read account quotas and start queued work when a window r
 Type=oneshot
 Environment=PATH={{PATH}} TMPDIR=%h/.cache/orchestra/tmp
 ExecStart={{PACKAGE}}/bin/avail refresh
+ExecStartPost=-{{PACKAGE}}/bin/estate
 TimeoutStartSec=400
 Nice=10

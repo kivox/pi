@@ -256,7 +256,16 @@ export function createCore() {
 
   // ---------- work rounds ----------
   const roundText = () => {
-    for (const f of [join(HOME, "round.md"), join(PACKAGE, "daemon/round.md")]) if (fs.existsSync(f)) return fs.readFileSync(f, "utf8").trim();
+    for (const f of [join(HOME, "round.md"), join(PACKAGE, "daemon/round.md")]) if (fs.existsSync(f)) return [fs.readFileSync(f, "utf8").trim(), estate()].filter(Boolean).join("\n\n");
+  };
+  // What is free right now, from "estate"; left out when it has gone stale.
+  const estate = () => {
+    try {
+      const f = join(STATE, "estate.txt");
+      return Date.now() - fs.statSync(f).mtimeMs < 30 * 60_000 ? fs.readFileSync(f, "utf8").trim() : "";
+    } catch {
+      return "";
+    }
   };
   async function rounds() {
     const P = projects();
