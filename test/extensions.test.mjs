@@ -20,7 +20,9 @@ function fakePi() {
   const on = {};
   let level = "medium";
   return {
-    on: (e, f) => ((on[e] ??= []).push(f), undefined),
+    on: (e, f) => {
+      (on[e] ??= []).push(f);
+    },
     registerCommand() {},
     registerVirtualModel(m) {
       this.models = { ...this.models, [m.id]: m };

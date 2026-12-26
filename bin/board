@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // board - one kanban board for all orchestrators. Columns: inbox, ready, doing, review, blocked, done.
 //   board [NAME|all]                     show the board (your own by default)
-//   board add "title" [--for NAME] [--why T] [--prio 1-3] [--after ID,ID] [--ready]   without --ready it waits in inbox for its owner to sort
-//   board take [ID]                      claim a card (or your best ready one). One winner, 3 h lease, renewed by note
+//   board add "title" [--kind code|docs|research] [--for NAME] [--why T] [--prio 1-3] [--after ID,ID] [--ready]   without --ready it waits in inbox for its owner to sort
+//   board take [ID] [--family VENDOR]   ORCH_FAMILY by default; claim a card (or your best ready one). One winner, 3 h lease, renewed by note
 //   board note ID "text"                 progress        board move ID ready|review|blocked|inbox ["why"]
-//   board done ID "what was proven, and how"             board drop ID "why"        board show ID        board json
+//   board receipt ID -- command args...    or board receipt ID --exit N --output TEXT
+//   board review ID --family VENDOR --verdict pass|fail --text NOTE
+//   board done ID "what was proven, and how" [--artifact PATH]             board drop ID "why"        board show ID        board json
 // Finishing a card frees the cards that waited for it, and tells whoever asked for it.
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { ago, line, openBoard, render } from "../lib/board.mjs";
 import { names } from "../lib/home.mjs";
@@ -13,9 +16,11 @@ import { names } from "../lib/home.mjs";
 const [cmd = "", ...argv] = process.argv.slice(2);
 const o = {};
 const a = [];
+let command;
 for (let i = 0; i < argv.length; i++) {
-  const k = /^--(for|why|prio|after)$/.exec(argv[i]);
-  if (k) o[k[1]] = argv[++i];
+  if (argv[i] === "--") { command = argv.slice(i+1); break; }
+  const k = /^--(for|why|prio|after|family|kind|verdict|text|artifact|exit|output)$/.exec(argv[i]);
+  if (k) { if (++i === argv.length) { console.error("board: missing value for "+k[0]); process.exit(1); } o[k[1]] = argv[i]; }
   else if (argv[i] === "--ready") o.ready = true;
   else a.push(argv[i]);
 }
@@ -24,12 +29,21 @@ try {
   const print = (c) => console.log(line({ ...c, waits: b.waits(c) }, true));
   switch (cmd) {
     case "add": {
-      const { card, isNew } = b.add({ title: a[0], why: o.why, project: o.for, prio: o.prio, after: (o.after ?? "").split(",").filter(Boolean), ready: o.ready });
+      const { card, isNew } = b.add({ kind: o.kind, title: a[0], why: o.why, project: o.for, prio: o.prio, after: (o.after ?? "").split(",").filter(Boolean), ready: o.ready });
       console.log(`#${card.id}${isNew ? "" : " exists already"}`);
       break;
     }
     case "take": {
-      const c = b.take(a[0]);
+      let c;
+      try {
+        c = b.take(a[0], o.family);
+      } catch (e) {
+        // Recovery: the live claimant re-taking with --family adopts the family
+        // mid-attempt instead of failing on "is doing".
+        const held = o.family && a[0] && /is doing/.test(e?.message ?? "") && b.get(a[0])?.claim === b.me;
+        if (!held) throw e;
+        c = b.retake(a[0], o.family);
+      }
       if (!c) console.log("nothing is ready");
       else {
         console.log(`#${c.id} ${c.title}${c.why ? `\nWhy: ${c.why}` : ""}`);
@@ -37,9 +51,27 @@ try {
       }
       break;
     }
+    case "review": b.review(a[0], o); break;
+    case "receipt": {
+      const c = b.get(a[0]);
+      let exit, output;
+      if (command?.length) {
+        const r = spawnSync(command[0], command.slice(1), { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+        exit = r.error ? 1 : r.status ?? 1;
+        output = (r.stdout ?? "") + (r.stderr ?? "") + (r.error?.message ?? "");
+      } else {
+        if (command || !/^\d+$/.test(o.exit)) throw new Error("receipt ID -- command ... or --exit N --output TEXT");
+        exit = Number(o.exit);
+        output = o.output;
+      }
+      b.receipt(c.id, { attempt: c.attempt, command: command ? JSON.stringify(command) : "recorded", exit, output });
+      console.log(`#${c.id} receipt exit ${exit}`);
+      process.exitCode = exit;
+      break;
+    }
     case "note": b.note(a[0], a[1]); break;
     case "move": print(b.move(a[0], a[1], a[2])); break;
-    case "done": print(b.done(a[0], a[1])); break;
+    case "done": print(b.done(a[0], a[1], o.artifact)); break;
     case "drop": b.drop(a[0], a[1]); break;
     case "show": {
       const c = b.get(a[0]);
@@ -52,7 +84,7 @@ try {
     default: {
       const who = cmd || (b.me === "owner" ? "all" : b.me);
       if (who !== "all" && !names().includes(who)) {
-        console.error(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1, 9).map((l) => l.slice(3)).join("\n"));
+        console.error(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1, 11).map((l) => l.slice(3)).join("\n"));
         process.exit(2);
       }
       console.log(render(b.cards({ project: who === "all" ? undefined : who, days: 2 }), who === "all"));

@@ -35,6 +35,9 @@ test("a card waits for the cards it depends on, and is announced when they finis
   assert.throws(() => fleet.take(second.id), /waits for #1/);
   assert.equal(fleet.take(), undefined);
   assert.throws(() => a.done(first.id, "ok"), /what was proven/);
+  a.take(first.id, "openai");
+  a.receipt(first.id, { command: "test", exit: 0, output: "12 passed" });
+  a.review(first.id, { family: "google", verdict: "pass", text: "verified" });
   a.done(first.id, "ran the test, 12 passed");
   assert.match(sent.at(-1)[1], /#2 "Second" can start/);
   assert.equal(fleet.take().id, second.id);

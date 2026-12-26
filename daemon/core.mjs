@@ -3,7 +3,9 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { join } from "node:path";
+import { openBoard } from "../lib/board.mjs";
 import { config, ensure, HOME, names, PACKAGE, projects, readJson, STATE, secret, sendable, toInbox, writeJson } from "../lib/home.mjs";
+import { redact } from "../lib/redact.mjs";
 
 export const log = (...a) => console.log(...a);
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -23,13 +25,7 @@ const sh = (cmd, args, timeout = 90_000) =>
   new Promise((ok) => execFile(cmd, args, { timeout, maxBuffer: 4e6 }, (e, out, err) => ok({ ok: !e, text: String(out || err || e?.message || "").trim() })));
 const bin = (name) => join(PACKAGE, "bin", name);
 
-const SECRETS = [
-  [/\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA|AIza|glpat-)[\w-]{16,}/g, "[hidden]"],
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[^\n]*|$)/g, "[hidden]"],
-  [/\b\d{8,10}:[\w-]{35}\b/g, "[hidden]"],
-  [/\b((?:postgres(?:ql)?|redis|mysql|mongodb(?:\+srv)?|amqps?):\/\/[^:\s/]*:)[^@\s]+@/g, "$1[hidden]@"],
-];
-export const redact = (t) => SECRETS.reduce((s, [r, x]) => s.replace(r, x), String(t ?? ""));
+export { redact };
 
 /** "ROUND: more | wait N | done" on the last line of a work round. Returns the text without it and the minutes to wait. */
 export function readRound(text) {
@@ -250,6 +246,14 @@ export function createCore() {
     }
     if (!sent && error) throw error;
   }
+  function withBoard(me, run) {
+    const board = openBoard({ me });
+    try {
+      return run(board);
+    } finally {
+      board.close();
+    }
+  }
   async function turn(o) {
     const round = o.loop ? readRound(o.text) : { text: o.text };
     for (const r of (o.routes ?? []).slice(o.delivered ?? 0)) {
@@ -259,6 +263,7 @@ export function createCore() {
     }
     if (!o.loop) return;
     const b = (loop.by[o.agent] ??= {});
+    withBoard(o.agent, (board) => board.roundResult(round.text, o.failed, b.running));
     b.fails = o.failed ? (b.fails ?? 0) + 1 : 0;
     const minutes = o.failed ? Math.min(360, 15 * 2 ** (b.fails - 1)) : round.minutes;
     Object.assign(b, { next: Date.now() + minutes * 60_000, running: 0 });
@@ -328,9 +333,11 @@ export function createCore() {
   }
 
   // ---------- work rounds ----------
-  const roundText = () => {
+  const roundText = (me) => {
+    const last = withBoard(me, (board) => board.feedback());
+    const feedback = last ? `Previous VERIFY failure for #${last.card} (command output):\n${last.summary}` : "";
     for (const f of [join(HOME, "round.md"), join(PACKAGE, "daemon/round.md")])
-      if (fs.existsSync(f)) return [fs.readFileSync(f, "utf8").trim(), estate()].filter(Boolean).join("\n\n");
+      if (fs.existsSync(f)) return [fs.readFileSync(f, "utf8").trim(), estate(), feedback].filter(Boolean).join("\n\n");
   };
   // What is free right now, from "estate"; left out when it has gone stale.
   const estate = () => {
@@ -401,7 +408,7 @@ export function createCore() {
     saveLoop();
     log("round", due, b.count);
     try {
-      await deliver(due, "loop", roundText());
+      await deliver(due, "loop", roundText(due));
     } catch (e) {
       log("round", due, e.message);
       Object.assign(b, { running: 0, next: now + 15 * 60_000 });

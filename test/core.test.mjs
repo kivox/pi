@@ -53,7 +53,10 @@ test("questions, approvals and routing through channels", async () => {
     name,
     quiet,
     say: async (agent, text, o) => seen.push([name, agent, text, o?.replyTo]),
-    ask: async (q) => (seen.push([name, "ask", q.question]), `m-${name}`),
+    ask: async (q) => {
+      seen.push([name, "ask", q.question]);
+      return `m-${name}`;
+    },
   });
   const core = createCore();
   core.addChannel(channel("phone", true));

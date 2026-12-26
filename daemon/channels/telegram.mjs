@@ -127,7 +127,7 @@ export function create(core, o) {
         q.options.length ? { reply_markup: { inline_keyboard: q.options.map((x, i) => [{ text: x.slice(0, 60), callback_data: `q:${q.id}:${i}` }]) } } : {},
       ),
     settle: (q, ref, said) =>
-      call("editMessageText", { chat_id: chatId, message_id: ref, text: `[${q.agent}] ${q.question}`.slice(0, 3800) + `\n\nYour answer: ${said}` }),
+      call("editMessageText", { chat_id: chatId, message_id: ref, text: `${`[${q.agent}] ${q.question}`.slice(0, 3800)}\n\nYour answer: ${said}` }),
     async start() {
       const menu = [...core.commands(), { name: "help", about: "How this works" }, ...core.names().map((n) => ({ name: n, about: `Message ${n}` }))];
       await call("setMyCommands", {
