@@ -119,7 +119,7 @@ function classify(id, r) {
 
 // ---------- runners ----------
 const CLEAN = ["PI_INTERCOM_STABLE_ID", "PI_INTERCOM_SESSION_ID", "ORCH_NAME", "PI_CODING_AGENT_DIR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CONFIG_DIR"];
-function childEnv() { const e = { ...process.env, RTK_DISABLED: process.env.RTK_DISABLED ?? "", SEAT_DEPTH: String(+(process.env.SEAT_DEPTH ?? 0) + 1) }; for (const k of CLEAN) delete e[k]; if (!e.RTK_DISABLED) delete e.RTK_DISABLED; return e; }
+function childEnv() { const e = { ...process.env, RTK_DISABLED: process.env.RTK_DISABLED ?? "", SEAT_DEPTH: String(+(process.env.SEAT_DEPTH ?? 0) + 1) }; for (const k of CLEAN) delete e[k]; e.PATH = `${resolve(SELF, "../../shims")}:${e.PATH}`; if (!e.RTK_DISABLED) delete e.RTK_DISABLED; return e; }
 async function killTree(p) {
   const hit = (sig) => { try { process.kill(-p.pid, sig); return true; } catch { return false; } };
   hit("SIGTERM"); for (let i = 0; i < 50 && hit(0); i++) await sleep(100);

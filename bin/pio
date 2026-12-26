@@ -15,7 +15,7 @@ is_up() { online | grep -qx -- "$1"; }
 launch() { # NAME [pi args]: runs pi in the foreground as that orchestrator
   local n=$1; shift; known "$n"; cd "$R/$n"
   while IFS='=' read -r k v; do [ -n "$k" ] && export "$k=$v"; done < <(jq -r --arg n "$n" '.orchestrators[$n].env // {} | to_entries[] | "\(.key)=\(.value)"' "$R/projects.json")
-  export ORCH_NAME=$n ORCH_AGENT=$n OPENVIKING_PEER_ID=$n TMPDIR="$HOME/.cache/orchestra/tmp"; mkdir -p "$TMPDIR" "$S/up"; echo $$ > "$S/up/$n"  # pi replaces this shell, so the pid stays right
+  export ORCH_NAME=$n ORCH_AGENT=$n OPENVIKING_PEER_ID=$n TMPDIR="$HOME/.cache/orchestra/tmp"; mkdir -p "$TMPDIR" "$S/up"; export PATH="${PIO%/bin/pio}/shims:$PATH"; echo $$ > "$S/up/$n"  # pi replaces this shell, so the pid stays right
   if [ $# -eq 0 ] && compgen -G "$HOME/.pi/agent/sessions/$(printf -- '--%s--' "$(pwd | sed 's#^/##; s#/#-#g')")/*.jsonl" >/dev/null; then exec pi --continue; fi
   exec pi "$@"
 }
