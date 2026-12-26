@@ -86,3 +86,16 @@ test("failed backups keep the previous three days", (t) => {
   assert.throws(() => run(`${root}bin/wip-save`, join(dir, "src")));
   assert.equal(readdirSync(join(dir, "backup")).length, 4);
 });
+
+test("an orchestrator is up only when its own live record says so", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "pio-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, "state/live"), { recursive: true });
+  writeFileSync(join(home, "projects.json"), '{"orchestrators":{"a":{},"b":{},"c":{}}}');
+  const live = (n, v) => writeFileSync(join(home, `state/live/${n}.json`), JSON.stringify(v));
+  live("a", { up: true, pid: process.pid }); // alive, but not pi
+  live("b", { up: false, pid: 1 });
+  const script = `source <(sed -n '/^is_up()/p' "$1"); for n in a b c; do is_up $n && echo "up $n"; done; true`;
+  const out = execFileSync("bash", ["-c", script, "_", join(root, "bin/pio")], { env: { ...process.env, S: join(home, "state") }, encoding: "utf8" });
+  assert.equal(out, "");
+});

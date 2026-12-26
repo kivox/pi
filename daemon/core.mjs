@@ -64,7 +64,13 @@ export function createCore() {
       return null;
     }
   };
+  // Work rounds an orchestrator has not read yet say the same thing, so only the newest stays.
+  const dropUnreadRounds = (n) => {
+    const dir = join(STATE, "inbox", n);
+    for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) if (readJson(join(dir, f))?.from === "loop") fs.rmSync(join(dir, f), { force: true });
+  };
   async function deliver(n, from, text, route) {
+    if (from === "loop") dropUnreadRounds(n);
     toInbox(n, { from, text, route });
     if (isUp(n)) return;
     const r = await sh(bin("pio"), ["up", n]);
@@ -311,9 +317,18 @@ export function createCore() {
       }
     }
     for (const [n, b] of Object.entries(loop.by)) {
-      if (b.running && (now - b.running > 3 * 3600_000 || (now - b.running > 120_000 && !isUp(n)))) b.running = 0; // it stopped, or its answer was lost
+      if (b.running && now - b.running > 3 * 3600_000) b.running = 0; // its answer was lost
+      if (b.running && now - b.running > 120_000 && !isUp(n)) {
+        // It never started, or it stopped: the round does not count, and the next try waits longer each time.
+        b.fails = (b.fails ?? 0) + 1;
+        Object.assign(b, { running: 0, count: Math.max(0, b.count - 1), next: now + Math.min(360, 5 * 2 ** (b.fails - 1)) * 60_000 });
+        saveLoop();
+        log("round lost", n, `try ${b.fails}`);
+        if (b.fails === 3) await say(n, `${n} did not start for three work rounds. Look at its tab in herdr.`, { loud: true }).catch(() => {});
+        continue;
+      }
       // A card or message is waiting for one that sleeps: wake it now.
-      if ((b.next ?? 0) > now && !b.running && !isUp(n) && fs.existsSync(join(STATE, "inbox", n)) && fs.readdirSync(join(STATE, "inbox", n)).length)
+      if ((b.next ?? 0) > now && !b.running && !b.fails && !isUp(n) && fs.existsSync(join(STATE, "inbox", n)) && fs.readdirSync(join(STATE, "inbox", n)).length)
         b.next = now;
     }
     if (loop.paused || free < cfg.min_free_mb) return;

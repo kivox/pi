@@ -10,8 +10,11 @@ R="${ORCHESTRA_HOME:-$HOME/orchestra}"; S="${ORCH_STATE:-$HOME/.local/state/orch
 IC=(node "$HOME/.pi/agent/npm/node_modules/pi-intercom/cli.mjs")
 names() { jq -r '.orchestrators|keys_unsorted[]' "$R/projects.json"; }
 known() { if [ -f "$R/$1/AGENTS.md" ] && names | grep -qx -- "$1"; then return 0; fi; { echo "pio: no orchestrator '$1'. One of: $(names | tr '\n' ' ')" >&2; exit 2; }; }
-online() { "${IC[@]}" list --json 2>/dev/null | jq -r '.. | objects | select(.name? != null) | .name' 2>/dev/null | sort -u || true; }
-is_up() { online | grep -qx -- "$1"; }
+# Up means it has its identity and reads its inbox. A name that is merely online is not enough: herdr restores tabs with a plain "pi".
+is_up() { local p; p=$(jq -r 'select(.up)|.pid' "$S/live/$1.json" 2>/dev/null) && [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = pi ]; }
+clear_restored() { # NAME WORKSPACE: closes tabs of NAME that run without the identity
+  herdr pane list | jq -r --arg w "$2" --arg d "$R/$1" '.result.panes[]|select(.workspace_id==$w and .cwd==$d)|.pane_id' | while read -r pane; do herdr pane close "$pane" >/dev/null 2>&1 || true; done
+}
 launch() { # NAME [pi args]: runs pi in the foreground as that orchestrator
   local n=$1; shift; known "$n"; cd "$R/$n"
   while IFS='=' read -r k v; do [ -n "$k" ] && export "$k=$v"; done < <(jq -r --arg n "$n" '.orchestrators[$n].env // {} | to_entries[] | "\(.key)=\(.value)"' "$R/projects.json")
@@ -25,6 +28,8 @@ start() { # NAME: starts it in a herdr tab and waits until it can be messaged
   local free; free=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
   [ "$free" -ge 1500 ] || { echo "pio: only ${free} MB of memory free, not starting $n" >&2; return 1; }
   ws=$(herdr workspace list | jq -r --arg l "$WS" '.result.workspaces[]|select(.label==$l)|.workspace_id' | head -1)
+  [ -z "$ws" ] || clear_restored "$n" "$ws"
+  ws=$(herdr workspace list | jq -r --arg l "$WS" '.result.workspaces[]|select(.label==$l)|.workspace_id' | head -1)  # closing the last tab closes the workspace
   if [ -z "$ws" ]; then
     out=$(herdr workspace create --label "$WS" --cwd "$R/$n" --no-focus); herdr tab rename "$(jq -r .result.tab.tab_id <<<"$out")" "$n" >/dev/null
   else out=$(herdr tab create --workspace "$ws" --label "$n" --cwd "$R/$n" --no-focus); fi
@@ -41,7 +46,7 @@ case "${1:-hq}" in
   ask) n=${2:?name}; t=${3:?text}; start "$n" >&2; exec "${IC[@]}" ask --name "${PIO_FROM:-$(whoami)}" --to "$n" --text "$t" --timeout-ms 300000;;
   read) herdr pane read "$(herdr pane list | jq -r --arg n "${2:?name}" '.result.panes[]|select(.label==$n or .name==$n)|.pane_id' | head -1)" --source recent-unwrapped --lines "${3:-60}";;
   down) shift; for n in "$@"; do known "$n"; f="$S/up/$n"; p=$(cat "$f" 2>/dev/null || true); if [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = pi ]; then kill "$p"; echo "$n stopped"; else echo "$n is not running"; fi; done;;
-  status) up=$(online); for n in $(names); do grep -qx -- "$n" <<<"$up" && echo "up    $n" || echo "      $n"; done; "${PIO%/*}/avail" | head -1; "${PIO%/*}/seat" status | tail -1;;
+  status) for n in $(names); do is_up "$n" && echo "up    $n" || echo "      $n"; done; "${PIO%/*}/avail" | head -1; "${PIO%/*}/seat" status | tail -1;;
   -h|--help|help) sed -n '2,8p' "$0";;
   *) launch "$1";;
 esac
