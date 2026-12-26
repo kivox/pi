@@ -1,26 +1,42 @@
-import { basename } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 // Discord: one private channel per orchestrator, created on first start, visible to you and the bot only.
 // options: token_file, guild, owners (user ids) or owners_file (JSON with owner_ids), category (default "ORCHESTRA")
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, Client, GatewayIntentBits, PermissionFlagsBits } from "discord.js";
-import { attachment } from "../../lib/home.mjs";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, GatewayIntentBits } from "discord.js";
+import { attachment, STATE, writeJson } from "../../lib/home.mjs";
+import { commands, slash } from "../discord-commands.mjs";
+import { mention, projectNames, reconcile, refresh } from "../discord-layout.mjs";
 
 export function create(core, o) {
   const NAME = o.name ?? "discord";
   const owners = new Set((o.owners ?? JSON.parse(core.secret(o.owners_file)).owner_ids).map(String));
-  const channels = {};
+  let channels = Object.create(null),
+    rooms = {},
+    timer,
+    running = false,
+    registered = false;
+  const file = join(STATE, `discord-${o.guild}.json`);
+  const state = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  const save = () => writeJson(file, state);
+  const replies = new Map();
+
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
     allowedMentions: { parse: [] },
   });
 
-  async function send(agent, text, { extra = {}, replyTo, files = [] } = {}) {
-    const c = channels[agent] ?? channels[core.names()[0]];
+  // The owner mutes every channel except mentions: a message that needs them must ping them.
+  async function send(agent, text, { target, extra = {}, replyTo, files = [], needsOwner = false } = {}) {
+    const c = target ?? replies.get(replyTo) ?? channels[agent] ?? rooms["COMMAND/hq"];
     if (!c) throw new Error("discord is not connected");
+    const ping = needsOwner ? mention(owners) : undefined;
+    if (ping) text = `${ping.prefix} ${text}`;
     const parts = core.chunks(text, 1900);
     let m;
     for (const [i, t] of parts.entries()) {
       m = await c.send({
         content: t,
+        ...(ping ? { allowedMentions: ping.allowedMentions } : {}),
         ...(i === 0 && replyTo ? { reply: { messageReference: replyTo, failIfNotExists: false } } : {}),
         ...(i === parts.length - 1
           ? { ...extra, ...(files.length ? { files: files.map((path) => ({ attachment: attachment(path), name: basename(path) })) } : {}) }
@@ -31,27 +47,36 @@ export function create(core, o) {
     return m.id;
   }
   async function setup() {
-    const g = await client.guilds.fetch(o.guild);
-    const all = await g.channels.fetch();
-    const allow = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages];
-    const hidden = [
-      { id: g.id, type: 0, deny: [PermissionFlagsBits.ViewChannel] },
-      { id: client.user.id, type: 1, allow },
-      ...[...owners].map((id) => ({ id, type: 1, allow })),
-    ];
-    const title = o.category ?? "ORCHESTRA";
-    const cat =
-      all.find((c) => c?.type === ChannelType.GuildCategory && c.name === title) ??
-      (await g.channels.create({ name: title, type: ChannelType.GuildCategory, permissionOverwrites: hidden }));
-    for (const n of core.names())
-      channels[n] =
-        all.find((c) => c?.parentId === cat.id && c.name === n) ??
-        (await g.channels.create({ name: n, type: ChannelType.GuildText, parent: cat.id, topic: `Talk to the ${n} orchestrator. !help for commands.` }));
-    core.log(`discord: ${Object.keys(channels).length} channels`);
+    if (running) return;
+    running = true;
+    try {
+      const g = await client.guilds.fetch(o.guild);
+      const layout = await reconcile(g, owners, o.category ?? "ORCHESTRA", projectNames(), state, save);
+      channels = layout.projects;
+      rooms = layout.rooms;
+      if (!registered) {
+        try {
+          for (const cmd of commands()) await g.commands.create(cmd);
+          registered = true;
+        } catch (e) {
+          core.log("discord commands", e.code ?? e.name);
+        }
+      }
+      await refresh(core, layout, g, state, save);
+    } catch (e) {
+      core.log("discord refresh", e.code ?? e.name);
+    } finally {
+      running = false;
+    }
   }
   async function onMessage(m) {
-    const n = Object.keys(channels).find((k) => channels[k].id === m.channelId);
-    if (!n || m.author.bot || !owners.has(m.author.id)) return;
+    if (m.guildId !== o.guild || m.author.bot || !owners.has(m.author.id)) return;
+    const parent = m.channel.isThread() ? m.channel.parentId : m.channelId;
+    const from = core.origin(NAME, m.reference?.messageId);
+    const shared = Object.values(rooms).some((c) => c.id === parent);
+    const n =
+      Object.keys(channels).find((k) => channels[k].id === parent) ?? (shared ? (channels[from] ? from : channels.hq ? "hq" : core.names()[0]) : undefined);
+    if (!n && !from?.startsWith("q:")) return;
     let text = m.content;
     for (const a of m.attachments.values()) {
       if (a.size > 25e6) {
@@ -65,15 +90,21 @@ export function create(core, o) {
     }
     text = text.trim();
     if (!text) return;
-    const from = core.origin(NAME, m.reference?.messageId);
+
     if (from?.startsWith("q:")) return m.reply(await core.answer(from.slice(2), { text }, NAME));
     const c = /^!(\w+)\s*([\s\S]*)$/.exec(text);
-    if (c) return send(n, `\`\`\`\n${(await core.command(c[1].toLowerCase(), c[2])).slice(0, 1850)}\n\`\`\``);
+    if (c) return m.reply(`\`\`\`\n${(await core.command(c[1].toLowerCase(), c[2])).slice(0, 1850)}\n\`\`\``);
     m.channel.sendTyping().catch(() => {});
+    replies.set(m.id, m.channel);
+    if (replies.size > 500) replies.delete(replies.keys().next().value);
     await core.deliver(n, "owner", `[The owner, on Discord]\n${text}`, { via: NAME, id: m.id });
   }
 
-  client.once("clientReady", () => setup().catch((e) => core.log("discord setup", e.message)));
+  client.once("clientReady", () => {
+    timer = setInterval(setup, 60000);
+    timer.unref();
+    void setup();
+  });
   client.on("error", (e) => core.log("discord", e.message));
   client.on("messageCreate", (m) =>
     onMessage(m).catch((e) => {
@@ -82,6 +113,16 @@ export function create(core, o) {
     }),
   );
   client.on("interactionCreate", async (i) => {
+    if (i.guildId !== o.guild) return;
+    if (i.isAutocomplete() || i.isChatInputCommand()) {
+      try {
+        return await slash(i, core, owners, NAME);
+      } catch (e) {
+        core.log("discord command", e.code ?? e.name);
+        if (i.deferred) await i.editReply("Command failed").catch(() => {});
+        return;
+      }
+    }
     const m = i.isButton() && owners.has(i.user.id) && /^q:([a-z0-9]+):(\d+)$/.exec(i.customId);
     if (!m) return;
     try {
@@ -95,11 +136,18 @@ export function create(core, o) {
   return {
     name: NAME,
     quiet: o.quiet ?? false,
-    say: (agent, text, { replyTo, files } = {}) =>
-      // Discord refuses bigger uploads from bots; the text still arrives and names what was left out
-      send(agent, text, { replyTo, files }).catch((e) =>
-        files?.length ? send(agent, `${text}\n[files not attached here: ${e.message}]`, { replyTo }) : Promise.reject(e),
-      ),
+    async say(agent, text, { replyTo, files, loud, route } = {}) {
+      const target = rooms[route ?? (loud ? "COMMAND/alerts" : "")];
+      if (target) text = `**${agent}** · ${text}`;
+      // A reply here answers the owner (only owners may write in these channels), so it pings like a routed say.
+      const needsOwner = !!target || !!loud || !!replyTo;
+      try {
+        return await send(agent, text, { target, replyTo, files, needsOwner });
+      } catch (e) {
+        if (!files?.length) throw e;
+        return send(agent, `${text}\n[files not attached here: ${e.message}]`, { target, replyTo, needsOwner });
+      }
+    },
     async ask(q) {
       const styles = [ButtonStyle.Success, ButtonStyle.Primary, ButtonStyle.Danger];
       const buttons = q.options.map((x, i) =>
@@ -110,12 +158,18 @@ export function create(core, o) {
       );
       return send(
         q.agent,
-        `**${q.approve ? "Needs your approval" : "Question"}**\n${q.question}${buttons.length ? "" : "\n\nReply to this message to answer."}`,
-        { extra: buttons.length ? { components: [new ActionRowBuilder().addComponents(buttons)] } : {} },
+        `**${q.approve ? "Needs your approval" : "Question"}** · ${q.agent} · ${q.id}\n${q.question}${buttons.length ? "" : "\n\nReply to this message to answer."}`,
+        { target: rooms["COMMAND/approvals"], extra: buttons.length ? { components: [new ActionRowBuilder().addComponents(buttons)] } : {}, needsOwner: true },
       );
     },
     async settle(q, ref, said) {
-      const m = await (channels[q.agent] ?? channels[core.names()[0]])?.messages.fetch(ref);
+      let m;
+      try {
+        m = await rooms["COMMAND/approvals"]?.messages.fetch(ref);
+      } catch (e) {
+        if (e.code !== 10008) throw e;
+      }
+      if (!m) m = await channels[q.agent]?.messages.fetch(ref);
       await m?.edit({ content: `${m.content}\n\n**Your answer:** ${said}`.slice(0, 1990), components: [] });
     },
     async start() {
@@ -129,6 +183,9 @@ export function create(core, o) {
         }
       }
     },
-    stop: () => client.destroy(),
+    stop: () => {
+      clearInterval(timer);
+      return client.destroy();
+    },
   };
 }

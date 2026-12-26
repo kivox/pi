@@ -44,7 +44,7 @@ for (const t of results) {
   }
 }
 if (lines.length) {
-  toOutbox({ kind: "say", agent, text: lines.join("\n"), loud: results.some((t) => t.why), options: [] });
+  toOutbox({ kind: "say", route: "PLATFORM/watch", agent, text: lines.join("\n"), loud: results.some((t) => t.why), options: [] });
   if (lines.some((l) => l.startsWith("DOWN")))
     toInbox(agent, { from: "watch", text: `${lines.join("\n")}\nFind out why, read-only. Do not deploy or restart without the owner's approval.` });
   writeJson(file, down);
