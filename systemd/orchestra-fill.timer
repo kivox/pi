@@ -3,7 +3,7 @@ Description=Orchestra: look for idle quota
 
 [Timer]
 OnBootSec=10min
-OnUnitInactiveSec=10min
+OnUnitInactiveSec=2min
 AccuracySec=30s
 
 [Install]
