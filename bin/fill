@@ -44,7 +44,7 @@ const cards = board
     card: c,
     cwd: join(HOME, c.project),
     class: "research",
-    prompt: `${worker}\nInvestigate board card #${c.id} of project ${c.project}: ${c.title}\n${c.why ?? ""}\nAGENTS.md and STATE.md here say what the project covers and where its code is. Read only: change nothing, send nothing, contact no one. Report what you found with the evidence, then the single next step and who should take it. Under 500 words.`,
+    prompt: `${worker}\nInvestigate board card #${c.id} of project ${c.project}: ${c.title}\n${c.why ?? ""}\nAGENTS.md and STATE.md here say what the project covers and where its code is. Read only: change nothing, send nothing, contact no one, and never use or test a credential you come across. Report what you found with the evidence, then the single next step and who should take it. Under 500 words.`,
   }));
 const standing = cfg.jobs
   .filter((j) => now - (last[j.id] ?? 0) >= (j.every_h ?? 24) * 3600)
