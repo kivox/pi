@@ -68,6 +68,11 @@ export function loadWorkflows(cwd: string) {
   return [...out.values()];
 }
 
+function budget(name: string) {
+  if (!["audit", "cross-review", "research", "ultracode"].includes(name)) return "";
+  return ' Pass options={"usageBudget":{"tokens":{"soft":100000,"hard":150000}}} and stop on budget exhaustion.';
+}
+
 export default function (pi: ExtensionAPI) {
   if (process.env.PI_SUBAGENT_CHILD) return;
   const modes = loadModes();
@@ -96,7 +101,7 @@ export default function (pi: ExtensionAPI) {
     for (const m of hit) await apply(m, ctx);
     const flows = loadWorkflows(ctx.cwd)
       .filter((w) => w.firstParty)
-      .map((w) => `- ${w.about}\n  file: ${w.file}  args: ${w.args}`)
+      .map((w) => `- ${w.about}\n  file: ${w.file}  args: ${w.args}${budget(w.name)}`)
       .join("\n");
     const extra = hit
       .map((m) => m.body.replaceAll("{workflows}", flows))
@@ -133,7 +138,9 @@ export default function (pi: ExtensionAPI) {
       const w = all.find((x) => x.name === name);
       if (!w)
         return ctx.ui.notify(all.map((x) => `${x.about}${x.firstParty ? "" : "  (from this repo, not verified)"}\n    args: ${x.args}`).join("\n"), "info");
-      pi.sendUserMessage(`Run the workflow ${w.file} with subagent_workflow (args: ${w.args}) for this, then report the result: ${rest.join(" ")}`);
+      pi.sendUserMessage(
+        `Run the workflow ${w.file} with subagent_workflow (args: ${w.args}).${budget(w.name)} Use this request, then report the result: ${rest.join(" ")}`,
+      );
     },
   });
 }
