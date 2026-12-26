@@ -30,6 +30,15 @@ function seats(): string | undefined {
 }
 
 export default function (pi: ExtensionAPI) {
+  // A shell without a timeout blocked an orchestrator for 12 minutes ('find /'). Give every shell call a
+  // default ceiling, in every session; a command that needs longer asks for it (or runs in the background)
+  // explicitly. Registered before the orchestrator gate so the owner's terminal is covered too.
+  pi.on("tool_call", (event) => {
+    if ((event as { toolName?: string }).toolName === "bash") {
+      const input = (event as { input: { command: string; timeout?: number } }).input;
+      if (input.timeout === undefined) input.timeout = 600; // seconds; pi caps at 2^31 ms
+    }
+  });
   const name = orchestratorName();
   if (!name) return;
   pi.events.on("intercom:session-identity", (r) => (r as { claim(id: string): void }).claim(name));
@@ -125,7 +134,10 @@ export default function (pi: ExtensionAPI) {
     flush();
     live({ busy: false, up: false });
   });
-  pi.on("agent_start", () => live({ busy: true, since: Date.now() }));
+  pi.on("agent_start", () => live({ busy: true, since: Date.now(), lastToolAt: Date.now() }));
+  // The daemon reports an orchestrator that is busy but silent: every tool call refreshes the stamp.
+  pi.on("tool_call", () => live({ lastToolAt: Date.now() }));
+  pi.on("tool_execution_end", () => live({ lastToolAt: Date.now() }));
   pi.on("agent_end", (e) => {
     const m = [...e.messages].reverse().find((x) => x.role === "assistant") as { content?: Text[]; stopReason?: string; errorMessage?: string } | undefined;
     if (!m) return;

@@ -59,6 +59,6 @@ try {
     }
   }
 } catch (e) {
-  console.error(`board: ${e.message}`);
+  console.error(`board: ${/locked|busy/i.test(e.message) ? `${e.message} — every write here is short, so this means another process held the board's write lock; look for a hung orchestrator or seat, then try again` : e.message}`);
   process.exit(1);
 }

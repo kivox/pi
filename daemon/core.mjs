@@ -364,6 +364,26 @@ export function createCore() {
     }
   }
 
+  // ---------- busy but silent ----------
+  // An orchestrator that shows busy but has made no tool call for five minutes is probably stuck (a hung
+  // command, a silent provider). Say so once per episode, not again until it either finishes or moves.
+  const silentSaid = new Set();
+  async function silence() {
+    for (const n of names()) {
+      const l = isUp(n) || null;
+      const stamp = l?.busy ? Math.max(l.lastToolAt ?? 0, l.since ?? 0) : 0;
+      if (l?.busy && Date.now() - stamp > 5 * 60_000) {
+        if (silentSaid.has(n)) continue;
+        silentSaid.add(n);
+        log("silent", n);
+        await say(
+          n,
+          `${n} has been busy for ${Math.round((Date.now() - stamp) / 60_000)} min without a single tool call — it may be stuck. Look at its tab in herdr, or stop ${n}.`,
+        ).catch(() => {});
+      } else if (silentSaid.has(n)) silentSaid.delete(n);
+    }
+  }
+
   const core = {
     config: config(),
     chat,
@@ -437,6 +457,7 @@ export function createCore() {
         "outbox",
       );
       void core.every(20_000, rounds, "rounds");
+      void core.every(60_000, silence, "silence");
     },
     stop: () => Promise.all(channels.map((c) => c.stop?.())),
   };

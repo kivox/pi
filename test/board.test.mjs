@@ -79,3 +79,30 @@ test("a claimed card answers only to its claimant until the lease runs out", () 
   assert.equal(app.take(id).id, id);
   assert.throws(() => fleet.note(id, "interference after the takeover"), /claimed by app/);
 });
+
+test("many parallel writers never see the database locked", async () => {
+  const f = file();
+  board("app", f).add({ title: "Seed", ready: true });
+  // Six real processes hammering add/take/done, like the fleet at its busiest; every write is short, so a
+  // busy error would mean an unfair wait or a long transaction — both regressions.
+  const code = `import("${new URL("../lib/board.mjs", import.meta.url)}").then(({openBoard})=>{
+    const b=openBoard({me:"fleet",file:${JSON.stringify(f)},known:()=>["fleet"],notify:()=>{}});
+    const end=Date.now()+2500;let ops=0;const errs=[];
+    (async()=>{while(Date.now()<end){try{b.add({title:"t"+Math.random()});ops++;}catch(e){errs.push(e.message)}await new Promise(r=>setTimeout(r,2));}
+    const {parentPort}=require("node:worker_threads");parentPort.postMessage({ops,errs:[...new Set(errs)]});b.close();})();
+  })`;
+  const out = await Promise.all(
+    Array.from(
+      { length: 6 },
+      () =>
+        new Promise((ok, no) => {
+          const w = new Worker(code, { eval: true });
+          w.once("message", (m) => ok(m)).once("error", no);
+        }),
+    ),
+  );
+  const total = out.reduce((n, r) => n + r.ops, 0);
+  const locked = out.flatMap((r) => r.errs).filter((e) => /locked|busy/i.test(e));
+  assert.ok(total >= 18, `writers made progress: ${total} ops`);
+  assert.deepEqual(locked, []);
+});

@@ -69,6 +69,45 @@ test("routes fail over, skip parked models and never offer one without a login",
   );
   assert.match(e.message.errorMessage, /provider returned error/);
   assert.equal(await route(), "free");
+  // A stronger model that recovered is taken again at the next user turn, whatever the context size.
+  rmSync(join(home, "state/cool/model__a_one.json")); // its quota window reset: no longer parked
+  const long = [{ role: "user", content: "x".repeat(300_000) }];
+  assert.equal(
+    (
+      await pi.models.smart.route(
+        { messages: long, reason: "user", state: { key: "c/free", rank: 1 }, previous: { model: { provider: "c", id: "free" } } },
+        ctx,
+      )
+    ).model.id,
+    "one",
+  );
+  // Within a turn (no new user turn) the cache is kept.
+  assert.equal((await pi.models.smart.route({ messages: long, reason: "tool_use", state: { key: "c/free", rank: 1 } }, ctx)).model.id, "free");
+});
+
+test("a concurrency cap is a 15 second wait, not an hour", async () => {
+  const pi = fakePi();
+  (await load("router"))(pi);
+  const ctx = {
+    model: { provider: "auto", id: "smart" },
+    modelRegistry: { find: (p, i) => ({ provider: p, id: i, contextWindow: 200000 }), hasConfiguredAuth: () => true },
+  };
+  await pi.emit(
+    "message_end",
+    {
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        provider: "hyper",
+        model: "kimi-k3.1-pro",
+        errorMessage: "Concurrency limit reached: 3 of 3 requests running",
+      },
+    },
+    ctx,
+  );
+  const parked = JSON.parse(readFileSync(join(home, "state/cool/model__hyper_kimi-k3.1-pro.json"), "utf8"));
+  const left = parked.until - Math.floor(Date.now() / 1000);
+  assert.ok(left > 0 && left <= 20, `parks for ~15s, got ${left}s`);
 });
 
 test("a spent plan is parked until its seat resets, not for an hour", async () => {

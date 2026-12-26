@@ -73,7 +73,14 @@ await Promise.all(
           fs.closeSync(fd);
           console.log(`fill: ${job.id} on ${seat.id} exit ${code} -> ${out}`);
           if (code !== 0) delete last[job.id];
-          else if (job.card) board.note(job.card.id, `looked into by ${seat.id}: ${out}`);
+          else if (job.card) {
+            // the project may have claimed the card in the meantime; a refused note is not a fill failure
+            try {
+              board.note(job.card.id, `looked into by ${seat.id}: ${out}`);
+            } catch (e) {
+              console.log(`fill: card ${job.card.id} note refused: ${e.message}`);
+            }
+          }
           writeJson(stateFile, last);
           done();
         });

@@ -23,12 +23,17 @@ function parked(key: string): number {
 }
 const QUOTA = /insufficient|budget|balance|credit|weekly|monthly|usage.?limit|quota|allowance|key limit|limit exceeded \(total|out of .{0,12}funds|1308/i;
 const GONE = /\b(401|403|404|410)\b|model .{0,50}(?:not found|no longer available|not available)|not entitled|reached its end|DEGRADED|unauthori/i;
+// A provider's own per-account concurrency cap ('Concurrency limit reached: 3 of 3 requests running')
+// frees up in seconds: a tiny park so the next call tries the next model, and not the hour a generic
+// "limit" word would otherwise earn.
+const CONCURRENCY = /concurrency (?:limit|cap)|too many concurrent|already .{0,20}running/i;
 // Seconds to leave a model alone after an error; the gateway's own hint wins.
 function pause(err: string): number {
   const ms = /retryAfterMs"?\s*[:=]\s*(\d+)/.exec(err);
   if (ms) return Math.max(20, Math.min(7 * 86400, +ms[1] / 1000));
   const s = /retry_after"?\s*[:=]\s*(\d+)/i.exec(err);
   if (s) return Math.max(20, Math.min(21600, +s[1]));
+  if (CONCURRENCY.test(err)) return 15;
   return QUOTA.test(err) ? 3600 : GONE.test(err) ? 1800 : 60;
 }
 // A spent plan stays spent until it resets. "avail" and "seat" record that time per seat; do not retry the plan before it.
@@ -101,8 +106,10 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
   const best = healthy[0];
   const prev = request.previous && `${request.previous.model.provider}/${request.previous.model.id}`;
   const sticky = healthy.find((c) => c.key === (request.state?.key ?? prev));
-  // Stay on the model that has the prompt cache. Move back up only at a new user turn while the context is still small.
-  if (sticky && request.reason !== "retry" && !(request.reason === "user" && best.rank < sticky.rank && need < 60000)) return sticky;
+  // Stay on the model that has the prompt cache — but never forever: at a new user turn a clearly stronger
+  // model that is healthy again wins, whatever the context size. Otherwise a session that fell to a small
+  // model during an outage would stay there for good.
+  if (sticky && request.reason !== "retry" && !(request.reason === "user" && best.rank < sticky.rank)) return sticky;
   return best;
 }
 
@@ -160,11 +167,23 @@ export default function (pi: ExtensionAPI) {
     const key = `${m.provider}/${m.model}`,
       err = m.errorMessage;
     if (/\b400\b/.test(err) && !QUOTA.test(err)) return;
-    if (!QUOTA.test(err) && !GONE.test(err) && !/\b(408|429|5\d\d)\b|timeout|timed out|overloaded|ECONNRESET|fetch failed|rate limit/i.test(err)) return;
+    if (
+      !QUOTA.test(err) &&
+      !GONE.test(err) &&
+      !CONCURRENCY.test(err) &&
+      !/\b(408|429|5\d\d)\b|timeout|timed out|overloaded|ECONNRESET|fetch failed|rate limit/i.test(err)
+    )
+      return;
     park(key, err);
     if (ctx.model?.provider !== "auto") return;
     // Pi treats some quota wording as final. Send a neutral text so it retries, which goes to the next model. The original is in the cooldown file.
-    const why = QUOTA.test(err) ? "is out of allowance" : GONE.test(err) ? "is unavailable" : "is failing";
+    const why = QUOTA.test(err)
+      ? "is out of allowance"
+      : GONE.test(err)
+        ? "is unavailable"
+        : CONCURRENCY.test(err)
+          ? "is at its concurrency cap"
+          : "is failing";
     return { message: { ...m, errorMessage: `provider returned error: ${key} ${why}` } };
   });
   // The gateway keeps a conversation on one seat, and so on one prompt cache, by this header.

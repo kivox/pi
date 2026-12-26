@@ -153,7 +153,10 @@ export default function (pi: ExtensionAPI) {
       let all = !me || who === "all";
       const project = names().includes(who) ? who : me;
       let focus: number | undefined;
-      const b = openBoard({ me: me ?? "owner" });
+      // A person is driving, so the board answers as the owner (never blocked by a claim), except take:
+      // claiming as the session keeps the claim with the orchestrator, who then notes and finishes it.
+      const b = openBoard({ me: "owner" });
+      const asMe = () => openBoard({ me: me ?? "owner" });
       try {
         const cards = () => b.cards({ project: all && !names().includes(who) ? undefined : project });
         if (ctx.mode !== "tui") return ctx.ui.notify(render(cards(), all), "info");
@@ -172,7 +175,7 @@ export default function (pi: ExtensionAPI) {
             } else if (a.card) {
               const id = a.card.id;
               const say = (q: string) => ctx.ui.input(`#${id} ${q}`);
-              if (a.key === "t") b.take(id);
+              if (a.key === "t") asMe().take(id);
               else if (a.key === "r") b.move(id, "ready");
               else if (a.key === "v") b.move(id, "review");
               else {
