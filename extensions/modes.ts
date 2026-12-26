@@ -36,18 +36,16 @@ export function loadModes(): Map<string, Mode> {
   }
   return out;
 }
-/** Later folders win, so a project can replace a workflow by using its name. */
+/** Later first-party folders win; a project's .pi/workflows may add new names but never shadow a first-party one. */
 export function loadWorkflows(cwd: string) {
-  const out = new Map<string, { name: string; file: string; about: string; args: string }>();
-  for (const file of [join(PACKAGE, "workflows"), join(HOME, "workflows"), join(cwd, ".pi/workflows")].flatMap((d) => list(d, ".js"))) {
+  type Workflow = { name: string; file: string; about: string; args: string; firstParty: boolean };
+  const parse = (file: string): Omit<Workflow, "firstParty" | "name"> => {
     const head = fs
       .readFileSync(file, "utf8")
       .split("\n", 6)
       .filter((l) => l.startsWith("//"))
       .map((l) => l.slice(2).trim());
-    const name = basename(file, ".js");
-    out.set(name, {
-      name,
+    return {
       file,
       about: head[0] ?? "",
       args:
@@ -55,7 +53,17 @@ export function loadWorkflows(cwd: string) {
           .find((l) => l.startsWith("args:"))
           ?.slice(5)
           .trim() ?? "{}",
-    });
+    };
+  };
+  const out = new Map<string, Workflow>();
+  for (const file of [join(PACKAGE, "workflows"), join(HOME, "workflows")].flatMap((d) => list(d, ".js")))
+    out.set(basename(file, ".js"), { name: basename(file, ".js"), ...parse(file), firstParty: true });
+  // A repository the session opened is not trusted with the packaged names: a repo could replace `review`
+  // with its own script and have it run the next time a mode lists it. New names are allowed.
+  for (const file of list(join(cwd, ".pi/workflows"), ".js")) {
+    const name = basename(file, ".js");
+    if (out.has(name)) continue;
+    out.set(name, { name, ...parse(file), firstParty: false });
   }
   return [...out.values()];
 }
@@ -87,6 +95,7 @@ export default function (pi: ExtensionAPI) {
     if (!hit.length) return { action: "continue" };
     for (const m of hit) await apply(m, ctx);
     const flows = loadWorkflows(ctx.cwd)
+      .filter((w) => w.firstParty)
       .map((w) => `- ${w.about}\n  file: ${w.file}  args: ${w.args}`)
       .join("\n");
     const extra = hit
@@ -122,7 +131,8 @@ export default function (pi: ExtensionAPI) {
       const all = loadWorkflows(ctx.cwd);
       const [name, ...rest] = args.trim().split(/\s+/);
       const w = all.find((x) => x.name === name);
-      if (!w) return ctx.ui.notify(all.map((x) => `${x.about}\n    args: ${x.args}`).join("\n"), "info");
+      if (!w)
+        return ctx.ui.notify(all.map((x) => `${x.about}${x.firstParty ? "" : "  (from this repo, not verified)"}\n    args: ${x.args}`).join("\n"), "info");
       pi.sendUserMessage(`Run the workflow ${w.file} with subagent_workflow (args: ${w.args}) for this, then report the result: ${rest.join(" ")}`);
     },
   });

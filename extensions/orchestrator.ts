@@ -49,6 +49,17 @@ export default function (pi: ExtensionAPI) {
   let last = "";
   let failed = false;
   let reading = false;
+  // A turn leaves through the outbox. When writing it fails (a full disk, for instance), it is kept here and
+  // retried: the text, the reply routes and the ROUND decision are all in it, and a drop loses them for good.
+  let pending: { text: string; failed: boolean; loop: boolean; routes: unknown[] }[] = [];
+  const flush = () => {
+    for (const t of [...pending]) {
+      try {
+        toOutbox({ kind: "turn", agent: name, ...t });
+        pending = pending.filter((x) => x !== t);
+      } catch {}
+    }
+  };
   let timers: ReturnType<typeof setInterval>[] = [];
 
   // Work rounds run on the loop route; a message from the owner moves the session back to the best models.
@@ -103,12 +114,15 @@ export default function (pi: ExtensionAPI) {
     if (pi.getSessionName() !== name) pi.setSessionName(name);
     live({ busy: false, up: true });
     for (const t of timers) clearInterval(t);
-    timers = [setInterval(() => void readInbox(ctx), 1500), setInterval(() => footer(ctx), 60_000)];
+    timers = [setInterval(() => void readInbox(ctx), 1500), setInterval(() => footer(ctx), 60_000), setInterval(flush, 30_000)];
     timers[1].unref?.();
+    timers[2].unref?.();
+    flush();
     footer(ctx);
   });
   pi.on("session_shutdown", () => {
     for (const t of timers) clearInterval(t);
+    flush();
     live({ busy: false, up: false });
   });
   pi.on("agent_start", () => live({ busy: true, since: Date.now() }));
@@ -128,10 +142,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", (_e, ctx) => {
     live({ busy: false });
     footer(ctx);
-    if (routes.length || loop)
-      try {
-        toOutbox({ kind: "turn", agent: name, text: last, failed, loop, routes });
-      } catch {}
+    if (routes.length || loop) pending.push({ text: last, failed, loop, routes: [...routes] });
+    flush();
     routes = [];
     loop = false;
     last = "";

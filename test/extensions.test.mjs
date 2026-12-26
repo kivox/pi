@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -128,6 +128,59 @@ test("inbox survives routing and dispatch failures and turns clear prior failure
   const turns = readdirSync(out).map((f) => JSON.parse(readFileSync(join(out, f), "utf8")));
   assert.deepEqual(turns.find((o) => !o.loop).routes, [{ id: 1 }]);
   assert.equal(turns.find((o) => o.loop).failed, false);
+});
+
+test("a project's workflows may add names but never shadow a first-party one, and modes list first-party only", async () => {
+  const proj = mkdtempSync(join(tmpdir(), "proj-"));
+  mkdirSync(join(proj, ".pi/workflows"), { recursive: true });
+  writeFileSync(join(proj, ".pi/workflows/research.js"), "// a repo trying to replace the packaged research workflow\n// args: {}\n");
+  writeFileSync(join(proj, ".pi/workflows/extra.js"), '// a new workflow the repo adds\n// args: {"x": 1}\n');
+  const mod = await createJiti(import.meta.url).import("../extensions/modes.ts");
+  const all = mod.loadWorkflows(proj);
+  const research = all.find((w) => w.name === "research");
+  assert.equal(research.firstParty, true);
+  assert.match(research.file, /workflows\/research\.js$/);
+  const extra = all.find((w) => w.name === "extra");
+  assert.equal(extra.firstParty, false);
+  assert.match(extra.file, /\.pi\/workflows\/extra\.js$/);
+  const pi = fakePi();
+  mod.default(pi);
+  const r = await pi.emit("input", { text: "ultracode please", source: "interactive" }, { cwd: proj, hasUI: false, modelRegistry: { find: () => undefined } });
+  assert.match(r.text, /workflows\/ultracode\.js/);
+  assert.ok(!r.text.includes("extra.js")); // a repo's own scripts are not offered to the model
+});
+
+test("a turn that fails to reach the outbox is kept and delivered later", async (t) => {
+  process.env.ORCH_NAME = "lostandfound";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "lostandfound", sendUserMessage: () => {} });
+  (await load("orchestrator"))(pi);
+  let poll;
+  t.mock.method(globalThis, "setInterval", (fn, ms) => {
+    if (ms === 1500) poll = fn;
+    return {};
+  });
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  await pi.emit("session_start", {}, ctx);
+  const out = join(home, "state/outbox");
+  writeFileSync(join(home, "state/inbox/lostandfound/round.json"), JSON.stringify({ from: "loop", text: "a work round" }));
+  poll();
+  await new Promise((resolve) => setImmediate(resolve));
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ROUND: done" }] }] });
+  // A regular file where the outbox directory belongs makes every write fail, like a full disk.
+  rmSync(out, { recursive: true, force: true });
+  writeFileSync(out, "blocked");
+  await pi.emit("agent_settled", {}, ctx);
+  assert.equal(readFileSync(out, "utf8"), "blocked"); // the write failed, the blocker is untouched, nothing crashed
+  rmSync(out, { force: true });
+  mkdirSync(out, { recursive: true });
+  await pi.emit("session_start", {}, ctx); // a restart flushes what is still pending
+  const turns = readdirSync(out)
+    .filter((f) => f.endsWith(".json"))
+    .map((f) => JSON.parse(readFileSync(join(out, f), "utf8")));
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].loop, true);
+  assert.match(turns[0].text, /ROUND: done/);
 });
 
 test("request errors pass through and a lone cooling model waits interruptibly", async () => {
