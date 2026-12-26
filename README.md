@@ -30,3 +30,23 @@ npm ci && npm run check
 ```
 
 Orchestrators run with full access and no permission prompts. Read `examples/orchestra` before pointing them at anything you care about.
+
+## Choosing a workflow
+
+Use `/workflows` to see arguments. The three inventory and evidence scripts use
+zero child tokens. Supply snapshots yourself. Each emits progress for the run
+log and returns a decision without modifying systems. Parent chat is separate.
+For the four agent scripts the mode and command ask for
+`options.usageBudget.tokens = {soft: 100000, hard: 150000}`. Supply this on
+direct calls too. The host stops on observed usage, so in-flight work can
+overshoot. Keep partial results and stop on exhaustion.
+
+| Script           | Use and stop rule                                                                                                                              | When NOT to use                                                                           |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| migration-slices | Supply actual ordered versions after base through target. Return one batch or block on mismatch. Advance verifiedThrough only after rehearsal. | Nonlinear chains, unverified baseline or migrations requiring atomic cutover              |
+| job-drift        | Compare one scoped live inventory with declared IDs. Supply owned and confirmed orphaned IDs separately. Stop at a proposed disposition.       | Mixed namespaces, incomplete declarations or deciding whether to stop a job automatically |
+| release-check    | Compare required names with one result per revision and name. Stop after listing missing, ambiguous or failed evidence.                        | Authenticating logs, deciding required checks or authorizing deployment                   |
+| audit            | Search many places until a quiet pass or four passes, then confirm hits                                                                        | One known location                                                                        |
+| cross-review     | Review once and challenge findings once                                                                                                        | Mechanical edits or missing review target                                                 |
+| research         | Gather independent angles, verify claims and write once                                                                                        | One authoritative lookup                                                                  |
+| ultracode        | Stop on plan veto, passing proof or two rounds                                                                                                 | Simple sequential fixes or no reproducible check                                          |
