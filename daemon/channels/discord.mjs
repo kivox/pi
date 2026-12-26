@@ -124,10 +124,13 @@ export function create(core, o) {
       }
     }
     const m = i.isButton() && owners.has(i.user.id) && /^q:([a-z0-9]+):(\d+)$/.exec(i.customId);
-    if (!m) return;
+    const menu = i.isStringSelectMenu() && owners.has(i.user.id) && /^q:([a-z0-9]+)$/.exec(i.customId);
+    if (!m && !menu) return;
     try {
       await i.deferUpdate();
-      await core.answer(m[1], { index: Number(m[2]) }, NAME);
+      const id = m ? m[1] : menu[1];
+      const index = m ? Number(m[2]) : Number(i.values[0]);
+      await core.answer(id, { index }, NAME);
     } catch (e) {
       core.log("discord button", e.message);
     }
@@ -157,10 +160,20 @@ export function create(core, o) {
           .setLabel(x.slice(0, 78))
           .setStyle(q.approve ? styles[i] : ButtonStyle.Secondary),
       );
+      // Up to five options are buttons; more becomes a select menu (Discord caps both rows and menus at 25 entries).
+      let row;
+      if (buttons.length > 5)
+        row = new ActionRowBuilder().addComponents(
+          new (await import("discord.js")).StringSelectMenuBuilder()
+            .setCustomId(`q:${q.id}`)
+            .setPlaceholder("Choose an answer")
+            .addOptions(q.options.slice(0, 25).map((x, i) => ({ label: x.slice(0, 100), value: String(i) }))),
+        );
+      else if (buttons.length) row = new ActionRowBuilder().addComponents(buttons);
       return send(
         q.agent,
-        `**${q.approve ? "Needs your approval" : "Question"}** · ${q.agent} · ${q.id}\n${q.question}${buttons.length ? "" : "\n\nReply to this message to answer."}`,
-        { target: rooms["COMMAND/approvals"], extra: buttons.length ? { components: [new ActionRowBuilder().addComponents(buttons)] } : {}, needsOwner: true },
+        `**${q.approve ? "Needs your approval" : "Question"}** · ${q.agent} · ${q.id}\n${q.question}${row ? "" : "\n\nReply to this message to answer."}`,
+        { target: rooms["COMMAND/approvals"], extra: row ? { components: [row] } : {}, needsOwner: true },
       );
     },
     async settle(q, ref, said) {

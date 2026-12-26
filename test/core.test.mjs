@@ -71,10 +71,15 @@ test("questions, approvals and routing through channels", async () => {
   toOutbox({ kind: "ask", agent: "app", text: "Deploy v2?", approve: true });
   await until(() => core.open()[0]?.refs?.desk);
   const q = core.open()[0];
+  assert.deepEqual(q.options, ["Approve once", "Always allow", "No"]);
   assert.equal(core.origin("phone", "m-phone"), `q:${q.id}`);
   assert.match(await core.answer(q.id, { index: 1 }, "phone"), /Always allow/);
-  assert.match(await core.answer(q.id, { index: 2 }, "phone"), /Already answered/);
   assert.match(readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"), /app: Deploy v2\?/);
+  assert.match(await core.answer(q.id, { index: 2 }, "phone"), /Already answered/);
+  // A question without options still arrives with buttons: the daemon injects a sane default set.
+  toOutbox({ kind: "ask", agent: "app", text: "Continue tonight?" });
+  await until(() => core.open().some((x) => x.question === "Continue tonight?"));
+  assert.deepEqual(core.open().find((x) => x.question === "Continue tonight?")?.options, ["Yes", "No", "Other (I'll reply)"]);
   assert.match(
     inbox("app")
       .map((m) => m.text)

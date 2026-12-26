@@ -120,7 +120,12 @@ export function createCore() {
       id: randomBytes(4).toString("hex"),
       agent: o.agent,
       question: o.text,
-      options: o.approve ? ["Approve once", "Always allow", "No"] : (o.options ?? []).slice(0, 5),
+      // The owner answers from buttons: never a question without them, even when the caller passed none.
+      options: o.approve
+        ? ["Approve once", "Always allow", "No"]
+        : (o.options ?? []).length
+          ? o.options.slice(0, 25)
+          : (log("ask", `${o.agent}: no options given, injecting defaults`), ["Yes", "No", "Other (I'll reply)"]),
       approve: !!o.approve,
       at: Date.now(),
       refs: {},
