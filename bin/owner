@@ -1,0 +1,29 @@
+#!/usr/bin/env node
+// owner - reach the owner in their chat apps. Never waits.
+//   owner say "text" [--phone] [--file F]  a message in your channel; --phone rings the phone; --file sends a clip or document
+//   owner ask "question" [--options "A|B"]  the answer arrives later as a message to you
+//   owner approve "what exactly, and why"   Approve once / Always allow / No. Check MANDATES.md first: it may be allowed already.
+// The sender is the orchestrator you run in; set --from NAME elsewhere.
+import { readFileSync } from "node:fs";
+import { names, toOutbox, whoami } from "../lib/home.mjs";
+
+const [kind, ...argv] = process.argv.slice(2);
+const o = { from: whoami(), options: "" };
+const words = [];
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === "--phone") o.loud = true;
+  else if (argv[i] === "--file") (o.files ??= []).push(argv[++i]);
+  else if (argv[i] === "--options" || argv[i] === "--from") o[argv[i].slice(2)] = argv[++i];
+  else words.push(argv[i]);
+}
+const text = words.join(" ").trim();
+if (!["say", "ask", "approve"].includes(kind) || !text) {
+  console.error(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1, 6).map((l) => l.slice(3)).join("\n"));
+  process.exit(2);
+}
+if (!names().includes(o.from)) {
+  console.error("owner: say which orchestrator with --from NAME");
+  process.exit(2);
+}
+toOutbox({ files: o.files, kind: kind === "say" ? "say" : "ask", agent: o.from, text, loud: !!o.loud, approve: kind === "approve", options: o.options.split("|").filter(Boolean) });
+console.log(kind === "say" ? "sent to the owner" : "sent to the owner; go on with other work, the answer comes to you as a message");

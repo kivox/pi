@@ -1,0 +1,29 @@
+#!/usr/bin/env node
+// orchestrad - the owner's line to the orchestrators, and the clock that keeps them working.
+// Channels and plugins come from ORCHESTRA_HOME/config.json:
+//   "channels": [{"type": "telegram", ...}, {"type": "discord", ...}, {"type": "channels/my-chat.mjs", ...}]
+//   "plugins": ["plugins/my-plugin.mjs"]     each exports default(core)
+import { createCore, log } from "../daemon/core.mjs";
+import { servePage } from "../daemon/page.mjs";
+import { expand } from "../lib/home.mjs";
+
+const core = createCore();
+process.on("unhandledRejection", (e) => log("unhandled", e?.message));
+process.on("SIGTERM", async () => {
+  await Promise.race([core.stop(), new Promise((r) => setTimeout(r, 3000))]);
+  process.exit(0);
+});
+for (const p of core.config.plugins) await (await import(expand(p))).default(core);
+for (const o of core.config.channels) {
+  const built = ["telegram", "discord"].includes(o.type);
+  try {
+    const channel = (await import(built ? `../daemon/channels/${o.type}.mjs` : expand(o.type))).create(core, o);
+    core.addChannel(channel);
+    Promise.resolve(channel.start()).catch((e) => log(`${channel.name} stopped`, e.message));
+  } catch (e) {
+    log(`channel ${o.type} is off:`, e.message); // one broken channel must not take the others down
+  }
+}
+if (core.config.page !== false) servePage(core, core.config.page?.port);
+core.start();
+log("orchestrad started");

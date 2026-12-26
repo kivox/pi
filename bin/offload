@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# offload - run a build, test or benchmark on an idle machine instead of this one. Machines: offload.hosts in config.json (ssh names).
+#   offload [-m HOST] [-C DIR] [-t SECONDS] [-g PATH]... -- COMMAND...
+# Copies the repository (tracked and new files, without ignored files or .env*) to the machine, runs COMMAND there and returns
+# its output and exit code. -g brings a file or folder the command produced back. Without -m it takes the machine with the most idle CPUs that still has 4 GB free.
+# The copy is kept between runs, so dependencies and build caches stay warm. Nothing here is changed except what -g brings back.
+set -euo pipefail
+C="${ORCHESTRA_HOME:-$HOME/orchestra}/config.json"; mapfile -t hosts < <(jq -r '.offload.hosts[]?' "$C" 2>/dev/null)
+[ ${#hosts[@]} -gt 0 ] || { echo "offload: add your build machines to $C: {\"offload\":{\"hosts\":[\"ssh-name\"]}}" >&2; exit 2; }
+m=; dir=$PWD; t=1800; get=()
+while [ $# -gt 0 ]; do case $1 in -m) m=$2; shift 2;; -C) dir=$(realpath "$2"); shift 2;; -t) t=$2; shift 2;; -g) get+=("$2"); shift 2;; --) shift; break;; -h|--help) sed -n '2,7p' "$0"; exit 0;; *) echo "offload: put -- before the command" >&2; exit 2;; esac; done
+[ $# -gt 0 ] || { sed -n '2,7p' "$0" >&2; exit 2; }
+S=(ssh -o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=20)
+root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || { echo "offload: $dir is not in a git repository" >&2; exit 2; }
+if [ -z "$m" ]; then best=-1000000
+  # shellcheck disable=SC2016 # the expansions are meant for the far side
+  for h in "${hosts[@]}"; do
+    f=$("${S[@]}" "$h" 'read -r l _ </proc/loadavg; echo "$(nproc) $l $(awk "/MemAvailable/{print int(\$2/1048576)}" /proc/meminfo)"' 2>/dev/null | awk '{printf "%d", ($3 >= 4 ? $1 - $2 : $3 - 1000) * 100}') || f=
+    if [ -n "$f" ] && [ "$f" -gt "$best" ]; then best=$f; m=$h; fi
+  done
+  [ -n "$m" ] || { echo "offload: neither ${hosts[*]} answers; run it here" >&2; exit 75; }
+elif ! printf '%s\n' "${hosts[@]}" | grep -qx -- "$m"; then echo "offload: $m is not in offload.hosts; choose one of ${hosts[*]}" >&2; exit 2; fi
+id=$(basename "$root")-$(printf %s "$root" | sha1sum | cut -c1-8); far=.cache/offload/$id; rel=$(realpath --relative-to="$root" "$dir")
+exec 8>"${ORCH_STATE:-$HOME/.local/state/orchestra}/.offload-$m-$id"; flock -w 600 8 || { echo "offload: the same repository is still running on $m" >&2; exit 75; }
+"${S[@]}" "$m" "mkdir -p $far"
+W=$(mktemp -d -p "$HOME/.cache/orchestra/tmp"); trap 'rm -rf "$W"' EXIT; cd "$root"
+pick() { while IFS= read -r -d '' f; do case ${f##*/} in .env*|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|.npmrc|.netrc|*.tfvars|credentials*.json|*service-account*.json) ;; *) if [ -f "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi;; esac; done; }
+git ls-files -z -c | pick > "$W/tracked"; git ls-files -z -o --exclude-standard | pick > "$W/new"
+# New files were never reviewed, so look for secrets in them before they leave this machine. No scan, no copy.
+if [ -s "$W/new" ]; then mkdir "$W/scan"; rsync -a --from0 --files-from="$W/new" ./ "$W/scan/"
+  rc=0; gitleaks dir "$W/scan" --no-banner --log-level error --redact --report-format json --report-path "$W/leaks" --exit-code 9 >/dev/null 2>&1 || rc=$?
+  if [ $rc -eq 9 ]; then echo "offload: these new files look like they hold a secret; ignore or fix them first:" >&2; jq -r '.[].File' "$W/leaks" | sed "s#.*/scan/##" | sort -u >&2; exit 3; elif [ $rc -ne 0 ]; then echo "offload: the secret scan failed, nothing was copied" >&2; exit 3; fi
+fi
+sort -zu "$W/tracked" "$W/new" > "$W/list"
+# Remove files that were deleted here since the last run, but keep what the remote build created. Only plain paths inside the copy count.
+"${S[@]}" "$m" "cat $far/.offload-list 2>/dev/null || true" | sort -zu > "$W/old"; comm -z -23 "$W/old" "$W/list" > "$W/gone"
+[ ! -s "$W/gone" ] || "${S[@]}" "$m" "python3 -I -c 'import os,sys
+r=os.path.realpath(sys.argv[1])
+for f in sys.stdin.buffer.read().split(b\"\\0\"):
+    f=os.fsdecode(f); p=os.path.join(r,f)
+    if f and not os.path.isabs(f) and \"..\" not in f.split(\"/\") and (os.path.realpath(os.path.dirname(p)).startswith((r+\"/\",)) or os.path.realpath(os.path.dirname(p))==r) and (os.path.isfile(p) or os.path.islink(p)): os.unlink(p)' $far" < "$W/gone"
+rsync -az --from0 --files-from="$W/list" -e "${S[*]}" ./ "$m:$far/"; "${S[@]}" "$m" "cat > $far/.offload-list" < "$W/list"
+start=$SECONDS; set +e
+"${S[@]}" "$m" "cd $far && { [ -d .git ] || { git init -q && printf '.offload-list\n' >> .git/info/exclude; }; } && cd $(printf %q "$rel") && exec timeout $t nice -n 5 bash -lc $(printf %q "$(if [ $# -eq 1 ]; then printf %s "$1"; else printf '%q ' "$@"; fi)")"; code=$?
+set -e
+cd "$dir"; for g in "${get[@]}"; do rsync -az -e "${S[*]}" "$m:$far/$rel/$g" "$dir/$(dirname "$g")/"; done
+echo "[offload $m | $((SECONDS-start))s | exit $code]" >&2; exit $code

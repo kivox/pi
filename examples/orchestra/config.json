@@ -1,0 +1,6 @@
+{
+  "channels": [],
+  "plugins": [],
+  "page": { "port": 41242 },
+  "offload": { "hosts": [] }
+}

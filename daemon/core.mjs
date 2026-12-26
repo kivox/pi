@@ -1,0 +1,388 @@
+// The part of the daemon that does not care which chat app the owner uses: messages in and out, questions, commands and work rounds.
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import { join } from "node:path";
+import { config, ensure, HOME, names, PACKAGE, projects, readJson, STATE, secret, toInbox, writeJson } from "../lib/home.mjs";
+
+export const log = (...a) => console.log(...a);
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Split long text at line ends to fit a chat app's limit. */
+export function chunks(text, max) {
+  let t = String(text ?? "").trim() || "(no text)";
+  const out = [];
+  while (t.length > max) {
+    let i = t.lastIndexOf("\n", max);
+    if (i < max / 2) i = max;
+    out.push(t.slice(0, i));
+    t = t.slice(i).trimStart();
+  }
+  return [...out, t];
+}
+const sh = (cmd, args, timeout = 90_000) =>
+  new Promise((ok) => execFile(cmd, args, { timeout, maxBuffer: 4e6 }, (e, out, err) => ok({ ok: !e, text: String(out || err || e?.message || "").trim() })));
+const bin = (name) => join(PACKAGE, "bin", name);
+
+const SECRETS = [
+  [/\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA|AIza|glpat-)[\w-]{16,}/g, "[hidden]"],
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[^\n]*|$)/g, "[hidden]"],
+  [/\b\d{8,10}:[\w-]{35}\b/g, "[hidden]"],
+  [/\b((?:postgres(?:ql)?|redis|mysql|mongodb(?:\+srv)?|amqps?):\/\/[^:\s/]*:)[^@\s]+@/g, "$1[hidden]@"],
+];
+export const redact = (t) => SECRETS.reduce((s, [r, x]) => s.replace(r, x), String(t ?? ""));
+
+/** "ROUND: more | wait N | done" on the last line of a work round. Returns the text without it and the minutes to wait. */
+export function readRound(text) {
+  const m = /(?:^|\n)\W*ROUND:\s*(more|wait|done)\b[^\w\n]*(\d+)?[^\n]*\s*$/i.exec(text);
+  const kind = m?.[1].toLowerCase();
+  const minutes = kind === "more" ? 2 : kind === "wait" ? Math.min(1440, Math.max(5, Number(m[2]) || 60)) : kind === "done" ? 720 : 45;
+  return { text: m ? text.slice(0, m.index).trim() : text.trim(), minutes };
+}
+
+export function createCore() {
+  for (const d of ["inbox", "outbox", "questions", "files", "live"]) ensure(d);
+  const CHAT = join(STATE, "chat.json");
+  const LOOP = join(STATE, "loop.json");
+  const chat = { target: names()[0], sent: {}, ...readJson(CHAT, {}) };
+  const loop = { paused: false, off: {}, by: {}, ...readJson(LOOP, {}) };
+  const saveLoop = () => writeJson(LOOP, loop);
+  const saveChat = () => {
+    const keys = Object.keys(chat.sent);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 800))) delete chat.sent[k];
+    writeJson(CHAT, chat);
+  };
+  const channels = [];
+  const extra = new Map();
+
+  const isUp = (n) => {
+    const l = readJson(join(STATE, "live", `${n}.json`), {});
+    if (!l.up) return null;
+    try {
+      process.kill(l.pid, 0);
+      return l;
+    } catch {
+      return null;
+    }
+  };
+  async function deliver(n, from, text, route) {
+    toInbox(n, { from, text, route });
+    if (isUp(n)) return;
+    const r = await sh(bin("pio"), ["up", n]);
+    if (!r.ok) throw new Error(r.text.slice(-300));
+  }
+
+  // ---------- questions ----------
+  const qfile = (id) => join(STATE, "questions", `${id}.json`);
+  const open = () =>
+    fs
+      .readdirSync(join(STATE, "questions"))
+      .filter((f) => f.endsWith(".json"))
+      .map((f) => readJson(join(STATE, "questions", f)))
+      .filter((q) => q && !q.answer)
+      .sort((a, b) => a.at - b.at);
+  async function ask(o) {
+    const q = {
+      id: randomBytes(4).toString("hex"),
+      agent: o.agent,
+      question: o.text,
+      options: o.approve ? ["Approve once", "Always allow", "No"] : (o.options ?? []).slice(0, 5),
+      approve: !!o.approve,
+      at: Date.now(),
+      refs: {},
+    };
+    writeJson(qfile(q.id), q);
+    for (const c of channels) {
+      const ref = await c.ask(q).catch((e) => log(`${c.name} ask`, e.message));
+      if (!ref) continue;
+      core.remember(c.name, ref, `q:${q.id}`);
+      const now = readJson(qfile(q.id), q); // it may have been answered in the meantime
+      writeJson(qfile(q.id), { ...now, refs: { ...now.refs, [c.name]: ref } });
+    }
+  }
+  async function answer(id, a, via) {
+    if (!/^[a-z0-9]+$/.test(id ?? "")) return "That is not a question id.";
+    const q = readJson(qfile(id));
+    if (!q) return "That question no longer exists.";
+    if (q.answer) return `Already answered: ${q.answer}`;
+    const said = a.text?.trim() || q.options[a.index];
+    if (!said) return "The answer is empty.";
+    Object.assign(q, { answer: said, answered: Date.now() });
+    writeJson(qfile(id), q);
+    // Only this line, reached only by the owner's button, ever widens what is allowed without asking.
+    if (q.approve && a.index === 1)
+      fs.appendFileSync(join(HOME, "MANDATES.md"), `- ${new Date().toISOString().slice(0, 10)} ${q.agent}: ${q.question.replace(/\s+/g, " ").slice(0, 400)}\n`);
+    for (const c of channels) if (q.refs?.[c.name]) c.settle?.(q, q.refs[c.name], said).catch(() => {});
+    await deliver(q.agent, "owner", `[The owner answered your question ${id}]\nQuestion: ${q.question}\nAnswer: ${said}`, { via: via ?? channels[0]?.name });
+    return `Sent to ${q.agent}: ${said}`;
+  }
+
+  // ---------- commands, the same in every channel ----------
+  const when = (n) => {
+    const b = loop.by[n] ?? {};
+    if (!projects().orchestrators[n].loop || loop.off[n]) return "rounds off";
+    if (loop.paused) return "paused";
+    return b.next > Date.now() ? `next round ${new Date(b.next).toISOString().slice(11, 16)}Z` : "due";
+  };
+  const COMMANDS = {
+    status: [
+      "Who is up, working or waiting",
+      () => {
+        const rows = names().map((x) => {
+          const l = isUp(x);
+          return `${l ? (l.busy ? "working" : "idle   ") : "off    "}  ${x}  ${l?.busy ? `${Math.round((Date.now() - l.since) / 60000)} min` : when(x)}`;
+        });
+        return `${rows.join("\n")}\n\nYou are talking to ${chat.target}. ${open().length} open question(s).`;
+      },
+    ],
+    use: [
+      "Talk to another orchestrator: use NAME",
+      (n) => {
+        if (!names().includes(n)) return `Choose one of: ${names().join(", ")}`;
+        chat.target = n;
+        saveChat();
+        return `Now talking to ${n}.`;
+      },
+    ],
+    board: ["Kanban board: all, or one name", async (n) => (await sh(bin("board"), [names().includes(n) ? n : "all"], 10_000)).text],
+    add: [
+      "New card: add NAME what should be true",
+      async (_n, arg) => {
+        const m = /^(\S+)\s+([\s\S]+)$/.exec(arg);
+        const n = m?.[1].toLowerCase();
+        if (!m || !names().includes(n)) return `Like this: add ${names()[0]} Clean up the old images`;
+        return `Card ${(await sh(bin("board"), ["add", m[2], "--for", n, "--ready"], 10_000)).text} for ${n}.`;
+      },
+    ],
+    questions: [
+      "Open questions for you",
+      () =>
+        open()
+          .map((x) => `[${x.agent}] ${x.question}\nanswer ${x.id} YOUR TEXT`)
+          .join("\n\n") || "No open questions.",
+    ],
+    answer: [
+      "Answer a question: answer ID TEXT",
+      (_n, arg) => {
+        const [id, ...t] = arg.split(/\s+/);
+        return answer(id, { text: t.join(" ") });
+      },
+    ],
+    seats: ["Accounts and quota", async () => (await sh(bin("seat"), ["status"], 20_000)).text],
+    pause: ["Pause work rounds: all, or one name", (n) => pause(n, true)],
+    resume: ["Resume work rounds: all, or one name", (n) => pause(n, false)],
+    stop: [
+      "Stop an orchestrator: stop NAME",
+      async (n) => {
+        if (!names().includes(n)) return `Say which one: stop ${names()[0]}`;
+        loop.off[n] = true;
+        saveLoop();
+        return `${(await sh(bin("pio"), ["down", n])).text}. Its work rounds are off until resume ${n}.`;
+      },
+    ],
+  };
+  function pause(n, on) {
+    if (n && n !== "all" && !names().includes(n)) return `No orchestrator called ${n}.`;
+    if (!n || n === "all") {
+      loop.paused = on;
+      if (!on) loop.off = {};
+    } else if (on) loop.off[n] = true;
+    else {
+      delete loop.off[n];
+      loop.paused = false;
+    }
+    saveLoop();
+    return `${on ? "Paused" : "Resumed"} work rounds${n && n !== "all" ? ` for ${n}` : ""}.${on ? " A round that is running finishes; stop NAME ends it now." : ""}`;
+  }
+
+  // ---------- from the orchestrators ----------
+  async function say(agent, text, { loud = false, files = [] } = {}) {
+    let sent = 0;
+    let error;
+    for (const c of channels) {
+      if (c.quiet && !loud && !files.length) continue; // a phone gets only what is worth interrupting someone for
+      try {
+        await c.say(agent, text, { files });
+        sent++;
+      } catch (e) {
+        error = e;
+        log(`${c.name} say`, e.message);
+      }
+    }
+    if (!sent && error) throw error;
+  }
+  async function turn(o) {
+    const round = o.loop ? readRound(o.text) : { text: o.text };
+    for (const r of o.routes ?? []) {
+      const c = channels.find((x) => x.name === r.via);
+      if (c) await c.say(o.agent, round.text, { replyTo: r.id });
+    }
+    if (!o.loop) return;
+    const b = (loop.by[o.agent] ??= {});
+    b.fails = o.failed ? (b.fails ?? 0) + 1 : 0;
+    const minutes = o.failed ? Math.min(360, 15 * 2 ** (b.fails - 1)) : round.minutes;
+    Object.assign(b, { next: Date.now() + minutes * 60_000, running: 0 });
+    saveLoop();
+    if (!o.routes?.length && (round.text || o.failed)) await say(o.agent, `${round.text}\n(next round in ${minutes} min)`).catch(() => {});
+  }
+  async function outbox() {
+    const dir = join(STATE, "outbox");
+    for (const f of fs
+      .readdirSync(dir)
+      .filter((x) => x.endsWith(".json"))
+      .sort()) {
+      const p = join(dir, f);
+      const o = readJson(p);
+      if (!o || !names().includes(o.agent)) {
+        fs.rmSync(p, { force: true });
+        continue;
+      }
+      o.text = redact(o.text);
+      try {
+        if (o.kind === "ask") await ask(o);
+        else if (o.kind === "say") await say(o.agent, o.text, { loud: o.loud || o.telegram || o.agent === "hq", files: o.files });
+        else await turn(o);
+        fs.rmSync(p, { force: true });
+      } catch (e) {
+        log("outbox", o.kind, e.message);
+        o.tries = (o.tries ?? 0) + 1;
+        if (o.tries > 20) fs.renameSync(p, `${p}.failed`);
+        else {
+          writeJson(p, o);
+          return; // keep the order, try again in a moment
+        }
+      }
+    }
+  }
+
+  // ---------- work rounds ----------
+  const roundText = () => {
+    for (const f of [join(HOME, "round.md"), join(PACKAGE, "daemon/round.md")]) if (fs.existsSync(f)) return fs.readFileSync(f, "utf8").trim();
+  };
+  async function rounds() {
+    const P = projects();
+    const cfg = { max_active: 3, max_rounds_per_day: 48, min_free_mb: 2500, ...P.loop };
+    const day = new Date().toISOString().slice(0, 10);
+    const now = Date.now();
+    const free = Number(/MemAvailable:\s+(\d+)/.exec(fs.readFileSync("/proc/meminfo", "utf8"))[1]) / 1024;
+    const up = names()
+      .map((n) => [n, isUp(n)])
+      .filter(([, l]) => l);
+    // Give memory back: an idle orchestrator without a round soon is stopped. Its session continues when it is needed.
+    if (free < cfg.min_free_mb + 1000) {
+      const rest = up.find(([n, l]) => n !== "hq" && !l.busy && now - l.at > 20 * 60_000 && (loop.by[n]?.next ?? 0) > now + 15 * 60_000);
+      if (rest) {
+        log("resting", rest[0]);
+        return void (await sh(bin("pio"), ["down", rest[0]]));
+      }
+    }
+    for (const [n, b] of Object.entries(loop.by)) {
+      if (b.running && (now - b.running > 3 * 3600_000 || (now - b.running > 120_000 && !isUp(n)))) b.running = 0; // it stopped, or its answer was lost
+      // A card or message is waiting for one that sleeps: wake it now.
+      if ((b.next ?? 0) > now && !b.running && !isUp(n) && fs.existsSync(join(STATE, "inbox", n)) && fs.readdirSync(join(STATE, "inbox", n)).length)
+        b.next = now;
+    }
+    if (loop.paused || free < cfg.min_free_mb) return;
+    const busy = new Set([
+      ...up.filter(([, l]) => l.busy).map(([n]) => n),
+      ...Object.entries(loop.by)
+        .filter(([, b]) => b.running)
+        .map(([n]) => n),
+    ]);
+    if (busy.size >= cfg.max_active) return;
+    const due = names()
+      .filter(
+        (n) =>
+          P.orchestrators[n].loop &&
+          !loop.off[n] &&
+          !busy.has(n) &&
+          (loop.by[n]?.next ?? 0) <= now &&
+          !(loop.by[n]?.day === day && loop.by[n].count >= cfg.max_rounds_per_day),
+      )
+      .sort((a, b) => (loop.by[a]?.last ?? 0) - (loop.by[b]?.last ?? 0))[0];
+    if (!due) return;
+    const b = (loop.by[due] ??= {});
+    if (b.day !== day) Object.assign(b, { day, count: 0 });
+    Object.assign(b, { count: b.count + 1, last: now, running: now });
+    saveLoop();
+    log("round", due, b.count);
+    try {
+      await deliver(due, "loop", roundText());
+    } catch (e) {
+      log("round", due, e.message);
+      Object.assign(b, { running: 0, next: now + 15 * 60_000 });
+      saveLoop();
+    }
+  }
+
+  const core = {
+    config: config(),
+    chat,
+    saveChat,
+    names,
+    isUp,
+    paused: () => loop.paused,
+    log,
+    chunks,
+    secret,
+    deliver,
+    say,
+    open,
+    answer,
+    remember: (channel, ref, what) => {
+      chat.sent[`${channel}:${ref}`] = what;
+      saveChat();
+    },
+    /** Which orchestrator (or "q:ID" for a question) a message of ours came from. */
+    origin: (channel, ref) => (ref ? chat.sent[`${channel}:${ref}`] : undefined),
+    save(name, buffer) {
+      const p = join(STATE, "files", `${Date.now()}-${name.replace(/[^\w.-]/g, "_").slice(-80)}`);
+      fs.writeFileSync(p, buffer, { mode: 0o600 });
+      return p;
+    },
+    /** Speech to text through any OpenAI-compatible transcription endpoint. */
+    async hear(path) {
+      const v = core.config.voice;
+      if (!v) throw new Error("voice notes are not set up (config.json: voice)");
+      const f = new FormData();
+      f.set("model", v.model);
+      f.set("file", new Blob([fs.readFileSync(path)]), "voice.ogg");
+      const r = await fetch(v.url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${secret(v.key_file)}` },
+        body: f,
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!r.ok) throw new Error(`could not transcribe (HTTP ${r.status})`);
+      return (await r.json()).text.trim();
+    },
+    commands: () => [...Object.entries(COMMANDS), ...extra].map(([name, [about]]) => ({ name, about })),
+    async command(word, arg = "") {
+      const c = COMMANDS[word] ?? extra.get(word);
+      if (c) return redact((await c[1](arg.trim().split(/\s+/)[0].toLowerCase(), arg.trim())) || "Nothing to show.");
+      return `Write normally to talk to ${chat.target}. Start with /${names()[0]} or @${names()[0]} to reach a specific one, or reply to its message.\n\n${core
+        .commands()
+        .map((x) => `${x.name}: ${x.about}`)
+        .join("\n")}\n\nOrchestrators: ${names().join(", ")}`;
+    },
+    /** For plugins: a new command in every channel, and a repeating job. */
+    addCommand: (name, about, run) => extra.set(name, [about, run]),
+    async every(ms, run, label) {
+      for (;;) {
+        try {
+          await run();
+        } catch (e) {
+          log(label ?? "job", e.message);
+        }
+        await sleep(ms);
+      }
+    },
+    addChannel: (c) => channels.push(c),
+    start() {
+      for (const b of Object.values(loop.by)) b.running = 0;
+      void core.every(1500, outbox, "outbox");
+      void core.every(20_000, rounds, "rounds");
+    },
+    stop: () => Promise.all(channels.map((c) => c.stop?.())),
+  };
+  return core;
+}

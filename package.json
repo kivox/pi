@@ -1,0 +1,77 @@
+{
+  "name": "@kivox/pi",
+  "version": "0.1.0",
+  "description": "Orchestra for pi: one long-running orchestrator per project, a shared kanban board, model routing with failover, scripted workflows, and your phone as the control room",
+  "type": "module",
+  "license": "MIT",
+  "repository": "github:kivox/pi",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "agents",
+    "orchestration",
+    "kanban",
+    "multi-agent",
+    "telegram",
+    "discord",
+    "a2a"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "orchestra": "bin/orchestra",
+    "pio": "bin/pio",
+    "board": "bin/board",
+    "owner": "bin/owner",
+    "seat": "bin/seat",
+    "avail": "bin/avail",
+    "a2a": "bin/a2a",
+    "offload": "bin/offload",
+    "kb": "bin/kb"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/*.ts"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "changelogPath": "./CHANGELOG.md"
+  },
+  "files": [
+    "bin",
+    "shims",
+    "daemon",
+    "extensions",
+    "lib",
+    "modes",
+    "skills",
+    "workflows",
+    "agents",
+    "systemd",
+    "examples",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "check": "biome check . && tsc --noEmit && shellcheck bin/pio bin/kb bin/offload && npm test",
+    "format": "biome check --write .",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "discord.js": "^14.29.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.0.0",
+    "@earendil-works/pi-coding-agent": "^1.11.0",
+    "@types/node": "^26.0.0",
+    "jiti": "^2.7.0",
+    "typescript": "^7.1.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}

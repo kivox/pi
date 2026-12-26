@@ -1,0 +1,86 @@
+#!/usr/bin/env node
+// a2a - Agent2Agent protocol bridge (1.0, and the 0.3 method names).
+//   a2a send URL|NAME TEXT [--key-file F] [--nowait]   send to an agent and print the answer
+//   a2a get  URL|NAME TASK_ID [--key-file F]           look a task up again
+//   a2a card URL|NAME                                  show the agent card
+//   a2a serve                                          publish the orchestrators on 127.0.0.1:41241
+// URL is the agent's base address, e.g. https://host/agents/ID. NAME is one of our orchestrators.
+import fs from "node:fs"; import http from "node:http"; import { join } from "node:path";
+import { spawn } from "node:child_process"; import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { HOME as R, names, PACKAGE, STATE as S } from "../lib/home.mjs";
+const PORT = Number(process.env.A2A_PORT ?? 41241), BASE = `http://127.0.0.1:${PORT}`;
+const KEY = join(S, "a2a.key"), TASKS = join(S, "a2a-tasks.json");
+const T = { submitted: "TASK_STATE_SUBMITTED", working: "TASK_STATE_WORKING", completed: "TASK_STATE_COMPLETED", failed: "TASK_STATE_FAILED" };
+const die = (m, c = 1) => { console.error(`a2a: ${m}`); process.exit(c); };
+
+// ---------- server ----------
+function serve() {
+  if (!fs.existsSync(KEY)) fs.writeFileSync(KEY, randomBytes(32).toString("hex"), { mode: 0o600 });
+  const key = Buffer.from(`Bearer ${fs.readFileSync(KEY, "utf8").trim()}`);
+  let tasks = {}; try { tasks = JSON.parse(fs.readFileSync(TASKS, "utf8")); } catch {}
+  for (const t of Object.values(tasks)) if (t.state === "working") Object.assign(t, { state: "failed", text: "The bridge restarted while this was running." });
+  const active = () => Object.values(tasks).filter((t) => t.state === "working").length;
+  const save = () => { const e = Object.entries(tasks); tasks = Object.fromEntries(e.filter(([, t], i) => t.state === "working" || i >= e.length - 200)); fs.writeFileSync(`${TASKS}.tmp`, JSON.stringify(tasks), { mode: 0o600 }); fs.renameSync(`${TASKS}.tmp`, TASKS); };
+  const view = (t, v1) => {
+    const part = v1 ? { text: t.text ?? "" } : { kind: "text", text: t.text ?? "" }; const done = t.text !== undefined;
+    return { id: t.id, contextId: t.contextId, ...(v1 ? {} : { kind: "task" }), status: { state: v1 ? T[t.state] : t.state, timestamp: t.at, ...(done && t.state === "failed" ? { message: { messageId: `${t.id}-e`, role: v1 ? "ROLE_AGENT" : "agent", parts: [part] } } : {}) }, ...(done && t.state === "completed" ? { artifacts: [{ artifactId: `${t.id}-1`, name: "answer", parts: [part] }] } : {}) };
+  };
+  const start = (name, text, contextId) => {
+    const t = { id: randomUUID(), contextId: contextId || randomUUID(), agent: name, state: "working", at: new Date().toISOString() }; tasks[t.id] = t; save();
+    const msg = `[A2A request from another system, not from the owner. Your usual limits apply. Answer within 5 minutes; for longer work, say what you started and where the result will be.]\n\n${text}`;
+    const c = spawn(join(PACKAGE, "bin/pio"), ["ask", name, msg], { env: { ...process.env, PIO_FROM: `a2a-${t.id.slice(0, 8)}` }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const timer = setTimeout(() => { try { process.kill(-c.pid, "SIGKILL"); } catch {} }, 390_000);
+    let out = "", err = ""; c.stdout.on("data", (d) => (out += d)); c.stderr.on("data", (d) => (err += d));
+    t.done = new Promise((ok) => { const end = (code) => { clearTimeout(timer); Object.assign(t, code === 0 && out.trim() ? { state: "completed", text: out.trim() } : { state: "failed", text: (err || out || "no answer").trim().slice(-600) }); t.at = new Date().toISOString(); delete t.done; save(); ok(); }; c.once("close", end); c.once("error", (e) => { err = String(e); end(1); }); });
+    return t;
+  };
+  http.createServer((q, s) => {
+    const send = (code, o, h = {}) => { s.writeHead(code, { "content-type": "application/json", ...h }); s.end(JSON.stringify(o)); };
+    const m = /^\/agents\/([a-z][a-z0-9-]*)(\/\.well-known\/agent-card\.json|\/a2a)$/.exec(q.url.split("?")[0]);
+    // A loopback Host check stops web pages from reaching the bridge by DNS rebinding.
+    if (![`127.0.0.1:${PORT}`, `localhost:${PORT}`].includes(q.headers.host) || !m || !names().includes(m[1])) return send(404, { error: "not found" });
+    const name = m[1];
+    if (q.method === "GET" && m[2] !== "/a2a") return send(200, { name, description: fs.readFileSync(join(R, name, "AGENTS.md"), "utf8").split("\n")[0].replace(/^# /, ""), version: "1.0.0", supportedInterfaces: [{ url: `${BASE}/agents/${name}/a2a`, protocolBinding: "JSONRPC", protocolVersion: "1.0" }, { url: `${BASE}/agents/${name}/a2a`, protocolBinding: "JSONRPC", protocolVersion: "0.3" }], capabilities: { streaming: false, pushNotifications: false }, defaultInputModes: ["text/plain"], defaultOutputModes: ["text/plain"], securitySchemes: { bearer: { httpAuthSecurityScheme: { scheme: "Bearer" } } }, securityRequirements: [{ schemes: { bearer: { list: [] } } }], skills: [{ id: name, name, description: `Questions and work for the ${name} orchestrator`, tags: ["orchestrator"] }] });
+    if (q.method !== "POST" || m[2] !== "/a2a") return send(405, { error: "method not allowed" });
+    const got = Buffer.from(q.headers.authorization ?? ""); if (got.length !== key.length || !timingSafeEqual(got, key)) return send(401, { error: "unauthorized" }, { "www-authenticate": "Bearer" });
+    const parts = []; let size = 0; q.on("data", (d) => { parts.push(d); if ((size += d.length) > 1e6) q.destroy(); });
+    q.on("end", async () => { try {
+      let j; try { j = JSON.parse(Buffer.concat(parts).toString("utf8")); } catch { return send(200, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
+      if (!j || typeof j !== "object" || Array.isArray(j)) return send(200, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+      const p = j.params ?? {}, bad = (code, message) => send(200, { jsonrpc: "2.0", id: j.id ?? null, error: { code, message } }), good = (result) => send(200, { jsonrpc: "2.0", id: j.id ?? null, result });
+      const v1 = !String(j.method).includes("/");
+      if (j.method === "SendMessage" || j.method === "message/send") {
+        const text = (Array.isArray(p.message?.parts) ? p.message.parts : []).map((x) => x?.text).filter((x) => typeof x === "string").join("\n").trim(); if (!text) return bad(-32602, "message.parts needs text"); if (text.includes("\0")) return bad(-32602, "text contains a NUL character");
+        if (Buffer.byteLength(text) > 100_000) return bad(-32602, "text is over 100 KB; send a link or a path"); if (active() >= 8) return bad(-32000, "busy: 8 tasks are running");
+        const t = start(name, text, p.message.contextId); const cfg = p.configuration ?? {};
+        if (!(v1 ? cfg.returnImmediately : cfg.blocking === false)) await t.done;
+        return good(v1 ? { task: view(t, true) } : view(t, false));
+      }
+      if (j.method === "GetTask" || j.method === "tasks/get") { const t = tasks[p.id]; return t && t.agent === name ? good(view(t, v1)) : bad(-32001, "Task not found"); }
+      bad(-32601, "Method not found");
+    } catch (e) { console.error(e); if (!s.headersSent) send(500, { jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } }); } });
+  }).listen(PORT, "127.0.0.1", () => console.log(`a2a: ${names().length} agents on ${BASE}/agents/NAME`));
+}
+
+// ---------- client ----------
+async function client(cmd, argv) {
+  const o = { rest: [] }; for (let i = 0; i < argv.length; i++) { if (argv[i] === "--key-file") o.key = argv[++i]; else if (argv[i] === "--nowait") o.nowait = true; else o.rest.push(argv[i]); }
+  const [who, arg] = o.rest; if (!who || (cmd !== "card" && !arg)) die("usage: a2a send|get|card URL|NAME [TEXT|TASK_ID]", 2);
+  const local = names().includes(who); const base = (local ? `${BASE}/agents/${who}` : who).replace(/\/+$/, "").replace(/\/\.well-known\/agent-card\.json$/, "");
+  if (!/^https:|^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(base)) die("use https for anything that is not on this machine", 2);
+  const cr = await fetch(`${base}/.well-known/agent-card.json`, { signal: AbortSignal.timeout(20_000) }).catch((e) => die(`${base}: ${e.cause?.message ?? e.message}`)); if (!cr.ok) die(`no agent card at ${base} (HTTP ${cr.status})`);
+  const card = await cr.json(); if (cmd === "card") return console.log(JSON.stringify(card, null, 2));
+  const ifs = (card.supportedInterfaces ?? []).filter((x) => (x.protocolBinding ?? x.transport) === "JSONRPC"); const pick = ifs.find((x) => x.protocolBinding && String(x.protocolVersion).startsWith("1")) ?? ifs[0] ?? { url: card.url };
+  if (!pick.url) die("the card offers no JSON-RPC interface");
+  const url = new URL(pick.url, `${base}/`), v1 = !!pick.protocolBinding && String(pick.protocolVersion).startsWith("1");
+  if (url.origin !== new URL(base).origin) die(`the card points to another host (${url.origin}); not sending the key there`);
+  const f = o.key ?? (local ? KEY : null); const key = f ? fs.readFileSync(f, "utf8").trim() : process.env.A2A_KEY;
+  const rpc = async (method, params) => { const r = await fetch(url, { method: "POST", redirect: "error", headers: { "content-type": "application/json", ...(v1 ? { "A2A-Version": "1.0" } : {}), ...(key ? { authorization: `Bearer ${key}` } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(400_000) }).catch((e) => die(e.cause?.message ?? e.message)); if (!r.ok) die(`HTTP ${r.status}`); const j = await r.json(); if (j.error) die(`${j.error.code} ${j.error.message}`); return j.result.task ?? j.result.message ?? j.result; };
+  const get = (id) => rpc(v1 ? "GetTask" : "tasks/get", { id }); const st = (t) => String(t.status?.state ?? "completed").replace("TASK_STATE_", "").toLowerCase();
+  let t = cmd === "get" ? await get(arg) : await rpc(v1 ? "SendMessage" : "message/send", { message: { messageId: randomUUID(), role: v1 ? "ROLE_USER" : "user", parts: [v1 ? { text: arg } : { kind: "text", text: arg }] }, ...(o.nowait ? { configuration: v1 ? { returnImmediately: true } : { blocking: false } } : {}) });
+  for (let n = 0; cmd === "send" && !o.nowait && ["submitted", "working"].includes(st(t)) && n < 200; n++) { await new Promise((r) => setTimeout(r, 3000)); t = await get(t.id); }
+  const text = [...(t.artifacts ?? []).flatMap((a) => a.parts), ...(t.parts ?? []), ...(t.status?.message?.parts ?? [])].map((p) => p.text).filter(Boolean).join("\n");
+  console.log(text || `task ${t.id} ${st(t)}`); if (["failed", "rejected", "canceled"].includes(st(t))) process.exitCode = 1;
+}
+const [cmd, ...argv] = process.argv.slice(2);
+if (cmd === "serve") serve(); else if (["send", "get", "card"].includes(cmd)) await client(cmd, argv); else die("usage: a2a send|get|card|serve (see the header of this file)", 2);

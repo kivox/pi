@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""avail - track every seat and provider, notice quota resets, and put freed seats to work.
+
+  avail            one line per seat and per route (reads the last refresh)
+  avail refresh    probe what is due, then start queued work on seats that came back (run by orchestra-avail.timer)
+  avail refresh --all   probe everything now
+  avail json       raw state
+
+A seat is due when its last probe is older than its interval, when one of its windows has reset since, or when its cooldown ends.
+State: ~/.local/state/orchestra/availability.json. Probes use each CLI's own quota command; no prompts are spent on seats.
+"""
+import fcntl, json, os, pathlib, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+PKG = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("ORCHESTRA_HOME", pathlib.Path.home() / "orchestra"))  # seats, routes and probes.py are yours
+sys.path.insert(0, str(ROOT / "lib"))
+try:
+    import probes  # noqa: E402
+except ModuleNotFoundError as e:
+    if e.name != "probes":
+        raise
+    probes = None
+
+H = pathlib.Path.home()
+S = pathlib.Path(os.environ.get("ORCH_STATE", H / ".local/state/orchestra"))
+F, COOL = S / "availability.json", S / "cool"
+REG = json.loads((ROOT / "seats.json").read_text())["seats"]
+ROUTES = json.loads((ROOT / "routes.json").read_text())["routes"]
+REGISTRY = pathlib.Path(getattr(probes, "REGISTRY", ROOT / "providers.json"))
+EVERY = getattr(probes, "EVERY", {})  # seconds between readings, per kind; 900 when not listed
+now = time.time
+
+
+def load(p, d):
+    try:
+        return json.loads(pathlib.Path(p).read_text())
+    except (OSError, ValueError):
+        return d
+
+
+def save(p, v):
+    t = f"{p}.{os.getpid()}.tmp"
+    fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(v, f, indent=1)
+    os.replace(t, p)
+
+
+def epoch(s):
+    return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()) if s else None
+
+
+def when(t):
+    if not t:
+        return "?"
+    d = datetime.fromtimestamp(t, timezone.utc)
+    return d.strftime("%H:%MZ") if t - now() < 86400 else d.strftime("%a %d %b %H:%MZ")
+
+
+def jobs():
+    """Your quota probes: ORCHESTRA_HOME/lib/probes.py, `jobs(seats) -> {probe id: (kind, callable, [seat ids])}`. Without it, only cooldowns are tracked."""
+    return probes.jobs(REG) if probes else {}
+
+
+def norm(seat, r):
+    """Probe result -> one seat's row. agy reports two quota pools per account; each becomes its own seat."""
+    wins = [{"name": w["name"], "used_pct": w["used_pct"], "resets_at": epoch(w["resets_at"])} for w in r["windows"] if w.get("used_pct") is not None]
+    pool = REG.get(seat, {}).get("pool")
+    state = r["state"]
+    if pool:
+        g = [w for w in wins if w["name"].lower().startswith("gemini") == (pool == "gemini")]
+        wins = [{**w, "name": w["name"].split("/")[-1].strip()} for w in g]
+        if state in ("live", "limited"):
+            state = "limited" if any(w["used_pct"] >= 100 for w in wins) else "live" if wins else "dead"
+    names = {"five_hour": "5h", "seven_day": "weekly", "seven_day_opus": "weekly opus", "seven_day_sonnet": "weekly sonnet"}
+    wins = [{**w, "name": names.get(w["name"], w["name"])} for w in wins]
+    note = r["note"].split(";")[0][:120] if state not in ("live",) else ""
+    if pool and state == "dead":
+        note = "this account has no such model pool"
+    return {"state": state, "windows": wins, "until": max([w["resets_at"] or 0 for w in wins if w["used_pct"] >= 98], default=0) or None,
+            "checked_at": int(now()), "source": r["source"][:80], "note": note}
+
+
+def cooled(seat):
+    c = load(COOL / f"{seat}.json", None)
+    return c if c and c["until"] > now() else None
+
+
+def ok(seat, row):
+    if cooled(seat):
+        return False
+    if row["state"] in ("loggedout", "dead"):
+        return False
+    # "weekly opus" limits only that model, so it doesn't close the account. A full window without a reset time stays closed until a new reading.
+    full = [w for w in row["windows"] if w["used_pct"] >= 98 and "opus" not in w["name"] and "sonnet" not in w["name"]]
+    if any((w["resets_at"] or now() + 1) > now() for w in full):
+        return False
+    return row["state"] != "limited" or any(w["used_pct"] >= 98 for w in row["windows"])
+
+
+def due(kind, rows):
+    if not rows or any(r is None for r in rows):
+        return True
+    t = min(r["checked_at"] for r in rows)
+    if now() - t > EVERY.get(kind, 900):
+        return True
+    return any(t < (w["resets_at"] or 0) <= now() for r in rows for w in r["windows"])
+
+
+def refresh(everything):
+    S.mkdir(parents=True, exist_ok=True)
+    lock = open(S / ".avail.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return print("another refresh is running")
+    old = load(F, {"seats": {}})
+    rows = dict(old["seats"])
+    was = {s: ok(s, r) for s, r in rows.items()}
+    was.update({s: False for s in REG if load(COOL / f"{s}.json", None)})
+    todo = {k: v for k, v in jobs().items() if everything or due(v[0], [rows.get(s) for s in v[2]])}
+    with ThreadPoolExecutor(3) as ex:
+        for (k, (kind, _, seats)), r in zip(todo.items(), ex.map(lambda v: safe(v[1]), todo.values())):
+            for s in seats:
+                if r is None and s in rows:
+                    continue  # keep the last good reading; it goes stale visibly through checked_at
+                new = norm(s, r or probes.result(s, "unknown", note="probe failed"))
+                if new["state"] == "unknown" and not new["windows"] and rows.get(s, {}).get("windows"):
+                    new["windows"] = rows[s]["windows"]  # an inconclusive reading must not erase a known limit
+                rows[s] = new
+    for f in COOL.glob("*.json"):  # expired seat cooldowns are over
+        c = load(f, None)
+        if not f.name.startswith("model__") and c and c["until"] <= now():
+            f.unlink(missing_ok=True)
+    for s, r in rows.items():
+        r["ok"] = ok(s, r)
+    reg = load(REGISTRY, {})
+    providers = {}
+    for c in reg.get("credentials", []):
+        p = providers.setdefault(c.get("provider") or "?", {"working": 0, "failing": 0})
+        p["working" if c.get("status") == "WORKING" else "failing"] += 1
+    save(F, {"generated_at": int(now()), "seats": rows, "providers": providers, "providers_at": reg.get("generated_at")})
+    back = [s for s, r in rows.items() if ok(s, r) and was.get(s) is False and r["state"] != "unknown"]
+    print(f"checked {len(todo)} accounts")
+    d = subprocess.run([str(PKG / "bin/seat"), "dispatch"], capture_output=True, text=True, timeout=60)
+    if d.stdout.strip():
+        print(d.stdout.strip())
+    if back:
+        tell(back, rows)
+
+
+def safe(fn):
+    try:
+        return fn()
+    except Exception as e:  # one broken probe must not stop the others
+        print(f"probe error: {type(e).__name__}", file=sys.stderr)
+        return None
+
+
+def tell(back, rows):
+    seats = [s for s in back if s in REG]
+    if not seats:
+        return
+    line = "; ".join(f"{s} ({', '.join(f'{w['name']} {100 - w['used_pct']:.0f}% left' for w in rows[s]['windows']) or 'quota unknown'})" for s in seats)
+    msg = f"Quota is back on {line}. If your backlog has work that fits, delegate it with the seat-* agents now."
+    print(msg)
+    cli = H / ".pi/agent/npm/node_modules/pi-intercom/cli.mjs"
+    subprocess.run(["node", str(cli), "send", "--name", "availability", "--to", "hq", "--text", msg], capture_output=True, timeout=20)
+
+
+def show():
+    d = load(F, None)
+    if not d:
+        return print("no data yet: run `avail refresh`")
+    print(f"refreshed {int(now() - d['generated_at']) // 60} min ago")
+    for s in [*REG, *[k for k in d["seats"] if k.startswith("api:")]]:
+        r, c = d["seats"].get(s), cooled(s)
+        if not r:
+            print(f"  {'wait' if c else 'open'}  {s:<22}" + (f"{c['reason']}, back {when(c['until'])}" if c else "no quota readout"))
+            continue
+        w = " | ".join(f"{x['name']} {max(0, 100 - x['used_pct']):.0f}% left, resets {when(x['resets_at'])}" for x in r["windows"] if (x["resets_at"] or now() + 1) > now())
+        why = c["reason"] + ", back " + when(c["until"]) if c else r["note"]
+        print(f"  {'live' if ok(s, r) else 'wait'}  {s:<22}{w}{'  ' + why if why and not (ok(s, r) and w) else ''}")
+    for name, r in ROUTES.items():
+        up = [m for m in r["models"] if not (load(COOL / ('model__' + ''.join(ch if ch.isalnum() or ch in '_.-' else '_' for ch in m) + '.json'), {"until": 0})["until"] > now())]
+        print(f"  auto/{name:<6} next: {', '.join(up[:3]) or 'nothing healthy'}  ({len(up)}/{len(r['models'])} not cooling)")
+
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "show"
+if cmd == "refresh":
+    refresh("--all" in sys.argv)
+elif cmd == "json":
+    print(F.read_text())
+elif cmd == "show":
+    show()
+else:
+    sys.exit(__doc__)

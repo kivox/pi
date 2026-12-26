@@ -1,0 +1,60 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { Worker } from "node:worker_threads";
+
+process.env.ORCH_STATE = mkdtempSync(join(tmpdir(), "orch-"));
+const { openBoard, render } = await import("../lib/board.mjs");
+const known = () => ["hq", "app", "fleet"];
+const board = (me, file, sent = []) => openBoard({ me, file, known, notify: (to, m) => sent.push([to, m.text]) });
+const file = () => join(mkdtempSync(join(tmpdir(), "board-")), "b.db");
+
+test("a card for someone else lands in their inbox and they are told", () => {
+  const sent = [];
+  const b = board("app", file(), sent);
+  assert.equal(b.add({ title: "Fix DNS", project: "fleet", ready: true }).card.col, "inbox");
+  assert.equal(b.add({ title: "Mine", ready: true }).card.col, "ready");
+  assert.deepEqual(
+    sent.map((x) => x[0]),
+    ["fleet"],
+  );
+  assert.equal(b.add({ title: "fix dns", project: "fleet" }).isNew, false);
+});
+
+test("a card waits for the cards it depends on, and is announced when they finish", () => {
+  const f = file();
+  const sent = [];
+  const a = board("app", f, sent);
+  const first = a.add({ title: "First", ready: true }).card;
+  const h = board("hq", f);
+  const second = h.add({ title: "Second", project: "fleet", after: [first.id], ready: true }).card;
+  const fleet = board("fleet", f);
+  assert.throws(() => fleet.take(second.id), /waits for #1/);
+  assert.equal(fleet.take(), undefined);
+  assert.throws(() => a.done(first.id, "ok"), /what was proven/);
+  a.done(first.id, "ran the test, 12 passed");
+  assert.match(sent.at(-1)[1], /#2 "Second" can start/);
+  assert.equal(fleet.take().id, second.id);
+});
+
+test("only one of many processes gets a card", async () => {
+  const f = file();
+  board("app", f).add({ title: "Once", ready: true });
+  const code = `import("${new URL("../lib/board.mjs", import.meta.url)}").then(({openBoard})=>{const {parentPort}=require("node:worker_threads");const b=openBoard({me:"app",file:${JSON.stringify(f)},known:()=>["app"]});let r;try{r=!!b.take(1)}catch{r=false}parentPort.postMessage(r)})`;
+  const got = await Promise.all(
+    Array.from({ length: 8 }, () => new Promise((ok, no) => new Worker(code, { eval: true }).once("message", ok).once("error", no))),
+  );
+  assert.equal(got.filter(Boolean).length, 1);
+});
+
+test("rules for moving", () => {
+  const b = board("app", file());
+  const { id } = b.add({ title: "T", ready: true }).card;
+  assert.throws(() => b.move(id, "blocked"), /what it waits for/);
+  assert.throws(() => b.move(id, "done"), /use take, done or drop/);
+  assert.throws(() => b.get("7; DROP TABLE card"), /no card/);
+  b.move(id, "blocked", "the DNS change");
+  assert.match(render(b.cards()), /BLOCKED \(1\)\n {2}#1 T/);
+});

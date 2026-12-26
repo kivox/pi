@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+const root = mkdtempSync(join(tmpdir(), "orch-"));
+process.env.ORCHESTRA_HOME = join(root, "home");
+process.env.ORCH_STATE = join(root, "state");
+mkdirSync(process.env.ORCHESTRA_HOME);
+mkdirSync(join(process.env.ORCH_STATE, "live"), { recursive: true });
+writeFileSync(join(process.env.ORCHESTRA_HOME, "projects.json"), JSON.stringify({ orchestrators: { hq: {}, app: { loop: true } } }));
+// Both count as running, so nothing tries to start pi.
+for (const n of ["hq", "app"])
+  writeFileSync(join(process.env.ORCH_STATE, "live", `${n}.json`), JSON.stringify({ up: true, busy: false, pid: process.pid, at: Date.now() }));
+const { chunks, createCore, readRound, redact } = await import("../daemon/core.mjs");
+const { toOutbox } = await import("../lib/home.mjs");
+const until = async (f) => {
+  for (let i = 0; i < 60; i++) {
+    if (f()) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.fail("timed out");
+};
+const inbox = (n) =>
+  readdirSync(join(process.env.ORCH_STATE, "inbox", n)).map((f) => JSON.parse(readFileSync(join(process.env.ORCH_STATE, "inbox", n, f), "utf8")));
+
+test("round endings", () => {
+  assert.deepEqual(readRound("Did it.\n\nROUND: wait 90"), { text: "Did it.", minutes: 90 });
+  assert.deepEqual(readRound("Did it.\n**ROUND: more**"), { text: "Did it.", minutes: 2 });
+  assert.equal(readRound("ROUND: done").minutes, 720);
+  assert.equal(readRound("ROUND: wait 0").minutes, 60);
+  assert.deepEqual(readRound("no ending"), { text: "no ending", minutes: 45 });
+  assert.equal(readRound("ROUND: more\nstill talking").minutes, 45);
+});
+
+test("secrets never reach a chat", () => {
+  const t = redact(`token ghp_${"a".repeat(36)} url postgres://u:hunter2@db/x bot 1234567890:${"A".repeat(35)}`);
+  assert.ok(!/ghp_|hunter2|AAAA/.test(t), t);
+  assert.match(t, /postgres:\/\/u:\[hidden\]@db/);
+});
+
+test("long text is split at line ends and nothing is lost", () => {
+  const text = Array.from({ length: 300 }, (_, i) => `line ${i}`).join("\n");
+  const parts = chunks(text, 500);
+  assert.ok(parts.every((p) => p.length <= 500));
+  assert.equal(parts.join("\n"), text);
+});
+
+test("questions, approvals and routing through channels", async () => {
+  const seen = [];
+  const channel = (name, quiet) => ({
+    name,
+    quiet,
+    say: async (agent, text, o) => seen.push([name, agent, text, o?.replyTo]),
+    ask: async (q) => (seen.push([name, "ask", q.question]), `m-${name}`),
+  });
+  const core = createCore();
+  core.addChannel(channel("phone", true));
+  core.addChannel(channel("desk", false));
+  core.start();
+
+  toOutbox({ kind: "say", agent: "app", text: "small news" });
+  toOutbox({ kind: "say", agent: "app", text: "big news", loud: true });
+  await until(() => seen.length === 3);
+  assert.deepEqual(
+    seen.map((x) => `${x[0]}:${x[2]}`),
+    ["desk:small news", "phone:big news", "desk:big news"],
+  );
+
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v2?", approve: true });
+  await until(() => core.open()[0]?.refs?.desk);
+  const q = core.open()[0];
+  assert.equal(core.origin("phone", "m-phone"), `q:${q.id}`);
+  assert.match(await core.answer(q.id, { index: 1 }, "phone"), /Always allow/);
+  assert.match(await core.answer(q.id, { index: 2 }, "phone"), /Already answered/);
+  assert.match(readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"), /app: Deploy v2\?/);
+  assert.match(
+    inbox("app")
+      .map((m) => m.text)
+      .join(),
+    /Answer: Always allow/,
+  );
+  assert.match(await core.answer("../../x", { text: "y" }), /not a question id/);
+
+  seen.length = 0;
+  toOutbox({ kind: "turn", agent: "hq", text: "Here you go", routes: [{ via: "phone", id: 7 }] });
+  await until(() => seen.length);
+  assert.deepEqual(seen, [["phone", "hq", "Here you go", 7]]);
+
+  core.addCommand("ping", "Test", () => "pong");
+  assert.equal(await core.command("ping"), "pong");
+  assert.match(await core.command("status"), /working|idle/);
+  assert.match(await core.command("pause", "app"), /Paused work rounds for app/);
+  assert.match(await core.command("nonsense"), /Orchestrators: hq, app/);
+  setTimeout(() => process.exit(), 200).unref(); // the timers in core keep running
+});

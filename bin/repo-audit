@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""repo-audit [ROOT...] - which local clones and worktrees can go? Read-only.
+  safe    everything is on a remote: clean tree, no stash, no commit that exists only here, no untracked files
+  keep    has something that exists only on this machine (says what)
+Prints size, last commit and why. --json for machines. Default root: ~/src ~/ops ~/Projects."""
+import json, os, subprocess, sys, time, concurrent.futures as cf
+H = os.path.expanduser('~'); roots = [a for a in sys.argv[1:] if a[0] != '-'] or [H + '/src', H + '/ops', H + '/Projects']
+def g(d, *a, t=25):
+    try: r = subprocess.run(['git', '-C', d, '-c', 'core.fsmonitor=false', *a], capture_output=True, text=True, timeout=t, env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'RTK_DISABLED': '1'}); return r.stdout.strip() if r.returncode == 0 else None
+    except subprocess.TimeoutExpired: return None
+found = []
+for r in roots:
+    for d, sub, files in os.walk(r):
+        if '.git' in sub or '.git' in files: found.append(d)
+        sub[:] = [s for s in sub if s not in ('node_modules', '.git', 'target', 'vendor', '.venv', 'dist', '.svelte-kit')]
+def look(d):
+    wt = os.path.isfile(d + '/.git'); st = g(d, 'status', '--porcelain', '--untracked-files=normal'); why = []
+    if st is None: return dict(path=d, worktree=wt, verdict='keep', why=['git status failed or timed out'], last='', mb=0, branch='')
+    if st: n = st.splitlines(); why.append(f"{sum(not x.startswith('??') for x in n)} changed, {sum(x.startswith('??') for x in n)} untracked")
+    if not wt:
+        if g(d, 'stash', 'list'): why.append('stash')
+        if not g(d, 'remote'): why.append('no remote')
+    only = g(d, 'log', '--oneline', *(['HEAD'] if wt else ['--branches', 'HEAD']), '--not', '--remotes')
+    if only is None or only: why.append(f"{len((only or '?').splitlines())} commits only here")
+    busy = [p for p in ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD') if os.path.exists(os.path.join(g(d, 'rev-parse', '--absolute-git-dir') or '/x', p))]
+    if busy: why.append('operation in progress')
+    if not wt and len((g(d, 'worktree', 'list', '--porcelain') or '').split('worktree ')) > 2: why.append('has worktrees')
+    mb = 0
+
+    return dict(path=d, worktree=wt, verdict='keep' if why else 'safe', why=why, last=g(d, 'log', '-1', '--format=%cs') or '', mb=mb, branch=g(d, 'branch', '--show-current') or '')
+with cf.ThreadPoolExecutor(8) as ex: R = sorted(ex.map(look, found), key=lambda x: -x['mb'])
+if '--json' in sys.argv: print(json.dumps(R)); sys.exit()
+for v in ('safe', 'keep'):
+    x = [r for r in R if r['verdict'] == v]; print(f"== {v}: {len(x)} checkouts, {sum(r['mb'] for r in x) / 1024:.1f} GB")
+    for r in x[:60]: print(f"{r['mb']:>6} MB {r['last']} {'wt ' if r['worktree'] else 'repo'} {r['path'].replace(H, '~')} [{r['branch']}] {'; '.join(r['why'])}")

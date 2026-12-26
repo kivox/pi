@@ -1,0 +1,12 @@
+[Unit]
+Description=Orchestra: chat channels and work rounds
+After=network-online.target
+
+[Service]
+Environment=PATH={{PATH}}
+ExecStart={{NODE}} {{PACKAGE}}/bin/orchestrad
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,26 @@
+{
+  "limits": { "minFreeMb": 2500, "maxHostSeats": 4, "waitS": 900 },
+  "seats": {
+    "codex": {
+      "vendor": "openai",
+      "kind": "codex",
+      "bin": "codex",
+      "account": "codex",
+      "max": 2,
+      "classes": { "code": { "rank": 1 }, "review": { "rank": 2 }, "plan": { "rank": 2 }, "research": { "rank": 3 } }
+    },
+    "claude": {
+      "vendor": "anthropic",
+      "kind": "claude",
+      "bin": "claude",
+      "account": "claude",
+      "max": 1,
+      "classes": {
+        "plan": { "model": "opus", "rank": 1 },
+        "review": { "model": "sonnet", "rank": 1 },
+        "code": { "model": "sonnet", "rank": 2 },
+        "write": { "model": "sonnet", "rank": 1 }
+      }
+    }
+  }
+}

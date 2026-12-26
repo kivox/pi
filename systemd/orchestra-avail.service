@@ -1,0 +1,9 @@
+[Unit]
+Description=Orchestra: read account quotas and start queued work when a window resets
+
+[Service]
+Type=oneshot
+Environment=PATH={{PATH}} TMPDIR=%h/.cache/orchestra/tmp
+ExecStart={{PACKAGE}}/bin/avail refresh
+TimeoutStartSec=400
+Nice=10

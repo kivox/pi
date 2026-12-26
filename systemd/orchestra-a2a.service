@@ -1,0 +1,11 @@
+[Unit]
+Description=Orchestra: A2A bridge to the orchestrators (this machine only)
+
+[Service]
+Environment=PATH={{PATH}} TMPDIR=%h/.cache/orchestra/tmp
+ExecStart={{NODE}} {{PACKAGE}}/bin/a2a serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

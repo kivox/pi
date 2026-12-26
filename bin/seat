@@ -1,0 +1,337 @@
+#!/usr/bin/env node
+// seat - run one task on the best available CLI subscription (codex, agy, claude, opencode, commandcode, subq ...).
+// Picks by class, live quota and "use it before it resets"; moves to the next seat on a limit; ACP where the CLI speaks it.
+//   seat run --class code|review|plan|research|write|long|bulk [--mode read|write|full] [--cwd DIR] [--not vendor,..]
+//            [--seat ID] [--model M] [--timeout S] [--queue] [--notify SESSION] [prompt | stdin]
+//   seat status [--json]   seat pick --class C   seat queue   seat cancel ID   seat dispatch   seat clear SEAT
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { HOME as ROOT, STATE as S } from "../lib/home.mjs";
+
+const H = homedir();
+const SELF = fileURLToPath(import.meta.url);
+for (const d of ["cool", "leases", "queue", "jobs", "results", "runs"]) fs.mkdirSync(join(S, d), { recursive: true, mode: 0o700 });
+const REG = JSON.parse(fs.readFileSync(join(ROOT, "seats.json"), "utf8"));
+const now = () => Math.floor(Date.now() / 1000);
+const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; } };
+const writeJson = (f, v) => { const t = `${f}.${process.pid}.tmp`; fs.writeFileSync(t, JSON.stringify(v, null, 1), { mode: 0o600 }); fs.renameSync(t, f); };
+const iso = (t) => (t ? new Date(t * 1000).toISOString().slice(0, 16) + "Z" : "?");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- availability ----------
+function health(id, model = "") {
+  const c = readJson(join(S, "cool", `${id}.json`));
+  if (c && c.until > now()) return { ok: false, why: c.reason, until: c.until };
+  const a = readJson(join(S, "availability.json"), { seats: {} }).seats[id];
+  if (!a) return { ok: true, why: "not probed", windows: [] };
+  // "weekly opus" limits only Opus: it must not take the account away from other models.
+  const windows = (a.windows ?? []).filter((w) => { const only = /\b(opus|sonnet)\b/.exec(w.name)?.[1]; return !only || model.includes(only); }).map((w) => (w.resets_at && w.resets_at <= now() ? { ...w, used_pct: 0 } : w));
+  const full = windows.filter((w) => w.used_pct >= 98);
+  if (full.length) return { ok: false, why: `${full[0].name} window used up`, until: Math.max(...full.map((w) => w.resets_at ?? 0)) || undefined, windows };
+  if (["loggedout", "dead"].includes(a.state)) return { ok: false, why: a.note || a.state, windows };
+  if (a.state === "limited" && !(a.windows ?? []).some((w) => w.used_pct >= 98) && !(a.until && a.until <= now())) return { ok: false, why: a.note || "limited", until: a.until, windows };
+  return { ok: true, windows };
+}
+// Percent of quota per hour that would have to be burnt to finish the window: high means it is about to expire unused.
+function expiry(windows = []) {
+  const w = windows.filter((x) => x.resets_at > now() && (x.resets_at - now()) > 5 * 3600 || /week|7d/.test(x.name)).at(-1);
+  if (!w?.resets_at) return 0;
+  return Math.min(12, (5 * (100 - w.used_pct)) / Math.max(1, (w.resets_at - now()) / 3600));
+}
+function cool(id, until, reason) { writeJson(join(S, "cool", `${id}.json`), { until, reason: String(reason).slice(0, 200), at: now() }); }
+
+// ---------- leases (host-wide) ----------
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+function leases() {
+  const out = [];
+  for (const f of fs.readdirSync(join(S, "leases"))) {
+    if (!f.endsWith(".json")) continue;
+    const l = readJson(join(S, "leases", f));
+    if (l && (alive(l.pid) || (l.child && alive(-l.child)))) out.push(l); else fs.rmSync(join(S, "leases", f), { force: true });
+  }
+  return out;
+}
+const freeMb = () => Math.floor(+/MemAvailable:\s+(\d+)/.exec(fs.readFileSync("/proc/meminfo", "utf8"))[1] / 1024);
+// SQLite's write lock is released by the kernel when a process dies, so a crash can't leave it behind.
+function locked(fn) {
+  const db = new DatabaseSync(join(S, "lock.db"), { timeout: 15000 });
+  try { db.exec("BEGIN IMMEDIATE"); const r = fn(); db.exec("COMMIT"); return r; } finally { db.close(); }
+}
+
+function ranked(o, skip = new Set()) {
+  const L = leases();
+  return Object.entries(REG.seats)
+    .filter(([id, s]) => (o.seat ? id === o.seat || s.bin === o.seat : s.classes[o.class]) && !skip.has(id) && !(o.not ?? []).includes(s.vendor))
+    .map(([id, s]) => {
+      const cls = s.classes[o.class] ?? Object.values(s.classes)[0];
+      const h = health(id, o.model ?? cls.model ?? ""); const busy = L.filter((l) => l.account === s.account).length;
+      const used = Math.max(0, ...(h.windows ?? []).map((w) => w.used_pct ?? 0));
+      return { id, s, h, busy, model: o.model ?? cls.model, score: cls.rank * 10 - expiry(h.windows) + used / 20 + busy * 15 + (h.why === "not probed" ? 5 : 0) + Math.random() };
+    }).sort((a, b) => a.score - b.score);
+}
+async function acquire(o, skip) {
+  const t0 = now();
+  for (;;) {
+    const got = locked(() => {
+      const c = ranked(o, skip).filter((x) => x.h.ok);
+      if (!c.length) return { none: true };
+      if (freeMb() < REG.limits.minFreeMb || leases().length >= REG.limits.maxHostSeats) return null;
+      const x = c.find((y) => y.busy < y.s.max);
+      if (!x) return null;
+      const f = join(S, "leases", `${x.id}.${process.pid}.${Date.now()}.json`);
+      const lease = { pid: process.pid, seat: x.id, account: x.s.account, at: now() }; writeJson(f, lease);
+      return { ...x, started: (child) => writeJson(f, { ...lease, child }), release: () => fs.rmSync(f, { force: true }) };
+    });
+    if (got) return got;
+    if (now() - t0 > REG.limits.waitS) return { timeout: true };
+    await sleep(4000 + Math.random() * 3000);
+  }
+}
+
+// ---------- outcome classification ----------
+const LIMIT = /usage limit|rate.?limit(ed|s? (reached|exceeded))?|too many requests|\b429\b|quota (exceeded|exhausted|reached)|exceeded your .{0,30}quota|resource.?exhausted|limit reached|hit your .{0,20}limit|weekly limit|5-hour limit|insufficient (balance|credit|quota)|out of credits|no credits|all_cooling/i;
+const AUTH = /not logged in|please (run )?.{0,20}log ?in|authentication required|unauthori[sz]ed|\b401\b|invalid api key|token (has )?expired|oauth token/i;
+// Some agents deliver the limit notice as a normal answer. Only a short notice with no work done counts.
+const NOTICE = /^\W{0,6}(third-party |individual |your |you(?:'|’)ve |you have )?.{0,40}\b(quota|limits?)\b.{0,12}(reached|exceeded|exhausted|used up)/i;
+function resetFrom(text) {
+  const t = String(text); let m;
+  if ((m = /reset[^\n]{0,40}?(\d{4}-\d\d-\d\dT[\d:.]+Z?)/i.exec(t))) return Math.floor(Date.parse(m[1]) / 1000);
+  if ((m = /resets?_?at"?\s*[:=]\s*(\d{10})/i.exec(t))) return +m[1];
+  if ((m = /(?:try again|resets?|retry|refresh(?:es)?)[^\n]{0,20}? in\s+((?:\d+\s*(?:d(?:ays?)?|h(?:ours?)?|m(?:in(?:utes?)?)?|s(?:ec(?:onds?)?)?)[ ,]*(?:and )?)+)/i.exec(t))) {
+    let s = 0; for (const [, n, u] of m[1].matchAll(/(\d+)\s*(d|h|m|s)/gi)) s += +n * { d: 86400, h: 3600, m: 60, s: 1 }[u.toLowerCase()];
+    if (s) return now() + s;
+  }
+  if ((m = /retryAfterMs"?\s*[:=]\s*(\d+)/.exec(t))) return now() + Math.floor(+m[1] / 1000);
+  if ((m = /retry_after"?\s*[:=]\s*(\d+)/i.exec(t))) return now() + +m[1];
+}
+function classify(id, r) {
+  if (r.ok) return "ok";
+  const t = `${r.error ?? ""}\n${(r.err ?? "").slice(-3000)}`;
+  if (r.timedOut) return "timeout";
+  if (LIMIT.test(t)) { const u = resetFrom(t); cool(id, u && u > now() ? u : now() + 1800, (t.match(LIMIT)?.[0] ?? "limit") + (u ? "" : " (reset unknown, retry in 30 min)")); return "limited"; }
+  if (AUTH.test(t)) { cool(id, now() + 6 * 3600, "signed out"); return "auth"; }
+  return "error";
+}
+
+// ---------- runners ----------
+const CLEAN = ["PI_INTERCOM_STABLE_ID", "PI_INTERCOM_SESSION_ID", "ORCH_NAME", "PI_CODING_AGENT_DIR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CONFIG_DIR"];
+function childEnv() { const e = { ...process.env, RTK_DISABLED: process.env.RTK_DISABLED ?? "", SEAT_DEPTH: String(+(process.env.SEAT_DEPTH ?? 0) + 1) }; for (const k of CLEAN) delete e[k]; if (!e.RTK_DISABLED) delete e.RTK_DISABLED; return e; }
+async function killTree(p) {
+  const hit = (sig) => { try { process.kill(-p.pid, sig); return true; } catch { return false; } };
+  hit("SIGTERM"); for (let i = 0; i < 50 && hit(0); i++) await sleep(100);
+  if (hit("SIGKILL")) for (let i = 0; i < 20 && hit(0); i++) await sleep(100);
+}
+// Read mode is enforced by the kernel, not by each agent's settings: the whole disk is read-only except the folders the CLIs
+// keep their own state in, and SSH keys and stored secrets are hidden.
+const RW = [".cache", ".local/state", ".local/share/opencode", ".local/share/pnpm", ".config/opencode", ".codex", ".codex-1", ".codex-2", ".codex-3", ".codex-4", ".claude", ".claude.json", ".claude-account-0", ".claude-account-1", ".claude-account-2", ".claude-account-3", ".agy-accounts", ".gemini", ".commandcode", ".command-code", ".dsh", ".pi", ".opencode", ".npm", ".kiro", ".vibe", ".vibe-accounts", ".local/share/kiro-cli"];
+const HIDE = [".ssh", ".gnupg", ".aws", "ops/secrets"];
+const TMP = process.env.TMPDIR?.startsWith(H) ? process.env.TMPDIR : join(H, ".cache/orchestra/tmp");
+fs.mkdirSync(TMP, { recursive: true, mode: 0o700 });
+function jail(bin, args, o) {
+  if (o.mode !== "read") return [bin, args];
+  const at = (l) => l.map((d) => join(H, d)).filter((d) => fs.existsSync(d));
+  const b = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", ...at(RW).flatMap((d) => ["--bind", d, d]), "--ro-bind", S, S, "--bind", join(S, "runs"), join(S, "runs")];
+  const real = fs.realpathSync(o.cwd); if (real !== "/" && real !== H && !H.startsWith(real + "/")) b.push("--ro-bind", real, real);
+  b.push(...at(HIDE).flatMap((d) => ["--tmpfs", fs.realpathSync(d)])); // last, so no other mount can uncover them
+  return ["bwrap", [...b, "--setenv", "TMPDIR", TMP, "--die-with-parent", "--chdir", o.cwd, "--", bin, ...args]];
+}
+const live = new Set();
+for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, async () => { await Promise.all([...live].map(killTree)); process.exit(143); });
+
+function exec(bin, args, input, o, onLine) {
+  return new Promise((done) => {
+    const p = spawn(...jail(bin, args, o), { cwd: o.cwd, env: childEnv(), stdio: ["pipe", "pipe", "pipe"], detached: true });
+    live.add(p); if (p.pid) o.started?.(p.pid); let out = "", err = "", timedOut = false, buf = "";
+    const timer = setTimeout(() => { timedOut = true; killTree(p); }, o.timeout * 1000);
+    p.on("error", (e) => { clearTimeout(timer); live.delete(p); done({ code: 127, out, err: String(e), timedOut }); });
+    p.stdin.on("error", () => {}); p.stdin.end(input);
+    p.stdout.on("data", (d) => { out = (out + d).slice(-4e6); if (onLine) { buf += d; let n; while ((n = buf.indexOf("\n")) >= 0) { onLine(buf.slice(0, n)); buf = buf.slice(n + 1); } } });
+    p.stderr.on("data", (d) => { err = (err + d).slice(-2e5); });
+    p.on("close", (code) => { clearTimeout(timer); live.delete(p); done({ code, out, err, timedOut }); });
+  });
+}
+async function runCodex(x, prompt, o) {
+  const last = join(S, "runs", `${o.id}.last`);
+  const sb = o.mode === "full" ? ["--dangerously-bypass-approvals-and-sandbox"] : ["--sandbox", o.mode === "write" ? "workspace-write" : "read-only"];
+  if (o.mode === "write") sb.push("-c", "sandbox_workspace_write.network_access=true");
+  const a = ["exec", "--json", "--no-subagents", "--skip-git-repo-check", "-C", o.cwd, ...sb, "-o", last];
+  if (x.model) a.push("-m", x.model);
+  let error, model;
+  const r = await exec(x.s.bin, [...a, "-"], prompt, o, (l) => { try { const j = JSON.parse(l); if (j.type === "error" || j.type === "turn.failed") error = j.message ?? j.error?.message ?? JSON.stringify(j); model ??= j.model; } catch {} });
+  let text = ""; try { text = fs.readFileSync(last, "utf8").trim(); fs.rmSync(last); } catch {}
+  return { ok: r.code === 0 && !!text, text, err: r.err, error: error ?? (r.code ? `exit ${r.code}` : text ? "" : "no final message"), timedOut: r.timedOut, model };
+}
+async function runClaude(x, prompt, o) {
+  const perm = o.mode === "full" ? ["--dangerously-skip-permissions"]
+    : ["--permission-prompts", "none", "--permission-mode", o.mode === "write" ? "acceptEdits" : "dontAsk", "--allowedTools", o.mode === "write" ? "Read,Edit,Write,Glob,Grep,Bash,WebFetch,WebSearch" : "Read,Glob,Grep,WebFetch,WebSearch,Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git status *),Bash(rg *),Bash(ls *)"];
+  const r = await exec(x.s.bin, ["-p", "--output-format", "json", "--no-session-persistence", ...(x.model ? ["--model", x.model] : []), ...perm], prompt, o);
+  const j = (() => { try { const v = JSON.parse(r.out); return Array.isArray(v) ? v.findLast((e) => e.type === "result") : v; } catch {} })();
+  return { ok: r.code === 0 && !!j && !j.is_error && !!j.result, text: j?.result ?? "", err: r.err, error: j?.is_error || !j ? String(j?.result ?? r.out).slice(-800) || `exit ${r.code}` : "", timedOut: r.timedOut, model: j?.modelUsage && Object.keys(j.modelUsage)[0] };
+}
+async function runPrint(x, prompt, o) {
+  const r = await exec(x.s.bin, [...(x.s.args ?? []), ...(x.model ? ["--model", x.model] : []), ...(x.s.stdin ? [] : [prompt])], x.s.stdin ? prompt : "", o);
+  return { ok: r.code === 0 && !!r.out.trim(), text: r.out.trim(), err: r.err, error: r.code ? `exit ${r.code}: ${r.err.slice(-500)}` : "empty output", timedOut: r.timedOut };
+}
+// Read mode: files are already read-only (see jail), so refuse only commands that act outside this process or on the wider system.
+const ACTS = /\b(sudo|ssh|scp|rsync|systemctl|kill|pkill|reboot|shutdown|mkfs|dd|crontab|at)\b|\brm\b|\bgit\s+(-C\s+\S+\s+)?(push|commit|reset|checkout|switch|merge|rebase|clean|stash|fetch|pull|tag|branch\s+-)|\bgh\s+\w+\s+(create|merge|delete|edit|close|comment|review|run|rerun|cancel|upload)|\bgh\s+api\b.*(-X|--method|-f\b|-F\b)|\b(nomad|consul|wrangler|hcloud|stripe|psql|redis-cli|kubectl|terraform|docker|podman|vercel|neonctl|tcp|herdr|pio|seat)\b|\b(npm|pnpm|yarn|bun|cargo)\s+(publish|login)|\bcurl\b.*(-X|--request|-d\b|--data|-F\b|-T\b)/i;
+async function runAcp(x, prompt, o) {
+  const p = spawn(...jail(x.s.bin, x.s.args, o), { cwd: o.cwd, env: childEnv(), stdio: ["pipe", "pipe", "pipe"], detached: true });
+  live.add(p); if (p.pid) o.started?.(p.pid); const wait = new Map(); let id = 0, buf = "", err = "", all = "", seg = "", closed = false, denied = 0, tools = 0, timedOut = false;
+  const send = (m) => { if (!closed) p.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n"); };
+  const call = (method, params) => new Promise((res, rej) => { if (closed) return rej(new Error("agent exited")); wait.set(++id, { res, rej }); send({ id, method, params }); });
+  p.stdin.on("error", () => {});
+  p.stderr.on("data", (d) => { err = (err + d).slice(-1e5); });
+  const end = (why) => { closed = true; live.delete(p); for (const w of wait.values()) w.rej(new Error(why)); wait.clear(); };
+  p.on("error", (e) => end(String(e))); p.on("close", (c) => end(`agent exited with ${c}`));
+  function permission({ toolCall = {}, options = [] }) {
+    const kind = toolCall.kind ?? "other"; const cmd = toolCall.rawInput?.command ?? toolCall.rawInput?.CommandLine ?? toolCall.title ?? "";
+    const inside = (toolCall.locations ?? []).every((l) => { const f = resolve(o.cwd, l.path); return f === o.cwd || f.startsWith(o.cwd + "/") || f.startsWith("/tmp/"); });
+    const ok = o.mode === "full" ? true
+      : o.mode === "write" ? (["edit", "delete", "move"].includes(kind) ? inside : true)
+      : ["read", "search", "fetch", "think"].includes(kind) || (kind === "execute" && !ACTS.test(String(cmd)));
+    if (!ok) denied++;
+    const want = ok ? ["allow_always", "allow_once"] : ["reject_once", "reject_always"];
+    const opt = want.map((k) => options.find((q) => q.kind === k)).find(Boolean);
+    return { outcome: opt ? { outcome: "selected", optionId: opt.optionId } : { outcome: "cancelled" } };
+  }
+  p.stdout.on("data", (d) => {
+    buf += d; let n;
+    while ((n = buf.indexOf("\n")) >= 0) {
+      const l = buf.slice(0, n); buf = buf.slice(n + 1); let j; try { j = JSON.parse(l); } catch { continue; }
+      if (process.env.SEAT_TRACE) fs.appendFileSync(process.env.SEAT_TRACE, `${Date.now()} ${l.slice(0, 1500)}\n`);
+      if (j.method === "session/update") {
+        const u = j.params?.update ?? {};
+        if (u.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") { all += u.content.text; seg += u.content.text; }
+        else if (u.sessionUpdate === "tool_call") { tools++; seg = ""; }
+      } else if (j.method === "session/request_permission") send({ id: j.id, result: permission(j.params ?? {}) });
+      else if (j.method && j.id !== undefined) send({ id: j.id, error: { code: -32601, message: "not supported" } });
+      else if (wait.has(j.id)) { const w = wait.get(j.id); wait.delete(j.id); j.error ? w.rej(Object.assign(new Error(`${j.error.message} ${JSON.stringify(j.error.data ?? "").slice(0, 600)}`), { rpc: true })) : w.res(j.result); }
+    }
+  });
+  const timer = setTimeout(() => { timedOut = true; killTree(p); }, o.timeout * 1000);
+  let stop = "", error = "", model = x.model;
+  try {
+    await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "orchestra-seat", version: "1.0.0" } });
+    const s = await call("session/new", { cwd: o.cwd, mcpServers: [] }); const sessionId = s.sessionId;
+    if (model) {
+      if (s.models?.availableModels?.some((m) => m.modelId === model)) await call("session/set_model", { sessionId, modelId: model });
+      else if (s.configOptions?.some((c) => c.id === "model" && JSON.stringify(c.options).includes(`"${model}"`))) await call("session/set_config_option", { sessionId, configId: "model", value: model });
+      else throw new Error(`model ${model} is not offered by ${x.id}`);
+    }
+    const modes = (s.modes?.availableModes ?? []).map((m) => m.id);
+    const m = (o.mode === "read" ? [] : ["auto", "accept-edits", "auto-accept"]).find((k) => modes.includes(k));
+    if (m) await call("session/set_mode", { sessionId, modeId: m });
+    const say = async (text) => { stop = (await call("session/prompt", { sessionId, prompt: [{ type: "text", text }] })).stopReason; };
+    await say(prompt);
+    // Some agents end the turn when a request is refused. Tell them why and let them finish.
+    for (let i = 0, d = 0; i < 3 && !seg.trim() && denied > d; i++) { d = denied; await say(`That request was refused: this is a ${o.mode} task. Go on without it and give your answer.`); }
+    if (!seg.trim() && !all.trim() && stop === "end_turn") await say("Give your final answer now, as text.");
+  } catch (e) { error = e.message; }
+  clearTimeout(timer); if (p.pid) await killTree(p); live.delete(p);
+  const text = (seg.trim() || all.trim());
+  const ok = !error && !timedOut && stop === "end_turn" && !!text && !(tools === 0 && text.length < 300 && NOTICE.test(text));
+  return { ok, text, err: err.slice(-3000), error: error || (ok ? "" : `stop=${stop || "?"} text=${text.slice(0, 200)}`), timedOut, model, note: denied ? `${denied} tool request(s) refused in ${o.mode} mode` : "" };
+}
+const RUN = { codex: runCodex, claude: runClaude, print: runPrint, acp: runAcp };
+
+// ---------- commands ----------
+function ledger(row) { fs.appendFileSync(join(S, "runs.jsonl"), JSON.stringify({ at: now(), ...row }) + "\n", { mode: 0o600 }); }
+async function run(o, prompt) {
+  if (+(process.env.SEAT_DEPTH ?? 0) >= 2) return { code: 2, text: "seat: refused, seats are nested more than two deep" };
+  const skip = new Set(); const tried = []; let task = prompt, failed = false;
+  for (let n = 0; n < 6; n++) {
+    const x = await acquire(o, skip);
+    if (x.none || x.timeout) return { code: failed ? 1 : 75, none: !failed, text: x.timeout ? "seat: every matching seat is busy or memory is short" : `seat: nothing available for ${o.seat ?? o.class}. ${tried.join("; ")}` };
+    const t0 = Date.now(); let r;
+    try { r = await RUN[x.s.kind](x, task, { ...o, started: x.started }); } catch (e) { r = { ok: false, error: String(e) }; } finally { x.release(); }
+    const outcome = classify(x.id, r); const secs = Math.round((Date.now() - t0) / 1000);
+    ledger({ id: o.id, seat: x.id, vendor: x.s.vendor, class: o.class, mode: o.mode, cwd: o.cwd, model: r.model ?? x.model, secs, outcome, error: outcome === "ok" ? undefined : String(r.error).slice(0, 300) });
+    if (outcome === "ok") return { code: 0, text: `${r.text}\n\n[seat ${x.id} | vendor ${x.s.vendor} | ${r.model ?? x.model ?? "default model"} | ${secs}s${r.note ? ` | ${r.note}` : ""}${tried.length ? ` | after ${tried.join("; ")}` : ""}]` };
+    tried.push(`${x.id} ${outcome}`); skip.add(x.id); failed ||= outcome === "error";
+    if (outcome === "timeout" || (outcome === "error" && o.mode !== "read")) return { code: 1, text: `${r.text ?? ""}\nseat: ${x.id} ${outcome} after ${secs}s: ${String(r.error).slice(0, 600)}` };
+    if (o.mode !== "read") task = `A previous worker stopped part-way through this task because its quota ran out. Check git status and git diff first and continue from what is there.\n\n${prompt}`;
+  }
+  return { code: 1, text: `seat: gave up. ${tried.join("; ")}` };
+}
+function notify(to, text) {
+  const cli = join(H, ".pi/agent/npm/node_modules/pi-intercom/cli.mjs");
+  return spawnSync(process.execPath, [cli, "send", "--name", "seats", "--to", to, "--text", text], { timeout: 20000, encoding: "utf8" }).status === 0;
+}
+function parse(argv) {
+  const o = { class: "code", cwd: process.cwd(), timeout: 1800, rest: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]; const v = () => argv[++i];
+    if (a === "--class") o.class = v(); else if (a === "--mode") o.mode = v(); else if (a === "--cwd") o.cwd = resolve(v()); else if (a === "--seat") o.seat = v();
+    else if (a === "--model") o.model = v(); else if (a === "--timeout") o.timeout = +v(); else if (a === "--not") o.not = v().split(","); else if (a === "--notify") o.notify = v();
+    else if (a === "--queue") o.queue = true; else if (a === "--json") o.json = true; else if (a === "--") { o.rest.push(...argv.slice(i + 1)); break; }
+    else if (a.startsWith("--")) { console.error(`seat: unknown option ${a}`); process.exit(2); } else o.rest.push(a);
+  }
+  o.mode ??= ["code"].includes(o.class) ? "write" : "read";
+  if (!["read", "write", "full"].includes(o.mode)) { console.error("seat: --mode is read, write or full"); process.exit(2); }
+  o.id = `${new Date().toISOString().replace(/\D/g, "").slice(2, 14)}-${process.pid}`;
+  return o;
+}
+const [cmd, ...argv] = process.argv.slice(2);
+if (cmd === "run") {
+  const o = parse(argv); let prompt = o.rest.length ? o.rest.join(" ") : fs.readFileSync(0, "utf8");
+  // A line "@seat --not openai" in the brief picks the seat, for callers that can only pass text. It can't change mode, folder or who is told.
+  const line = /^[ \t]*@seat[ \t]+(.+)$/m.exec(prompt);
+  if (line) {
+    const w = line[1].trim().split(/\s+/), keep = {}; for (let i = 0; i < w.length; i++) if (["--not", "--seat", "--model", "--timeout", "--class"].includes(w[i])) { keep[w[i].slice(2)] = w[i + 1]; i++; }
+    if (keep.not) keep.not = keep.not.split(","); if (keep.timeout) keep.timeout = Math.min(7200, +keep.timeout || o.timeout);
+    Object.assign(o, keep); prompt = prompt.replace(line[0], "");
+  }
+  if (!prompt.trim()) { console.error("seat: empty prompt"); process.exit(2); }
+  const r = await run(o, prompt);
+  if (r.none && o.queue) {
+    writeJson(join(S, "queue", `${o.id}.json`), { ...o, rest: undefined, prompt, at: now() });
+    const next = ranked(o).map((x) => x.h.until).filter(Boolean).sort()[0];
+    console.log(`queued as ${o.id}: no ${o.class} seat has quota now, the first resets ${iso(next)}. It runs by itself then${o.notify ? ` and ${o.notify} gets a message` : ""}.`); process.exit(0);
+  }
+  (r.code ? console.error : console.log)(r.text); process.exitCode = r.code;
+} else if (cmd === "status") {
+  const L = leases(); const rows = Object.entries(REG.seats).map(([id, s]) => ({ id, vendor: s.vendor, ...health(id), busy: L.filter((l) => l.seat === id).length }));
+  if (argv.includes("--json")) console.log(JSON.stringify({ at: now(), freeMb: freeMb(), seats: rows }, null, 1));
+  else {
+    for (const r of rows) console.log(`${r.ok ? "live" : "wait"}  ${r.id.padEnd(13)} ${(r.windows ?? []).map((w) => `${w.name} ${Math.round(100 - w.used_pct)}% left, resets ${iso(w.resets_at)}`).join(" | ") || ""}${r.ok ? "" : ` ${r.why}${r.until ? `, back ${iso(r.until)}` : ""}`}${r.busy ? `  [${r.busy} running]` : ""}`);
+    console.log(`queue ${fs.readdirSync(join(S, "queue")).length}, running ${L.length}, free memory ${freeMb()} MB`);
+  }
+} else if (cmd === "pick") {
+  const o = parse(argv); for (const x of ranked(o)) console.log(`${x.h.ok ? "ok  " : "wait"} ${x.score.toFixed(1).padStart(6)} ${x.id} ${x.model ?? ""} ${x.h.ok ? "" : x.h.why}`);
+} else if (cmd === "queue") {
+  for (const f of fs.readdirSync(join(S, "queue"))) { const j = readJson(join(S, "queue", f)); if (j) console.log(`${j.id} ${j.class}/${j.mode} ${iso(j.at)} ${j.cwd} ${j.notify ?? ""} ${j.prompt.slice(0, 80).replace(/\n/g, " ")}`); }
+} else if (cmd === "cancel") { fs.rmSync(join(S, "queue", `${argv[0]}.json`)); console.log("cancelled");
+} else if (cmd === "clear") { fs.rmSync(join(S, "cool", `${argv[0]}.json`), { force: true }); console.log("cleared");
+} else if (cmd === "dispatch") {
+  // Called by the availability timer: start queued jobs whose class has a live seat again.
+  const unit = (id) => `seat-${id}.service`, Q = join(S, "queue"), N = join(S, "jobs");
+  const giveUp = (f, j, why) => { fs.writeFileSync(join(S, "results", `${j.id}.md`), `Not finished: ${why}\n`, { mode: 0o600 }); fs.rmSync(f); if (j.notify) notify(j.notify, `Queued ${j.class} task ${j.id} (${j.cwd}) failed: ${why}`); console.log(`gave up on ${j.id}: ${why}`); };
+  locked(() => {
+    const active = new Set(spawnSync("systemctl", ["--user", "list-units", "seat-*", "--plain", "--no-legend", "--state=active,activating,deactivating"], { encoding: "utf8", timeout: 10000 }).stdout?.split("\n").map((l) => l.split(" ")[0]));
+    for (const f of fs.readdirSync(N)) if (f.endsWith(".job") && !active.has(unit(f.slice(0, -4)))) {
+      const j = readJson(join(N, f)); if (!j) { fs.renameSync(join(N, f), join(N, `${f}.bad`)); continue; }
+      j.crashes = (j.crashes ?? 0) + 1; if (j.crashes >= 3) { giveUp(join(N, f), j, "its worker died three times"); continue; }
+      writeJson(join(N, f), j); fs.renameSync(join(N, f), join(Q, f.replace(/job$/, "json"))); console.log(`requeued ${j.id}: its worker is gone`);
+    }
+    const planned = {};
+    for (const f of fs.readdirSync(Q).sort()) {
+      const j = readJson(join(Q, f)); if (!f.endsWith(".json") || !j) continue;
+      if ((j.attempts ?? 0) >= 20) { giveUp(join(Q, f), j, "no seat finished it in 20 attempts"); continue; }
+      const x = ranked(j).find((c) => c.h.ok && c.busy + (planned[c.s.account] ?? 0) < c.s.max); if (!x) continue;
+      planned[x.s.account] = (planned[x.s.account] ?? 0) + 1; const run = join(N, `${j.id}.job`);
+      writeJson(join(Q, f), { ...j, attempts: (j.attempts ?? 0) + 1 }); fs.renameSync(join(Q, f), run);
+      const r = spawnSync("systemd-run", ["--user", "--collect", "--quiet", `--unit=${unit(j.id)}`, `--setenv=PATH=${process.env.PATH}`, `--setenv=TMPDIR=${TMP}`, process.execPath, SELF, "job", j.id], { encoding: "utf8", timeout: 15000 });
+      if (r.status === 0) console.log(`started ${j.id} (${j.class})`); else { fs.renameSync(run, join(Q, f)); console.log(`could not start ${j.id}: ${String(r.stderr || r.error).trim().slice(0, 200)}`); }
+    }
+  });
+} else if (cmd === "job") {
+  const f = join(S, "jobs", `${argv[0]}.job`); const j = readJson(f); if (!j) { console.error("seat: no such job"); process.exit(1); }
+  const again = (j.attempts ?? 1) > 1 && j.mode !== "read" ? "This task was started before and did not finish. Check git status and git diff first and continue from what is there.\n\n" : "";
+  const r = await run(j, again + j.prompt);
+  if (r.none && (j.attempts ?? 1) < 20) fs.renameSync(f, join(S, "queue", `${j.id}.json`));
+  else { const out = join(S, "results", `${j.id}.md`); fs.writeFileSync(out, r.text, { mode: 0o600 }); fs.rmSync(f); if (j.notify) notify(j.notify, `Queued ${j.class} task ${j.id} (${j.cwd}) ${r.code ? "failed" : "finished"}. Result: ${out}`); }
+} else { console.error("usage: seat run|status|pick|queue|cancel|dispatch|clear (see the header of this file)"); process.exit(2); }

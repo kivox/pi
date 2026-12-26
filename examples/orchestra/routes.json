@@ -1,0 +1,13 @@
+{
+  "routes": {
+    "smart": {
+      "name": "Auto smart: plan and judge",
+      "spread": 2,
+      "models": ["openai-codex/gpt-6.3-astra", "anthropic/claude-opus-5-5", "google/gemini-4-neon", "@free"]
+    },
+    "code": { "name": "Auto code: implement and fix", "spread": 2, "models": ["openai-codex/gpt-6.3-astra", "anthropic/claude-sonnet-5-5", "@free"] },
+    "fast": { "name": "Auto fast: look things up", "models": ["groq/openai/gpt-oss-120b", "google/gemini-4-hydrogen", "@free"] },
+    "loop": { "name": "Auto loop: unattended work", "models": ["openai-codex/gpt-6.3-astra", "@free"] },
+    "free": { "name": "Auto free", "spread": 2, "models": ["openrouter/openai/gpt-oss-120b:free"] }
+  }
+}

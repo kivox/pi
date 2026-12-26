@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Stands in for go, cargo, npm, pnpm, yarn and bun inside orchestrators and seats. Checks whose only result is their output
+# (tests, vet, lint, type checks, builds without a result file) run on an idle build machine; everything else runs here unchanged.
+#   ORCH_LOCAL=1 go test ./...     run it here, for example when it needs a service on this machine
+set -uo pipefail
+self=$(realpath "$0"); me=${0##*/}; pkg=${self%/shims/*}
+# The real command is the next one on PATH that is not this shim.
+real=; IFS=: read -ra dirs <<<"$PATH"; for d in "${dirs[@]}"; do [ -x "$d/$me" ] && [ "$(realpath "$d/$me")" != "$self" ] && { real=$d/$me; break; }; done
+[ -n "$real" ] || { echo "$me: command not found" >&2; exit 127; }
+here() { exec "$real" "$@"; }
+[ -z "${ORCH_LOCAL:-}" ] || here "$@"
+[ -z "${ORCH_OFFLOADED:-}" ] || here "$@"
+away=
+case $me in
+  go) case ${1:-} in
+        test) away=1; for a in "$@"; do case $a in -c|-o|-o=*|-exec|-exec=*|-*profile=*|-*profile|-trace*|-fuzz*|-update|--update) away=;; esac; done;;
+        vet) away=1;;
+        build) case " $* " in *" -o /dev/null "*|*"/... "*) case " $* " in *" -o /dev/null "*) away=1;; *" -o "*) ;; *) away=1;; esac;; esac;;
+      esac;;
+  cargo) case ${1:-} in test|nextest|clippy|check) away=1;; esac;;
+  npm|pnpm|yarn|bun) w=${1:-}; [ "$w" != run ] || w=${2:-}
+      case $w in test|test:unit|check|lint|typecheck|vitest) away=1;; esac
+      case " $* " in *" -u "*|*" --update"*|*" --fix"*|*" --write"*|*" --watch"*|*" -w "*) away=;; esac;;
+esac
+[ -n "$away" ] || here "$@"
+# A test that talks to something on this machine has to stay here.
+if env | grep -E '(DSN|_URL|_HOST|_ADDR|PGHOST)=' | grep -qE '=.*(127\.0\.0\.1|localhost|\[::1\]|/run/|/tmp/)'; then here "$@"; fi
+git rev-parse --show-toplevel >/dev/null 2>&1 || here "$@"
+cmd=$(printf '%q ' "$me" "$@")
+case $me in
+  npm|pnpm|yarn|bun) # the copy has no node_modules: install once per lock file
+    root=$(git rev-parse --show-toplevel); d=$PWD; lock=
+    while :; do for l in pnpm-lock.yaml package-lock.json yarn.lock bun.lock; do [ -f "$d/$l" ] && { lock=$l; break 2; }; done; [ "$d" = "$root" ] && break; d=${d%/*}; done
+    [ -n "$lock" ] || here "$@"
+    case $lock in pnpm-lock.yaml) i="pnpm install --frozen-lockfile";; package-lock.json) i="npm ci";; yarn.lock) i="yarn install --immutable";; bun.lock) i="bun install --frozen-lockfile";; esac
+    up=$(realpath --relative-to="$PWD" "$d")
+    cmd="(cd $(printf %q "$up") && h=\$(sha1sum < $lock) && { [ \"\$(cat node_modules/.offload-lock 2>/dev/null)\" = \"\$h\" ] || { $i >/tmp/offload-install.\$\$ 2>&1 && echo \"\$h\" > node_modules/.offload-lock || { tail -30 /tmp/offload-install.\$\$; exit 75; }; }; }) && $cmd";;
+esac
+"$pkg/bin/offload" -- "export ORCH_OFFLOADED=1; $cmd"; code=$?
+# 75: no machine free, or the dependencies did not install there. Then it runs here after all.
+[ $code -eq 75 ] || exit $code
+echo "[offload was not possible; running here]" >&2
+exec nice -n 10 "$real" "$@"

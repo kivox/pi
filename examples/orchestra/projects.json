@@ -1,0 +1,7 @@
+{
+  "orchestrators": {
+    "hq": { "loop": false },
+    "example-app": { "loop": false, "env": {} }
+  },
+  "loop": { "max_active": 2, "max_rounds_per_day": 24, "min_free_mb": 2500 }
+}
