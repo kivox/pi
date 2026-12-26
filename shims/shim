@@ -15,7 +15,10 @@ case $me in
   go) case ${1:-} in
         test) away=1; for a in "$@"; do case $a in -c|-o|-o=*|-exec|-exec=*|-*profile=*|-*profile|-trace*|-fuzz*|-update|--update) away=;; esac; done;;
         vet) away=1;;
-        build) case " $* " in *" -o /dev/null "*|*"/... "*) case " $* " in *" -o /dev/null "*) away=1;; *" -o "*) ;; *) away=1;; esac;; esac;;
+        build) output=; for a in "$@"; do
+          if [ "$output" = pending ]; then output=$a; continue; fi
+          case $a in -o|--o) output=pending;; -o=*|--o=*) output=${a#*=};; -o*) output=$a;; */...) away=1;; esac
+        done; case $output in /dev/null) away=1;; ?*) away=;; esac;;
       esac;;
   cargo) case ${1:-} in test|nextest|clippy|check) away=1;; esac;;
   npm|pnpm|yarn|bun) w=${1:-}; [ "$w" != run ] || w=${2:-}

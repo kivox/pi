@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -60,15 +60,15 @@ test("routes fail over, skip parked models and never offer one without a login",
     modelRegistry: { find: (provider, id) => ({ provider, id, contextWindow: 200000 }), hasConfiguredAuth: (m) => signedIn.has(`${m.provider}/${m.id}`) },
     sessionManager: { getSessionId: () => "s1" },
   };
-  const route = (o = {}) => pi.models.smart.route({ messages: [], reason: "user", ...o }, ctx).model.id;
-  assert.equal(route(), "one");
+  const route = async (o = {}) => (await pi.models.smart.route({ messages: [], reason: "user", ...o }, ctx)).model.id;
+  assert.equal(await route(), "one");
   const e = await pi.emit(
     "message_end",
     { message: { role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "429 monthly limit reached" } },
     ctx,
   );
   assert.match(e.message.errorMessage, /provider returned error/);
-  assert.equal(route(), "free");
+  assert.equal(await route(), "free");
 });
 
 test("a spent plan is parked until its seat resets, not for an hour", async () => {
@@ -78,6 +78,71 @@ test("a spent plan is parked until its seat resets, not for an hour", async () =
   mkdirSync(join(home, "state/cool"), { recursive: true });
   writeFileSync(join(home, "state/cool/opencode.json"), JSON.stringify({ until: reset }));
   const ctx = { model: { provider: "auto", id: "smart" } };
-  await pi.emit("message_end", { message: { role: "assistant", stopReason: "error", provider: "opencode-go", model: "k", errorMessage: "weekly usage limit" } }, ctx);
+  await pi.emit(
+    "message_end",
+    { message: { role: "assistant", stopReason: "error", provider: "opencode-go", model: "k", errorMessage: "weekly usage limit" } },
+    ctx,
+  );
   assert.equal(JSON.parse(readFileSync(join(home, "state/cool/model__opencode-go_k.json"), "utf8")).until, reset);
+});
+
+test("inbox survives routing and dispatch failures and turns clear prior failure state", async (t) => {
+  process.env.ORCH_NAME = "sample";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "sample" });
+  (await load("orchestrator"))(pi);
+  let poll;
+  t.mock.method(globalThis, "setInterval", (fn, ms) => {
+    if (ms === 1500) poll = fn;
+    return {};
+  });
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  await pi.emit("session_start", {}, ctx);
+  const file = join(home, "state/inbox/sample/item.json");
+  const tick = async () => {
+    poll();
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  writeFileSync(file, JSON.stringify({ from: "owner", text: "hello", route: { id: 1 } }));
+  pi.setModel = async () => {
+    throw Error("route");
+  };
+  await tick();
+  assert.ok(readFileSync(file));
+  pi.setModel = async () => true;
+  pi.sendUserMessage = () => {
+    throw Error("dispatch");
+  };
+  await tick();
+  assert.ok(readFileSync(file));
+  pi.sendUserMessage = () => {};
+  await tick();
+  assert.throws(() => readFileSync(file), { code: "ENOENT" });
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error" }] });
+  await pi.emit("agent_settled", {}, ctx);
+  writeFileSync(file, JSON.stringify({ from: "loop", text: "round" }));
+  await tick();
+  await pi.emit("agent_end", { messages: [] });
+  await pi.emit("agent_settled", {}, ctx);
+  const out = join(home, "state/outbox");
+  const turns = readdirSync(out).map((f) => JSON.parse(readFileSync(join(out, f), "utf8")));
+  assert.deepEqual(turns.find((o) => !o.loop).routes, [{ id: 1 }]);
+  assert.equal(turns.find((o) => o.loop).failed, false);
+});
+
+test("request errors pass through and a lone cooling model waits interruptibly", async () => {
+  const pi = fakePi();
+  (await load("router"))(pi);
+  const model = { provider: "c", id: "free", contextWindow: 200000 };
+  const ctx = { model: { provider: "auto", id: "free" }, modelRegistry: { find: () => model, hasConfiguredAuth: () => true } };
+  const fail = (errorMessage) =>
+    pi.emit("message_end", { message: { role: "assistant", stopReason: "error", provider: "c", model: "free", errorMessage } }, ctx);
+  assert.equal(await fail("400 parameter not supported"), undefined);
+  assert.equal(await fail("invalid input"), undefined);
+  assert.equal((await pi.models.free.route({ messages: [] }, ctx)).model.id, "free");
+  await fail("503 overloaded");
+  const controller = new AbortController();
+  const pending = pi.models.free.route({ messages: [], reason: "retry", failed: { model }, signal: controller.signal }, ctx);
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
 });

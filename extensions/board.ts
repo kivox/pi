@@ -126,7 +126,8 @@ export default function (pi: ExtensionAPI) {
                 .map((l) => `  ${ago(l.at)} ${l.who}: ${l.text}`),
             ].join("\n");
           let text = "";
-          if (p.action === "list") text = render(b.cards({ project: p.project === "all" ? undefined : ((p.project as string | undefined) ?? me), days: 2 }), p.project === "all");
+          if (p.action === "list")
+            text = render(b.cards({ project: p.project === "all" ? undefined : ((p.project as string | undefined) ?? me), days: 2 }), p.project === "all");
           else if (p.action === "add") {
             const { card, isNew } = b.add({ title: p.title, why: p.text, project: p.project as string | undefined, prio: p.prio, after: p.after, ready: true });
             text = `${one(card)}${isNew ? ` in ${card.col}` : " exists already"}`;

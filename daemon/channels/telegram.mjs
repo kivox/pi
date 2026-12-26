@@ -1,7 +1,8 @@
 // Telegram: one private chat with your own bot. Text, photos, files, voice notes, buttons.
 // options: token_file, chat_file, owners_file (user ids, comma separated), quiet (default true: only replies, questions and loud messages)
-import { openAsBlob } from "node:fs";
+
 import { basename } from "node:path";
+import { attachment } from "../../lib/home.mjs";
 
 export function create(core, o) {
   const token = core.secret(o.token_file);
@@ -14,6 +15,10 @@ export function create(core, o) {
   );
   const NAME = o.name ?? "telegram";
 
+  const failure = (method, j) =>
+    Object.assign(new Error(`${method}: ${j.description}`), {
+      permanent: j.error_code >= 400 && j.error_code < 500 && ![408, 429].includes(j.error_code),
+    });
   async function call(method, body = {}, ms = 30_000) {
     for (let i = 0; ; i++) {
       let j;
@@ -29,19 +34,21 @@ export function create(core, o) {
         j = { ok: false, description: `network: ${e.name}` }; // never e.message: it can hold the address with the token
       }
       if (j.ok) return j.result;
-      const final = j.error_code && j.error_code !== 429 && j.error_code < 500;
-      if (i >= 3 || final) throw new Error(`${method}: ${j.description}`);
-      await new Promise((r) => setTimeout(r, (j.parameters?.retry_after ?? 2 ** i) * 1000));
+      const error = failure(method, j);
+      if (i >= 3 || error.permanent) throw error;
+      await new Promise((r) => setTimeout(r, Math.min(30, j.parameters?.retry_after ?? 2 ** i) * 1000));
     }
   }
-  async function send(agent, text, extra = {}) {
+  async function send(agent, text, extra = {}, progress = {}) {
     const parts = core.chunks(`${agent ? `[${agent}] ` : ""}${text}`, 4000);
     let m;
     for (const [i, t] of parts.entries()) {
+      if (i < progress.parts) continue;
       m = await call("sendMessage", { chat_id: chatId, text: t, link_preview_options: { is_disabled: true }, ...(i === parts.length - 1 ? extra : {}) });
+      progress.parts = i + 1;
       if (agent) core.remember(NAME, m.message_id, agent);
     }
-    return m.message_id;
+    return m?.message_id;
   }
   async function upload(agent, path, caption) {
     const video = /\.(mp4|mov|webm)$/i.test(path);
@@ -49,14 +56,14 @@ export function create(core, o) {
     form.set("chat_id", chatId);
     if (caption) form.set("caption", caption);
     if (video) form.set("supports_streaming", "true");
-    form.set(video ? "video" : "document", await openAsBlob(path), basename(path));
+    form.set(video ? "video" : "document", new Blob([attachment(path)]), basename(path));
     const r = await fetch(`https://api.telegram.org/bot${token}/${video ? "sendVideo" : "sendDocument"}`, {
       method: "POST",
       body: form,
       signal: AbortSignal.timeout(180_000),
     }).catch((e) => ({ json: () => ({ ok: false, description: `network: ${e.name}` }) }));
     const j = await r.json();
-    if (!j.ok) throw new Error(`upload: ${j.description}`);
+    if (!j.ok) throw failure("upload", j);
     core.remember(NAME, j.result.message_id, agent);
   }
   async function download(id, name) {
@@ -102,11 +109,16 @@ export function create(core, o) {
   return {
     name: NAME,
     quiet: o.quiet ?? true,
-    async say(agent, text, { replyTo, files = [] } = {}) {
+    async say(agent, text, { replyTo, files = [], progress = {} } = {}) {
       // a short text travels as the first file's caption, so it can be copied together with the clip
       const caption = files.length && text.length <= 1024 ? text : "";
-      if (!caption) await send(agent, text, replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {});
-      for (const [i, p] of files.entries()) await upload(agent, p, i === 0 ? caption : "");
+      const sent = (progress[NAME] ??= {});
+      if (!caption) await send(agent, text, replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}, sent);
+      for (const [i, p] of files.entries()) {
+        if (i < sent.files) continue;
+        await upload(agent, p, i === 0 ? caption : "");
+        sent.files = i + 1;
+      }
     },
     ask: (q) =>
       send(

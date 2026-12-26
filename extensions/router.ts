@@ -2,6 +2,7 @@
 // STATE/cool, so all orchestrators, subagents and the availability timer share them.
 import * as fs from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import { HOME, STATE } from "../lib/home.mjs";
 
@@ -21,7 +22,7 @@ function parked(key: string): number {
   }
 }
 const QUOTA = /insufficient|budget|balance|credit|weekly|monthly|usage.?limit|quota|allowance|key limit|limit exceeded \(total|out of .{0,12}funds|1308/i;
-const GONE = /\b(401|403|404|410)\b|not found|no longer available|not available|not entitled|not supported|reached its end|DEGRADED|unauthori/i;
+const GONE = /\b(401|403|404|410)\b|model .{0,50}(?:not found|no longer available|not available)|not entitled|reached its end|DEGRADED|unauthori/i;
 // Seconds to leave a model alone after an error; the gateway's own hint wins.
 function pause(err: string): number {
   const ms = /retryAfterMs"?\s*[:=]\s*(\d+)/.exec(err);
@@ -55,9 +56,6 @@ function park(key: string, err: string) {
     fs.renameSync(t, file(key));
   } catch {}
 }
-// A request one model rejects as malformed (HTTP 400) says nothing about that model for others, so only this session avoids it.
-const refused = new Map<string, number>();
-const cooling = (key: string) => Math.max(parked(key), (refused.get(key) ?? 0) > now() ? refused.get(key)! : 0);
 const sizeOf = (messages: readonly unknown[]) => {
   try {
     return Math.ceil(JSON.stringify(messages, (k, v) => (k === "data" && typeof v === "string" ? "" : v)).length / 3.6);
@@ -77,7 +75,7 @@ function spread(chain: string[], k = 0, id: string) {
   return [...chain.slice(i, n), ...chain.slice(0, i), ...chain.slice(n)];
 }
 
-function pick(chain: string[], request: ModelRouteRequest<State>, ctx: ExtensionContext) {
+async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: ExtensionContext) {
   const failed = request.failed && `${request.failed.model.provider}/${request.failed.model.id}`;
   const need = sizeOf(request.messages) * 1.1 + 12000;
   const usable = chain
@@ -85,14 +83,22 @@ function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Extension
     .filter((c) => c.model && ctx.modelRegistry.hasConfiguredAuth(c.model) && (c.model.contextWindow ?? 0) >= need);
   const fit = usable.filter((c) => c.key !== failed);
   if (!fit.length && !usable.length) throw new Error(`no signed-in model in this route fits ${Math.round(need / 1000)}k tokens`);
-  const healthy = fit.filter((c) => !cooling(c.key));
+  const healthy = fit.filter((c) => !parked(c.key));
   // Nothing healthy: wait for a model that is back within two minutes, otherwise say when, instead of hammering a spent account.
-  const next = [...(fit.length ? fit : usable)].sort((a, b) => cooling(a.key) - cooling(b.key))[0];
-  if (!healthy.length && cooling(next.key) > now() + 120)
-    throw new Error(
-      `every model in this route is out of quota or failing; ${next.key} is the first back, at ${new Date(cooling(next.key) * 1000).toISOString().slice(0, 16)}Z. Run "avail" for details.`,
-    );
-  const best = healthy[0] ?? next;
+  if (!healthy.length) {
+    const next = [...(fit.length ? fit : usable)].sort((a, b) => parked(a.key) - parked(b.key))[0];
+    const until = parked(next.key);
+    if (until > now() + 120)
+      throw new Error(
+        `every model in this route is out of quota or failing; ${next.key} is the first back, at ${new Date(until * 1000).toISOString().slice(0, 16)}Z. Run "avail" for details.`,
+      );
+    if (until) {
+      await sleep(until * 1000 - Date.now(), undefined, { signal: request.signal });
+      return pick(chain, request, ctx);
+    }
+    return next;
+  }
+  const best = healthy[0];
   const prev = request.previous && `${request.previous.model.provider}/${request.previous.model.id}`;
   const sticky = healthy.find((c) => c.key === (request.state?.key ?? prev));
   // Stay on the model that has the prompt cache. Move back up only at a new user turn while the context is still small.
@@ -118,8 +124,8 @@ export default function (pi: ExtensionAPI) {
       thinkingLevels: ["off", "low", "medium", "high", "xhigh"],
       contextWindow: r.contextWindow ?? 272_000,
       maxTokens: 64_000,
-      route(request, ctx) {
-        const c = pick(
+      async route(request, ctx) {
+        const c = await pick(
           spread(
             r.models.filter((k) => {
               const m = ctx.modelRegistry.find(...split(k));
@@ -153,11 +159,9 @@ export default function (pi: ExtensionAPI) {
     if (/abort/i.test(m.errorMessage)) return;
     const key = `${m.provider}/${m.model}`,
       err = m.errorMessage;
-    if (/\b400\b/.test(err) && !QUOTA.test(err) && !GONE.test(err)) {
-      const live = [...refused.values()].filter((t) => t > now()).length;
-      refused.set(key, now() + 600);
-      if (live >= 2) return; // three models refused it: the request itself is wrong, so show the error
-    } else park(key, err);
+    if (/\b400\b/.test(err) && !QUOTA.test(err)) return;
+    if (!QUOTA.test(err) && !GONE.test(err) && !/\b(408|429|5\d\d)\b|timeout|timed out|overloaded|ECONNRESET|fetch failed|rate limit/i.test(err)) return;
+    park(key, err);
     if (ctx.model?.provider !== "auto") return;
     // Pi treats some quota wording as final. Send a neutral text so it retries, which goes to the next model. The original is in the cooldown file.
     const why = QUOTA.test(err) ? "is out of allowance" : GONE.test(err) ? "is unavailable" : "is failing";

@@ -24,12 +24,12 @@ id=$(basename "$root")-$(printf %s "$root" | sha1sum | cut -c1-8); far=.cache/of
 exec 8>"${ORCH_STATE:-$HOME/.local/state/orchestra}/.offload-$m-$id"; flock -w 600 8 || { echo "offload: the same repository is still running on $m" >&2; exit 75; }
 "${S[@]}" "$m" "mkdir -p $far"
 W=$(mktemp -d -p "$HOME/.cache/orchestra/tmp"); trap 'rm -rf "$W"' EXIT; cd "$root"
-pick() { while IFS= read -r -d '' f; do case ${f##*/} in .env*|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|.npmrc|.netrc|*.tfvars|credentials*.json|*service-account*.json) ;; *) if [ -f "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi;; esac; done; }
-git ls-files -z -c | pick > "$W/tracked"; git ls-files -z -o --exclude-standard | pick > "$W/new"
-# New files were never reviewed, so look for secrets in them before they leave this machine. No scan, no copy.
+pick() { while IFS= read -r -d '' f; do case ${f##*/} in .env*|*.env|id_ecdsa*|id_dsa*|.git-credentials|.pgpass|*.jks|kubeconfig|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|.npmrc|.netrc|*.tfvars|credentials*.json|*service-account*.json) ;; *) if [ -f "$f" ] && [ ! -L "$f" ]; then printf '%s\0' "$f"; fi;; esac; done; }
+git ls-files -z -c | pick > "$W/tracked"; { git ls-files -z -o --exclude-standard; git diff --cached --name-only -z --no-renames; git diff --name-only -z --no-renames; } | sort -zu | pick > "$W/new"
+# Uncommitted files were never reviewed, so look for secrets in them before they leave this machine. No scan, no copy.
 if [ -s "$W/new" ]; then mkdir "$W/scan"; rsync -a --from0 --files-from="$W/new" ./ "$W/scan/"
   rc=0; gitleaks dir "$W/scan" --no-banner --log-level error --redact --report-format json --report-path "$W/leaks" --exit-code 9 >/dev/null 2>&1 || rc=$?
-  if [ $rc -eq 9 ]; then echo "offload: these new files look like they hold a secret; ignore or fix them first:" >&2; jq -r '.[].File' "$W/leaks" | sed "s#.*/scan/##" | sort -u >&2; exit 3; elif [ $rc -ne 0 ]; then echo "offload: the secret scan failed, nothing was copied" >&2; exit 3; fi
+  if [ $rc -eq 9 ]; then echo "offload: these files look like they hold a secret; ignore or fix them first:" >&2; jq -r '.[].File' "$W/leaks" | sed "s#.*/scan/##" | sort -u >&2; exit 3; elif [ $rc -ne 0 ]; then echo "offload: the secret scan failed, nothing was copied" >&2; exit 3; fi
 fi
 sort -zu "$W/tracked" "$W/new" > "$W/list"
 # Remove files that were deleted here since the last run, but keep what the remote build created. Only plain paths inside the copy count.
@@ -43,5 +43,5 @@ rsync -az --from0 --files-from="$W/list" -e "${S[*]}" ./ "$m:$far/"; "${S[@]}" "
 start=$SECONDS; set +e
 "${S[@]}" "$m" "cd $far && { [ -d .git ] || { git init -q && printf '.offload-list\n' >> .git/info/exclude; }; } && cd $(printf %q "$rel") && exec timeout $t nice -n 5 bash -lc $(printf %q "$(if [ $# -eq 1 ]; then printf %s "$1"; else printf '%q ' "$@"; fi)")"; code=$?
 set -e
-cd "$dir"; for g in "${get[@]}"; do rsync -az -e "${S[*]}" "$m:$far/$rel/$g" "$dir/$(dirname "$g")/"; done
+cd "$dir"; for g in "${get[@]}"; do while [[ $g == */ ]]; do g=${g%/}; done; [ -n "$g" ] || exit 2; rsync -az -e "${S[*]}" "$m:$far/$rel/$g" "$dir/$(dirname -- "$g")/"; done
 echo "[offload $m | $((SECONDS-start))s | exit $code]" >&2; exit $code
