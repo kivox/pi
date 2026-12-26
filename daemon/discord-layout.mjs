@@ -1,0 +1,188 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { ChannelType, PermissionFlagsBits as P } from "discord.js";
+import { HOME, readJson, STATE } from "../lib/home.mjs";
+
+export function projectNames() {
+  const { orchestrators } = JSON.parse(readFileSync(join(HOME, "projects.json"), "utf8"));
+  if (!orchestrators || typeof orchestrators !== "object" || Array.isArray(orchestrators)) throw new Error("Invalid orchestrators");
+  return Object.keys(orchestrators);
+}
+export async function reconcile(g, owners, legacy, names, s, save) {
+  const all = await g.channels.fetch();
+  const allow = [P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.SendMessagesInThreads];
+  const hidden = [
+    { id: g.id, type: 0, deny: [P.ViewChannel] },
+    { id: g.client.user.id, type: 1, allow: [...allow, P.CreatePublicThreads, P.ManageThreads] },
+    ...[...owners].map((id) => ({ id, type: 1, allow })),
+  ];
+  const old = all.find((c) => c?.type === ChannelType.GuildCategory && c.name === legacy);
+  const ids = (s.ids ??= {});
+  async function ensure(key, name, parent, previous) {
+    const type = parent ? ChannelType.GuildText : ChannelType.GuildCategory;
+    let c = all.get(ids[key]);
+    if (!c && parent) c = all.find((x) => x?.type === type && x.name === name && [parent.id, previous?.id].includes(x.parentId) && x.parentId);
+    if (!c) c = await g.channels.create({ type, name, ...(parent ? { parent: parent.id } : { permissionOverwrites: hidden }) });
+    if (ids[key] !== c.id) {
+      ids[key] = c.id;
+      save();
+    }
+    if (parent && c.parentId !== parent.id) await c.setParent(parent.id, { lockPermissions: true });
+    return c;
+  }
+  const rooms = {},
+    projects = Object.create(null);
+  for (const [group, list] of Object.entries({ COMMAND: ["hq", "approvals", "alerts", "results"], PLATFORM: ["daemon", "alerts", "watch"] })) {
+    const cat = await ensure(group, group);
+    for (const name of list) {
+      const key = `${group}/${name}`;
+      rooms[key] = await ensure(key, name, cat, group === "PLATFORM" && !names.includes(name) ? old : null);
+    }
+  }
+  const active = await ensure("PROJECTS", "PROJECTS"),
+    archive = await ensure("ARCHIVE", "ARCHIVE");
+  for (const n of names) projects[n] = await ensure(`project/${n}`, n, active, old);
+  for (const [key, id] of Object.entries(ids)) {
+    if (!key.startsWith("project/") || projects[key.slice(8)]) continue;
+    const c = all.get(id);
+    if (c && c.parentId !== archive.id) await c.setParent(archive.id, { lockPermissions: true });
+  }
+  return { rooms, projects };
+}
+
+export function snapshot(cursor) {
+  const file = process.env.ORCH_BOARD ?? join(STATE, "board.db");
+  if (!existsSync(file)) return { cards: [], events: [], missing: true };
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec("BEGIN");
+    const cards = db.prepare("SELECT id,title,project,col,prio FROM card WHERE col NOT IN ('done','dropped') ORDER BY prio,id").all();
+    const end = db.prepare("SELECT coalesce(max(rowid),0) AS id FROM log").get().id;
+    const events = db
+      .prepare("SELECT l.rowid AS seq,l.text,l.who,c.id,c.title,c.project,c.col FROM log l JOIN card c ON c.id=l.card WHERE l.rowid>? ORDER BY l.rowid")
+      .all(cursor ?? end);
+    return { cards, events, end };
+  } finally {
+    db.close();
+  }
+}
+
+export async function syncCards(g, projects, s, save, { cards, events, end }) {
+  const threads = (s.threads ??= {});
+  async function lookup(id) {
+    try {
+      return await g.channels.fetch(id);
+    } catch (e) {
+      if (e.code !== 10003) throw e;
+    }
+  }
+  if (s.cursor == null && end != null) {
+    s.cursor = end;
+    save();
+  }
+  async function thread(c) {
+    const parent = projects[c.project];
+    if (!parent) return;
+    let t = threads[c.id] && (await lookup(threads[c.id]));
+    const suffix = ` (${c.project})`;
+    const name = `#${c.id} ${c.title}`.slice(0, 100 - suffix.length) + suffix;
+    if (!t) {
+      t = await parent.threads.create({ name, type: ChannelType.PublicThread });
+      threads[c.id] = t.id;
+      save();
+    }
+    if (t.archived) await t.setArchived(false);
+    return t;
+  }
+  for (const e of events) {
+    if (threads[e.id] || e.text === "taken" || / -> doing\b/.test(e.text)) {
+      const t = await thread(e);
+      if (t) await t.send(`${e.who} · ${e.text}`.slice(0, 1990));
+    }
+    s.cursor = e.seq;
+    save();
+  }
+  for (const c of cards)
+    if (c.col === "doing" && !threads[c.id]) {
+      const t = await thread(c);
+      if (t) await t.send(`Doing · ${c.title}`);
+    }
+  const open = new Set(cards.map((c) => String(c.id)));
+  for (const [id, tid] of Object.entries(threads)) {
+    if (open.has(id)) continue;
+    const t = await lookup(tid);
+    if (t && !t.archived) await t.setArchived(true);
+    delete threads[id];
+    save();
+  }
+}
+
+export function renderBoard(status, seats, estate, cards, down) {
+  const count = (col) => cards.filter((c) => c.col === col).length;
+  const urgent = cards.filter((c) => c.prio === 1);
+  const rows = seats.split("\n");
+  const live = rows.filter((x) => x.startsWith("live")).length,
+    waiting = rows.filter((x) => x.startsWith("wait")).length;
+  return [
+    "**Orchestra**",
+    Object.entries(status)
+      .map(([n, v]) => `${n} ${v}`)
+      .join(" · ")
+      .slice(0, 600),
+    `**Seats** ${live + waiting ? `${live} live, ${waiting} waiting · ${rows.find((x) => x.startsWith("queue")) ?? ""}` : "unavailable"}`,
+    `**Services** ${down == null ? "watch unavailable" : `${Object.keys(down).length} down`} · ${(estate || "estate unavailable").slice(0, 440)}`,
+    `**Cards** ${count("doing")} doing, ${count("ready")} ready, ${urgent.length} urgent`,
+    urgent
+      .map((c) => `#${c.id} ${c.title} (${c.project})`)
+      .join("\n")
+      .slice(0, 550),
+  ]
+    .filter(Boolean)
+    .join("\n")
+    .slice(0, 1990);
+}
+export async function publish(hq, s, save, content) {
+  if (s.board) {
+    try {
+      await hq.messages.edit(s.board, { content });
+      return;
+    } catch (e) {
+      if (e.code !== 10008) throw e;
+    }
+  }
+  s.board = (await hq.send({ content })).id;
+  save();
+}
+export async function refresh(core, layout, g, s, save) {
+  const data = snapshot(s.cursor);
+  const status = {};
+  for (const [n, c] of Object.entries(layout.projects)) {
+    const up = core.isUp(n);
+    status[n] = up?.busy ? "busy" : up ? "up" : "off";
+    const card = data.cards.find((x) => x.project === n && x.col === "doing");
+    const topic = `${n} · ${status[n]} · ${card ? `#${card.id} ${card.title}` : "no active card"} · !help`;
+    if (c.topic !== topic && Date.now() - (s.topics?.[n] ?? 0) > 310000) {
+      try {
+        await c.setTopic(topic);
+      } catch (e) {
+        core.log("discord topic", n, e.code ?? e.name);
+        continue;
+      }
+      s.topics ??= {};
+      s.topics[n] = Date.now();
+      save();
+    }
+  }
+  try {
+    await publish(
+      layout.rooms["COMMAND/hq"],
+      s,
+      save,
+      renderBoard(status, await core.command("seats"), core.estate(), data.cards, readJson(join(STATE, "watch.json"))),
+    );
+  } catch (e) {
+    core.log("discord board", e.code ?? e.name);
+  }
+  if (!data.missing) await syncCards(g, layout.projects, s, save, data);
+}

@@ -1,0 +1,60 @@
+import { MessageFlags, SlashCommandBuilder } from "discord.js";
+
+export function commands() {
+  return Object.entries({
+    status: "Orchestrator activity",
+    board: "Show cards",
+    seats: "Seat capacity",
+    ask: "Send a question to an orchestrator",
+    pause: "Pause work rounds for one or all",
+    approve: "Approve once, or list pending IDs",
+  }).map(([name, description]) => {
+    const cmd = new SlashCommandBuilder().setName(name).setDescription(description);
+    if (["ask", "pause", "board"].includes(name))
+      cmd.addStringOption((o) =>
+        o
+          .setName("name")
+          .setDescription("Orchestrator")
+          .setRequired(name === "ask")
+          .setAutocomplete(true),
+      );
+    if (name === "ask") cmd.addStringOption((o) => o.setName("question").setDescription("Message to deliver").setRequired(true));
+    if (name === "approve") cmd.addStringOption((o) => o.setName("id").setDescription("Approval ID").setAutocomplete(true));
+    return cmd.toJSON();
+  });
+}
+
+export async function slash(i, core, owners, via) {
+  const word = i.commandName;
+  if (!commands().some((c) => c.name === word)) return;
+  if (!owners.has(i.user.id)) return i.isAutocomplete() ? i.respond([]) : i.reply({ content: "Owner only", flags: MessageFlags.Ephemeral });
+  const approvals = () => core.open().filter((q) => q.approve);
+  if (i.isAutocomplete()) {
+    const choices =
+      word === "approve"
+        ? approvals().map((q) => ({ name: `${q.id} ${q.question}`.slice(0, 100), value: q.id }))
+        : core.names().map((name) => ({ name, value: name }));
+    return i.respond(choices.filter((c) => c.name.toLowerCase().includes(i.options.getFocused().toLowerCase())).slice(0, 25));
+  }
+  await i.deferReply({ flags: MessageFlags.Ephemeral });
+  const name = i.options.getString("name") ?? "";
+  let result;
+  if (word === "approve") {
+    const id = i.options.getString("id"),
+      qs = approvals();
+    result = id
+      ? qs.some((q) => q.id === id)
+        ? await core.answer(id, { index: 0 }, via)
+        : "No such pending approval"
+      : qs.map((q) => `${q.id} ${q.question}`).join("\n") || "No pending approvals";
+  } else if (word === "ask") {
+    if (!core.names().includes(name)) result = "Unknown orchestrator";
+    else {
+      await core.deliver(name, "owner", `[The owner, on Discord]\n${i.options.getString("question")}`, { via, id: i.id });
+      result = `Sent to ${name}. Watch its project channel for the reply.`;
+    }
+  } else result = await core.command(word, name);
+  const parts = core.chunks(result || "No output", 1900);
+  await i.editReply(parts[0]);
+  for (const content of parts.slice(1)) await i.followUp({ content, flags: MessageFlags.Ephemeral });
+}

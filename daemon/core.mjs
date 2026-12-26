@@ -201,13 +201,13 @@ export function createCore() {
   }
 
   // ---------- from the orchestrators ----------
-  async function say(agent, text, { loud = false, files = [], progress } = {}) {
+  async function say(agent, text, { loud = false, files = [], progress, route } = {}) {
     let sent = 0;
     let error;
     for (const c of channels) {
       if (c.quiet && !loud && !files.length) continue; // a phone gets only what is worth interrupting someone for
       try {
-        await c.say(agent, text, { files, progress });
+        await c.say(agent, text, { files, progress, loud, route });
         sent++;
       } catch (e) {
         error = e;
@@ -229,7 +229,8 @@ export function createCore() {
     const minutes = o.failed ? Math.min(360, 15 * 2 ** (b.fails - 1)) : round.minutes;
     Object.assign(b, { next: Date.now() + minutes * 60_000, running: 0 });
     saveLoop();
-    if (!o.routes?.length && (round.text || o.failed)) await say(o.agent, `${round.text}\n(next round in ${minutes} min)`).catch(() => {});
+    if (!o.routes?.length && (round.text || o.failed))
+      await say(o.agent, `${round.text}\n(next round in ${minutes} min)`, { route: o.failed ? "PLATFORM/alerts" : "COMMAND/results" }).catch(() => {});
   }
   const sending = new Set();
   async function outbox() {
@@ -271,7 +272,8 @@ export function createCore() {
     }
     try {
       if (o.kind === "ask") await ask(o);
-      else if (o.kind === "say") await say(o.agent, o.text, { loud: o.loud || o.telegram || o.agent === "hq", files: o.files, progress: (o.progress ??= {}) });
+      else if (o.kind === "say")
+        await say(o.agent, o.text, { route: o.route, loud: o.loud || o.telegram || o.agent === "hq", files: o.files, progress: (o.progress ??= {}) });
       else await turn(o);
       fs.rmSync(p, { force: true });
     } catch (e) {
@@ -324,7 +326,8 @@ export function createCore() {
         Object.assign(b, { running: 0, count: Math.max(0, b.count - 1), next: now + Math.min(360, 5 * 2 ** (b.fails - 1)) * 60_000 });
         saveLoop();
         log("round lost", n, `try ${b.fails}`);
-        if (b.fails === 3) await say(n, `${n} did not start for three work rounds. Look at its tab in herdr.`, { loud: true }).catch(() => {});
+        if (b.fails === 3)
+          await say(n, `${n} did not start for three work rounds. Look at its tab in herdr.`, { loud: true, route: "PLATFORM/daemon" }).catch(() => {});
         continue;
       }
       // A card or message is waiting for one that sleeps: wake it now.
@@ -370,6 +373,7 @@ export function createCore() {
     saveChat,
     names,
     isUp,
+    estate,
     paused: () => loop.paused,
     log,
     chunks,
