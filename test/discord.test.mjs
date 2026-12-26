@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ChannelType, Collection } from "discord.js";
 import { commands, slash } from "../daemon/discord-commands.mjs";
-import { publish, reconcile, renderBoard, syncCards } from "../daemon/discord-layout.mjs";
+import { mention, publish, reconcile, renderBoard, syncCards } from "../daemon/discord-layout.mjs";
 
 const save = () => {};
 test("Discord migrates only scoped channels and archives and restores by ID", async () => {
@@ -203,4 +203,13 @@ test("Discord completion hides pending approvals and omission never grants one",
     "discord",
   );
   assert.equal(reply, "ab Run?");
+});
+
+test("a message that needs the owner pings them and nothing else pings anyone", () => {
+  const { prefix, allowedMentions } = mention(["42", "7"]);
+  assert.equal(prefix, "<@42> <@7>");
+  assert.deepEqual(allowedMentions, { parse: [], users: ["42", "7"] });
+  const none = mention([]);
+  assert.equal(none.prefix, "");
+  assert.deepEqual(none.allowedMentions.users, []);
 });

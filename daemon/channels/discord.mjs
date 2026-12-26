@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, GatewayIntentBits } from "discord.js";
 import { attachment, STATE, writeJson } from "../../lib/home.mjs";
 import { commands, slash } from "../discord-commands.mjs";
-import { projectNames, reconcile, refresh } from "../discord-layout.mjs";
+import { mention, projectNames, reconcile, refresh } from "../discord-layout.mjs";
 
 export function create(core, o) {
   const NAME = o.name ?? "discord";
@@ -25,14 +25,18 @@ export function create(core, o) {
     allowedMentions: { parse: [] },
   });
 
-  async function send(agent, text, { target, extra = {}, replyTo, files = [] } = {}) {
+  // The owner mutes every channel except mentions: a message that needs them must ping them.
+  async function send(agent, text, { target, extra = {}, replyTo, files = [], needsOwner = false } = {}) {
     const c = target ?? replies.get(replyTo) ?? channels[agent] ?? rooms["COMMAND/hq"];
     if (!c) throw new Error("discord is not connected");
+    const ping = needsOwner ? mention(owners) : undefined;
+    if (ping) text = `${ping.prefix} ${text}`;
     const parts = core.chunks(text, 1900);
     let m;
     for (const [i, t] of parts.entries()) {
       m = await c.send({
         content: t,
+        ...(ping ? { allowedMentions: ping.allowedMentions } : {}),
         ...(i === 0 && replyTo ? { reply: { messageReference: replyTo, failIfNotExists: false } } : {}),
         ...(i === parts.length - 1
           ? { ...extra, ...(files.length ? { files: files.map((path) => ({ attachment: attachment(path), name: basename(path) })) } : {}) }
@@ -136,10 +140,10 @@ export function create(core, o) {
       const target = rooms[route ?? (loud ? "COMMAND/alerts" : "")];
       if (target) text = `**${agent}** · ${text}`;
       try {
-        return await send(agent, text, { target, replyTo, files });
+        return await send(agent, text, { target, replyTo, files, needsOwner: !!target || !!loud });
       } catch (e) {
         if (!files?.length) throw e;
-        return send(agent, `${text}\n[files not attached here: ${e.message}]`, { target, replyTo });
+        return send(agent, `${text}\n[files not attached here: ${e.message}]`, { target, replyTo, needsOwner: !!target || !!loud });
       }
     },
     async ask(q) {
@@ -153,7 +157,7 @@ export function create(core, o) {
       return send(
         q.agent,
         `**${q.approve ? "Needs your approval" : "Question"}** · ${q.agent} · ${q.id}\n${q.question}${buttons.length ? "" : "\n\nReply to this message to answer."}`,
-        { target: rooms["COMMAND/approvals"], extra: buttons.length ? { components: [new ActionRowBuilder().addComponents(buttons)] } : {} },
+        { target: rooms["COMMAND/approvals"], extra: buttons.length ? { components: [new ActionRowBuilder().addComponents(buttons)] } : {}, needsOwner: true },
       );
     },
     async settle(q, ref, said) {

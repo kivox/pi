@@ -9,6 +9,10 @@ export function projectNames() {
   if (!orchestrators || typeof orchestrators !== "object" || Array.isArray(orchestrators)) throw new Error("Invalid orchestrators");
   return Object.keys(orchestrators);
 }
+/** The owner mutes every channel except mentions: a message that needs them pings them, and nothing else pings anyone. */
+export function mention(owners) {
+  return { prefix: [...owners].map((id) => `<@${id}>`).join(" "), allowedMentions: { parse: [], users: [...owners] } };
+}
 export async function reconcile(g, owners, legacy, names, s, save) {
   const all = await g.channels.fetch();
   const allow = [P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.SendMessagesInThreads];
