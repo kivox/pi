@@ -1,10 +1,12 @@
 // Turns a pi session started by `pio` into a named orchestrator: a fixed address, an inbox it answers from, and a live status.
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { openBoard } from "../lib/board.mjs";
 import { ensure, readJson, STATE, toOutbox, writeJson } from "../lib/home.mjs";
+import { appendLedger } from "../lib/ledger.mjs";
 import { orchestratorName } from "../lib/session.mjs";
 
 type Message = { from: string; text: string; route?: unknown };
@@ -40,6 +42,76 @@ export default function (pi: ExtensionAPI) {
     }
   });
   const name = orchestratorName();
+  const actor = name ?? (process.env.PI_SUBAGENT_CHILD ? "subagent" : "owner");
+  const tools = new Map<string, { start: number; card?: number; tool: string }>();
+  const inherited = process.env.PI_SUBAGENT_CHILD && process.env.ORCH_TRACE;
+  let toolSeq = 0;
+  let turn = "",
+    session = "",
+    start = 0,
+    trace: string | undefined;
+  const context = () => ({ actor, project: name, session, correlation_id: trace });
+  pi.on("agent_start", (_e, ctx) => {
+    turn = randomUUID();
+    trace = process.env.ORCH_TRACE || turn;
+    process.env.ORCH_TRACE = trace;
+    session = ctx.sessionManager.getSessionId();
+    start = Date.now();
+  });
+  pi.on("tool_call", (e) => {
+    tools.set(e.toolCallId, { start: Date.now(), tool: e.toolName, card: e.toolName === "board" ? (e.input as { id?: number }).id : undefined });
+  });
+  const finishTool = (id: string, ok: boolean) => {
+    const t = tools.get(id);
+    if (!t) return;
+    tools.delete(id);
+    appendLedger({
+      ...context(),
+      kind: "tool",
+      source: "tool",
+      source_id: `${turn}:${id}:${++toolSeq}`,
+      card: t.card,
+      ok,
+      ms: Date.now() - t.start,
+      meta: { turn, tool: t.tool },
+    });
+  };
+  pi.on("tool_execution_end", (e) => finishTool(e.toolCallId, !e.isError));
+  pi.on("agent_end", (e) => {
+    for (const id of tools.keys()) finishTool(id, false);
+    const messages = e.messages.filter((m) => m.role === "assistant");
+    const last = messages.at(-1);
+    if (!turn) return;
+    // Account each model separately, even when the final response came from another provider.
+    for (const [i, m] of messages.entries()) {
+      if (m.usage)
+        appendLedger({
+          ...context(),
+          kind: "turn",
+          source: "usage",
+          source_id: `${turn}:${i}`,
+          provider: m.provider,
+          model: m.model,
+          tokens_in: m.usage.input,
+          tokens_out: m.usage.output,
+          cost_usd: m.usage.cost?.total,
+          meta: { turn, cacheRead: m.usage.cacheRead, cacheWrite: m.usage.cacheWrite },
+        });
+    }
+    appendLedger({
+      ...context(),
+      kind: "turn",
+      source: "turn",
+      source_id: turn,
+      provider: last?.provider,
+      model: last?.model,
+      ok: !!last && last.stopReason !== "error" && last.stopReason !== "aborted",
+      ms: Date.now() - start,
+    });
+  });
+  pi.on("agent_settled", () => {
+    if (!inherited && process.env.ORCH_TRACE === trace) delete process.env.ORCH_TRACE;
+  });
   if (!name) return;
   pi.events.on("intercom:session-identity", (r) => (r as { claim(id: string): void }).claim(name));
 
@@ -60,11 +132,12 @@ export default function (pi: ExtensionAPI) {
   let reading = false;
   // A turn leaves through the outbox. When writing it fails (a full disk, for instance), it is kept here and
   // retried: the text, the reply routes and the ROUND decision are all in it, and a drop loses them for good.
-  let pending: { text: string; failed: boolean; loop: boolean; routes: unknown[] }[] = [];
+  let pending: { trace?: string; text: string; failed: boolean; loop: boolean; routes: unknown[] }[] = [];
   const flush = () => {
     for (const t of [...pending]) {
       try {
-        toOutbox({ kind: "turn", agent: name, ...t });
+        const { trace, ...payload } = t;
+        toOutbox({ kind: "turn", agent: name, ...payload }, trace);
         pending = pending.filter((x) => x !== t);
       } catch {}
     }
@@ -176,7 +249,7 @@ export default function (pi: ExtensionAPI) {
     }
     live({ busy: false, toolRunning: false });
     footer(ctx);
-    if (routes.length || loop) pending.push({ text: last, failed, loop, routes: [...routes] });
+    if (routes.length || loop) pending.push({ trace, text: last, failed, loop, routes: [...routes] });
     flush();
     routes = [];
     loop = false;

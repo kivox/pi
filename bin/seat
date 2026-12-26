@@ -5,12 +5,14 @@
 //            [--seat ID] [--model M] [--timeout S] [--queue] [--notify SESSION] [prompt | stdin]
 //   seat status [--json]   seat pick --class C   seat queue   seat cancel ID   seat dispatch   seat clear SEAT
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { HOME as ROOT, STATE as S } from "../lib/home.mjs";
+import { appendLedger, flushLedger } from "../lib/ledger.mjs";
 
 const H = homedir();
 const SELF = fileURLToPath(import.meta.url);
@@ -230,7 +232,7 @@ async function runAcp(x, prompt, o) {
       if (s.models?.availableModels?.some((m) => m.modelId === model)) await call("session/set_model", { sessionId, modelId: model });
       else if (s.configOptions?.some((c) => c.id === "model" && JSON.stringify(c.options).includes(`"${model}"`))) await call("session/set_config_option", { sessionId, configId: "model", value: model });
       else throw new Error(`model ${model} is not offered by ${x.id}`);
-    }
+    } else model = s.models?.currentModelId ?? s.configOptions?.find((c) => c.id === "model")?.currentValue;
     const modes = (s.modes?.availableModes ?? []).map((m) => m.id);
     const m = (o.mode === "read" ? [] : ["auto", "accept-edits", "auto-accept"]).find((k) => modes.includes(k));
     if (m) await call("session/set_mode", { sessionId, modeId: m });
@@ -251,15 +253,24 @@ const RUN = { codex: runCodex, claude: runClaude, print: runPrint, acp: runAcp }
 function ledger(row) { fs.appendFileSync(join(S, "runs.jsonl"), JSON.stringify({ at: now(), ...row }) + "\n", { mode: 0o600 }); }
 async function run(o, prompt) {
   if (+(process.env.SEAT_DEPTH ?? 0) >= 2) return { code: 2, text: "seat: refused, seats are nested more than two deep" };
-  const skip = new Set(); const tried = []; let task = prompt, failed = false;
+  const skip = new Set(); const tried = []; let limited, task = prompt, failed = false;
   for (let n = 0; n < 6; n++) {
     const x = await acquire(o, skip);
     if (x.none || x.timeout) return { code: failed ? 1 : 75, none: !failed, text: x.timeout ? "seat: every matching seat is busy or memory is short" : `seat: nothing available for ${o.seat ?? o.class}. ${tried.join("; ")}` };
+    if (limited) appendLedger({ kind: "failover", source: "failover", source_id: limited.attempt, correlation_id: o.trace,
+      project: o.project ?? o.notify, actor: limited.id, provider: limited.vendor, model: limited.model, ok: false, meta: { run: o.id, to: x.id } });
     const t0 = Date.now(); let r;
     try { r = await RUN[x.s.kind](x, task, { ...o, started: x.started }); } catch (e) { r = { ok: false, error: String(e) }; } finally { x.release(); }
     const outcome = classify(x.id, r); const secs = Math.round((Date.now() - t0) / 1000);
-    ledger({ id: o.id, seat: x.id, vendor: x.s.vendor, class: o.class, mode: o.mode, cwd: o.cwd, model: r.model ?? x.model, session: r.session, usage: r.usage, secs, outcome, error: outcome === "ok" ? undefined : String(r.error).slice(0, 300) });
+    const attempt = `${o.id}:${o.attempts ?? 0}:${n}`;
+    appendLedger({ kind: "seat", source: "seat", source_id: attempt, correlation_id: o.trace, project: o.project ?? o.notify,
+      actor: x.id, provider: x.s.vendor, model: r.model ?? x.model, session: r.session, ms: Date.now() - t0, ok: outcome === "ok",
+      tokens_in: r.usage?.inputTokens, tokens_out: r.usage?.outputTokens,
+      cost_usd: r.usage?.costUsd ?? (r.usage?.cost?.currency === "USD" ? r.usage.cost.amount : null),
+      meta: { run: o.id, class: o.class, mode: o.mode, outcome, usage: r.usage } });
+    ledger({ attempt, id: o.id, seat: x.id, vendor: x.s.vendor, class: o.class, mode: o.mode, cwd: o.cwd, model: r.model ?? x.model, session: r.session, usage: r.usage, secs, outcome, error: outcome === "ok" ? undefined : String(r.error).slice(0, 300) });
     if (outcome === "ok") return { code: 0, text: `${r.text}\n\n[seat ${x.id} | vendor ${x.s.vendor} | ${r.model ?? x.model ?? "default model"} | ${secs}s${r.note ? ` | ${r.note}` : ""}${tried.length ? ` | after ${tried.join("; ")}` : ""}]` };
+    limited = outcome === "limited" ? { attempt, id: x.id, vendor: x.s.vendor, model: r.model ?? x.model } : undefined;
     tried.push(`${x.id} ${outcome}`); skip.add(x.id); failed ||= outcome === "error";
     if (outcome === "timeout" || (outcome === "error" && o.mode !== "read")) return { code: 1, text: `${r.text ?? ""}\nseat: ${x.id} ${outcome} after ${secs}s: ${String(r.error).slice(0, 600)}` };
     if (o.mode !== "read") task = `A previous worker stopped part-way through this task because its quota ran out. Check git status and git diff first and continue from what is there.\n\n${prompt}`;
@@ -281,6 +292,7 @@ function parse(argv) {
   }
   o.mode ??= ["code"].includes(o.class) ? "write" : "read";
   if (!["read", "write", "full"].includes(o.mode)) { console.error("seat: --mode is read, write or full"); process.exit(2); }
+  o.trace = process.env.ORCH_TRACE ||= randomUUID(); o.project = process.env.ORCH_AGENT;
   o.id = `${new Date().toISOString().replace(/\D/g, "").slice(2, 14)}-${process.pid}`;
   return o;
 }
@@ -299,7 +311,7 @@ if (cmd === "run") {
   if (r.none && o.queue) {
     writeJson(join(S, "queue", `${o.id}.json`), { ...o, rest: undefined, prompt, at: now() });
     const next = ranked(o).map((x) => x.h.until).filter(Boolean).sort()[0];
-    console.log(`queued as ${o.id}: no ${o.class} seat has quota now, the first resets ${iso(next)}. It runs by itself then${o.notify ? ` and ${o.notify} gets a message` : ""}.`); process.exit(0);
+    console.log(`queued as ${o.id}: no ${o.class} seat has quota now, the first resets ${iso(next)}. It runs by itself then${o.notify ? ` and ${o.notify} gets a message` : ""}.`); await flushLedger(); process.exit(0);
   }
   (r.code ? console.error : console.log)(r.text); process.exitCode = r.code;
 } else if (cmd === "status") {
@@ -334,18 +346,20 @@ if (cmd === "run") {
       if ((j.attempts ?? 0) >= 20) { giveUp(join(Q, f), j, "no seat finished it in 20 attempts"); continue; }
       const x = ranked(j).find((c) => c.h.ok && c.busy + (busyAdd[c.s.account] ?? 0) < c.s.max); if (!x) continue;
       busyAdd[x.s.account] = (busyAdd[x.s.account] ?? 0) + 1; const run = join(N, `${j.id}.job`);
+      j.trace ||= randomUUID();
       writeJson(join(Q, f), { ...j, attempts: (j.attempts ?? 0) + 1 }); fs.renameSync(join(Q, f), run);
       planned.push(j);
     }
     return planned;
   });
   for (const j of starts) {
-    const r = spawnSync("systemd-run", ["--user", "--collect", "--quiet", `--unit=${unit(j.id)}`, `--setenv=PATH=${process.env.PATH}`, `--setenv=TMPDIR=${TMP}`, process.execPath, SELF, "job", j.id], { encoding: "utf8", timeout: 15000 });
+    const r = spawnSync("systemd-run", ["--user", "--collect", "--quiet", `--unit=${unit(j.id)}`, `--setenv=PATH=${process.env.PATH}`, `--setenv=ORCH_TRACE=${j.trace}`, `--setenv=TMPDIR=${TMP}`, process.execPath, SELF, "job", j.id], { encoding: "utf8", timeout: 15000 });
     if (r.status === 0) console.log(`started ${j.id} (${j.class})`);
     else { fs.renameSync(join(N, `${j.id}.job`), join(Q, `${j.id}.json`)); console.log(`could not start ${j.id}: ${String(r.stderr || r.error).trim().slice(0, 200)}`); }
   }
 } else if (cmd === "job") {
   const f = join(S, "jobs", `${argv[0]}.job`); const j = readJson(f); if (!j) { console.error("seat: no such job"); process.exit(1); }
+  process.env.ORCH_TRACE = j.trace ||= randomUUID();
   const again = (j.attempts ?? 1) > 1 && j.mode !== "read" ? "This task was started before and did not finish. Check git status and git diff first and continue from what is there.\n\n" : "";
   const r = await run(j, again + j.prompt);
   if (r.none && (j.attempts ?? 1) < 20) fs.renameSync(f, join(S, "queue", `${j.id}.json`));

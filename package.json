@@ -23,6 +23,7 @@
     "orchestra": "bin/orchestra",
     "pio": "bin/pio",
     "board": "bin/board",
+    "ledger": "bin/ledger",
     "owner": "bin/owner",
     "seat": "bin/seat",
     "avail": "bin/avail",

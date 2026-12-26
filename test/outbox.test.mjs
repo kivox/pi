@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 const root = mkdtempSync(join(tmpdir(), "outbox-"));
-after(() => rmSync(root, { recursive: true, force: true }));
+after(async () => {
+  const { flushLedger } = await import("../lib/ledger.mjs");
+  await flushLedger();
+  rmSync(root, { recursive: true, force: true });
+});
 process.env.ORCHESTRA_HOME = join(root, "home");
 process.env.ORCH_STATE = join(root, "state");
 mkdirSync(process.env.ORCHESTRA_HOME);

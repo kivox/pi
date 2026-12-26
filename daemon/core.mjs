@@ -1,11 +1,14 @@
 // The part of the daemon that does not care which chat app the owner uses: messages in and out, questions, commands and work rounds.
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { openBoard } from "../lib/board.mjs";
 import { config, ensure, HOME, names, PACKAGE, projects, readJson, STATE, secret, sendable, toInbox, writeJson } from "../lib/home.mjs";
+import { appendLedger } from "../lib/ledger.mjs";
 import { redact } from "../lib/redact.mjs";
+
+export { redact };
 
 export const log = (...a) => console.log(...a);
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -24,8 +27,6 @@ export function chunks(text, max) {
 const sh = (cmd, args, timeout = 90_000) =>
   new Promise((ok) => execFile(cmd, args, { timeout, maxBuffer: 4e6 }, (e, out, err) => ok({ ok: !e, text: String(out || err || e?.message || "").trim() })));
 const bin = (name) => join(PACKAGE, "bin", name);
-
-export { redact };
 
 /** "ROUND: more | wait N | done" on the last line of a work round. Returns the text without it and the minutes to wait. */
 export function readRound(text) {
@@ -111,9 +112,10 @@ export function createCore() {
       .map((f) => readJson(join(STATE, "questions", f)))
       .filter((q) => q && !q.answer)
       .sort((a, b) => a.at - b.at);
-  async function ask(o) {
+  async function ask(o, correlation_id = randomUUID()) {
     const q = {
-      id: randomBytes(4).toString("hex"),
+      id: randomBytes(6).toString("hex"),
+      correlation_id,
       agent: o.agent,
       question: o.text,
       // The owner answers from buttons: never a question without them, even when the caller passed none.
@@ -127,13 +129,31 @@ export function createCore() {
       refs: {},
     };
     writeJson(qfile(q.id), q);
+    appendLedger({
+      kind: "approval",
+      source: "ask",
+      source_id: q.id,
+      correlation_id,
+      actor: q.agent,
+      project: q.agent,
+      ok: true,
+      meta: { approve: q.approve },
+    });
+    let delivered = false;
     for (const c of channels) {
-      const ref = await c.ask(q).catch((e) => log(`${c.name} ask`, e.message));
+      let ref;
+      try {
+        ref = await c.ask(q);
+      } catch (e) {
+        log(`${c.name} ask`, e.message);
+      }
       if (!ref) continue;
+      delivered = true;
       core.remember(c.name, ref, `q:${q.id}`);
       const now = readJson(qfile(q.id), q); // it may have been answered in the meantime
       writeJson(qfile(q.id), { ...now, refs: { ...now.refs, [c.name]: ref } });
     }
+    return delivered;
   }
   async function answer(id, a, via) {
     if (!/^[a-z0-9]+$/.test(id ?? "")) return "That is not a question id.";
@@ -144,6 +164,16 @@ export function createCore() {
     if (!said) return "The answer is empty.";
     Object.assign(q, { answer: said, answered: Date.now() });
     writeJson(qfile(id), q);
+    appendLedger({
+      kind: "approval",
+      source: "answer",
+      source_id: id,
+      correlation_id: q.correlation_id,
+      actor: "owner",
+      project: q.agent,
+      ok: true,
+      meta: { approve: q.approve, index: a.index, option: said },
+    });
     // Only this line, reached only by the owner's button, ever widens what is allowed without asking.
     if (q.approve && a.index === 1)
       fs.appendFileSync(join(HOME, "MANDATES.md"), `- ${new Date().toISOString().slice(0, 10)} ${q.agent}: ${q.question.replace(/\s+/g, " ").slice(0, 400)}\n`);
@@ -301,16 +331,33 @@ export function createCore() {
     );
   }
   async function dispatch(p, o) {
+    const id = randomUUID();
+    const correlation_id = (o.correlation_id ||= randomUUID());
+    const start = Date.now();
+    const record = (ok) =>
+      appendLedger({
+        kind: "outbox",
+        source: "dispatch",
+        source_id: id,
+        correlation_id,
+        actor: o.agent,
+        project: o.agent,
+        ok,
+        ms: Date.now() - start,
+        meta: { enqueue: basename(p), kind: o.kind, retries: o.tries ?? 0 },
+      });
     o.text = redact(o.text);
     try {
       if (o.files) o.files = o.files.map(sendable);
     } catch (e) {
       log("outbox attachment", e.message);
       fs.renameSync(p, `${p}.failed`);
+      record(false);
       return;
     }
     try {
-      if (o.kind === "ask") await ask(o);
+      let ok = true;
+      if (o.kind === "ask") ok = await ask(o, correlation_id);
       else if (o.kind === "say")
         await say(o.agent, o.text, {
           route: o.route,
@@ -320,14 +367,18 @@ export function createCore() {
           progress: (o.progress ??= {}),
         });
       else await turn(o);
+      record(ok);
       fs.rmSync(p, { force: true });
     } catch (e) {
       log("outbox", o.kind, e.message);
       o.tries = (o.tries ?? 0) + 1;
-      if (e.permanent || e.code === "ENOENT" || o.tries >= 5) fs.renameSync(p, `${p}.failed`);
-      else {
+      if (e.permanent || e.code === "ENOENT" || o.tries >= 5) {
+        fs.renameSync(p, `${p}.failed`);
+        record(false);
+      } else {
         o.retryAt = Date.now() + 5000 * 2 ** (o.tries - 1);
         writeJson(p, o);
+        record(false);
       }
     }
   }

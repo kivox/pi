@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 const root = new URL("..", import.meta.url).pathname;
@@ -101,7 +102,7 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   let m; try { m = JSON.parse(line); } catch { return; }
   if (m.id !== undefined && pending.has(m.id)) { pending.get(m.id)(m.result); pending.delete(m.id); return; }
   if (m.method === "initialize") return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, capabilities: {}, agentInfo: { name: "fake-acp", version: "1" } } });
-  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "acp-sess-1", models: { availableModels: [{ modelId: "m1" }] }, modes: { availableModes: [{ id: "auto" }] } } });
+  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "acp-sess-1", models: { currentModelId: "m1", availableModels: [{ modelId: "m1" }] }, modes: { availableModes: [{ id: "auto" }] } } });
   if (m.method === "session/set_mode") return send({ jsonrpc: "2.0", id: m.id, result: {} });
   if (m.method === "session/prompt") {
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-sess-1", update: { sessionUpdate: "usage_update", used: 1234, size: 200000, cost: { amount: 0.02, currency: "USD" } } } });
@@ -130,5 +131,9 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   const [row] = ledger(t);
   assert.equal(row.outcome, "ok");
   assert.equal(row.session, "acp-sess-1");
+  const db = new DatabaseSync(join(t.state, "ledger.db"), { readOnly: true });
+  const result = db.prepare("SELECT model,cost_usd FROM ledger WHERE source='seat'").get();
+  db.close();
+  assert.deepEqual({ ...result }, { model: "m1", cost_usd: 0.02 });
   assert.deepEqual(row.usage, { contextUsed: 1234, contextSize: 200000, cost: { amount: 0.02, currency: "USD" } });
 });
