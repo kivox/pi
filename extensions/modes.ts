@@ -69,7 +69,9 @@ export function loadWorkflows(cwd: string) {
 }
 
 function budget(name: string) {
-  if (!["audit", "cross-review", "research", "ultracode"].includes(name)) return "";
+  // Hard caps suit read-only children only (pi-subagents docs, Budget guidance for writers);
+  // ultracode spawns writers, so it gets no cap.
+  if (!["audit", "cross-review", "research"].includes(name)) return "";
   return ' Pass options={"usageBudget":{"tokens":{"soft":100000,"hard":150000}}} and stop on budget exhaustion.';
 }
 
