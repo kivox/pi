@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 
@@ -57,4 +58,24 @@ test("rules for moving", () => {
   assert.throws(() => b.get("7; DROP TABLE card"), /no card/);
   b.move(id, "blocked", "the DNS change");
   assert.match(render(b.cards()), /BLOCKED \(1\)\n {2}#1 T/);
+});
+
+test("a claimed card answers only to its claimant until the lease runs out", () => {
+  const f = file();
+  const app = board("app", f);
+  const { id } = app.add({ title: "Claimed", ready: true }).card;
+  const fleet = board("fleet", f);
+  assert.equal(fleet.take(id).id, id);
+  assert.throws(() => app.note(id, "an outsider adds a note"), /claimed by fleet/);
+  assert.throws(() => app.done(id, "ran the real thing, it passed"), /claimed by fleet/);
+  assert.throws(() => app.move(id, "blocked", "waiting on DNS"), /claimed by fleet/);
+  fleet.note(id, "progress: still working"); // the claimant may
+  // The owner, a person at a terminal, is never blocked.
+  board("owner", f).note(id, "the owner looks in");
+  // When the lease lapses, anyone may take the card over, and the claim moves with it.
+  const db = new DatabaseSync(f);
+  db.prepare("UPDATE card SET lease=? WHERE id=?").run(Math.floor(Date.now() / 1000) - 1, id);
+  db.close();
+  assert.equal(app.take(id).id, id);
+  assert.throws(() => fleet.note(id, "interference after the takeover"), /claimed by app/);
 });
