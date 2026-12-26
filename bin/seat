@@ -160,17 +160,19 @@ async function runCodex(x, prompt, o) {
   if (o.mode === "write") sb.push("-c", "sandbox_workspace_write.network_access=true");
   const a = ["exec", "--json", "--no-subagents", "--skip-git-repo-check", "-C", o.cwd, ...sb, "-o", last];
   if (x.model) a.push("-m", x.model);
-  let error, model;
-  const r = await exec(x.s.bin, [...a, "-"], prompt, o, (l) => { try { const j = JSON.parse(l); if (j.type === "error" || j.type === "turn.failed") error = j.message ?? j.error?.message ?? JSON.stringify(j); model ??= j.model; } catch {} });
+  let error, model, usage, session;
+  const r = await exec(x.s.bin, [...a, "-"], prompt, o, (l) => { try { const j = JSON.parse(l); if (j.type === "error" || j.type === "turn.failed") error = j.message ?? j.error?.message ?? JSON.stringify(j); model ??= j.model; if (j.type === "thread.started") session = j.thread_id; if (j.type === "turn.completed" && j.usage) usage = { inputTokens: j.usage.input_tokens ?? null, cachedInputTokens: j.usage.cached_input_tokens ?? null, outputTokens: j.usage.output_tokens ?? null, reasoningOutputTokens: j.usage.reasoning_output_tokens ?? null }; } catch {} });
   let text = ""; try { text = fs.readFileSync(last, "utf8").trim(); fs.rmSync(last); } catch {}
-  return { ok: r.code === 0 && !!text, text, err: r.err, error: error ?? (r.code ? `exit ${r.code}` : text ? "" : "no final message"), timedOut: r.timedOut, model };
+  return { ok: r.code === 0 && !!text, text, err: r.err, error: error ?? (r.code ? `exit ${r.code}` : text ? "" : "no final message"), timedOut: r.timedOut, model, session, usage };
 }
 async function runClaude(x, prompt, o) {
   const perm = o.mode === "full" ? ["--dangerously-skip-permissions"]
     : ["--permission-prompts", "none", "--permission-mode", o.mode === "write" ? "acceptEdits" : "dontAsk", "--allowedTools", o.mode === "write" ? "Read,Edit,Write,Glob,Grep,Bash,WebFetch,WebSearch" : "Read,Glob,Grep,WebFetch,WebSearch,Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git status *),Bash(rg *),Bash(ls *)"];
   const r = await exec(x.s.bin, ["-p", "--output-format", "json", "--no-session-persistence", ...(x.model ? ["--model", x.model] : []), ...perm], prompt, o);
   const j = (() => { try { const v = JSON.parse(r.out); return Array.isArray(v) ? v.findLast((e) => e.type === "result") : v; } catch {} })();
-  return { ok: r.code === 0 && !!j && !j.is_error && !!j.result, text: j?.result ?? "", err: r.err, error: j?.is_error || !j ? String(j?.result ?? r.out).slice(-800) || `exit ${r.code}` : "", timedOut: r.timedOut, model: j?.modelUsage && Object.keys(j.modelUsage)[0] };
+  const u = j?.usage ?? {};
+  const usage = j && (j.usage || j.total_cost_usd != null) ? { costUsd: j.total_cost_usd ?? null, inputTokens: u.input_tokens ?? null, outputTokens: u.output_tokens ?? null, cacheReadTokens: u.cache_read_input_tokens ?? null, cacheWriteTokens: u.cache_creation_input_tokens ?? null, turns: j.num_turns ?? null } : undefined;
+  return { ok: r.code === 0 && !!j && !j.is_error && !!j.result, text: j?.result ?? "", err: r.err, error: j?.is_error || !j ? String(j?.result ?? r.out).slice(-800) || `exit ${r.code}` : "", timedOut: r.timedOut, model: j?.modelUsage && Object.keys(j.modelUsage)[0], session: j?.session_id, usage };
 }
 async function runPrint(x, prompt, o) {
   const r = await exec(x.s.bin, [...(x.s.args ?? []), ...(x.model ? ["--model", x.model] : []), ...(x.s.stdin ? [] : [prompt])], x.s.stdin ? prompt : "", o);
@@ -180,7 +182,7 @@ async function runPrint(x, prompt, o) {
 const ACTS = /\b(sudo|ssh|scp|rsync|systemctl|kill|pkill|reboot|shutdown|mkfs|dd|crontab|at)\b|\brm\b|\bgit\s+(-C\s+\S+\s+)?(push|commit|reset|checkout|switch|merge|rebase|clean|stash|fetch|pull|tag|branch\s+-)|\bgh\s+\w+\s+(create|merge|delete|edit|close|comment|review|run|rerun|cancel|upload)|\bgh\s+api\b.*(-X|--method|-f\b|-F\b)|\b(nomad|consul|wrangler|hcloud|stripe|psql|redis-cli|kubectl|terraform|docker|podman|vercel|neonctl|tcp|herdr|pio|seat)\b|\b(npm|pnpm|yarn|bun|cargo)\s+(publish|login)|\bcurl\b.*(-X|--request|-d\b|--data|-F\b|-T\b)/i;
 async function runAcp(x, prompt, o) {
   const p = spawn(...jail(x.s.bin, x.s.args, o), { cwd: o.cwd, env: childEnv(), stdio: ["pipe", "pipe", "pipe"], detached: true });
-  live.add(p); if (p.pid) o.started?.(p.pid); const wait = new Map(); let id = 0, buf = "", err = "", all = "", seg = "", closed = false, denied = 0, tools = 0, timedOut = false;
+  live.add(p); if (p.pid) o.started?.(p.pid); const wait = new Map(); let id = 0, buf = "", err = "", all = "", seg = "", closed = false, denied = 0, tools = 0, timedOut = false, usage, session;
   const send = (m) => { if (!closed) p.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n"); };
   const call = (method, params) => new Promise((res, rej) => { if (closed) return rej(new Error("agent exited")); wait.set(++id, { res, rej }); send({ id, method, params }); });
   p.stdin.on("error", () => {});
@@ -194,7 +196,7 @@ async function runAcp(x, prompt, o) {
       : o.mode === "write" ? (["edit", "delete", "move"].includes(kind) ? inside : true)
       : ["read", "search", "fetch", "think"].includes(kind) || (kind === "execute" && !ACTS.test(String(cmd)));
     if (!ok) denied++;
-    const want = ok ? ["allow_always", "allow_once"] : ["reject_once", "reject_always"];
+    const want = ok ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"];
     const opt = want.map((k) => options.find((q) => q.kind === k)).find(Boolean);
     return { outcome: opt ? { outcome: "selected", optionId: opt.optionId } : { outcome: "cancelled" } };
   }
@@ -207,6 +209,7 @@ async function runAcp(x, prompt, o) {
         const u = j.params?.update ?? {};
         if (u.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") { all += u.content.text; seg += u.content.text; }
         else if (u.sessionUpdate === "tool_call") { tools++; seg = ""; }
+        else if (u.sessionUpdate === "usage_update") { usage = { contextUsed: u.used ?? null, contextSize: u.size ?? null, cost: u.cost ?? null }; }
       } else if (j.method === "session/request_permission") send({ id: j.id, result: permission(j.params ?? {}) });
       else if (j.method && j.id !== undefined) send({ id: j.id, error: { code: -32601, message: "not supported" } });
       else if (wait.has(j.id)) { const w = wait.get(j.id); wait.delete(j.id); j.error ? w.rej(Object.assign(new Error(`${j.error.message} ${JSON.stringify(j.error.data ?? "").slice(0, 600)}`), { rpc: true })) : w.res(j.result); }
@@ -216,7 +219,7 @@ async function runAcp(x, prompt, o) {
   let stop = "", error = "", model = x.model;
   try {
     await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "orchestra-seat", version: "1.0.0" } });
-    const s = await call("session/new", { cwd: o.cwd, mcpServers: [] }); const sessionId = s.sessionId;
+    const s = await call("session/new", { cwd: o.cwd, mcpServers: [] }); const sessionId = s.sessionId; session = sessionId;
     if (model) {
       if (s.models?.availableModels?.some((m) => m.modelId === model)) await call("session/set_model", { sessionId, modelId: model });
       else if (s.configOptions?.some((c) => c.id === "model" && JSON.stringify(c.options).includes(`"${model}"`))) await call("session/set_config_option", { sessionId, configId: "model", value: model });
@@ -234,7 +237,7 @@ async function runAcp(x, prompt, o) {
   clearTimeout(timer); if (p.pid) await killTree(p); live.delete(p);
   const text = (seg.trim() || all.trim());
   const ok = !error && !timedOut && stop === "end_turn" && !!text && !(tools === 0 && text.length < 300 && NOTICE.test(text));
-  return { ok, text, err: err.slice(-3000), error: error || (ok ? "" : `stop=${stop || "?"} text=${text.slice(0, 200)}`), timedOut, model, note: denied ? `${denied} tool request(s) refused in ${o.mode} mode` : "" };
+  return { ok, text, err: err.slice(-3000), error: error || (ok ? "" : `stop=${stop || "?"} text=${text.slice(0, 200)}`), timedOut, model, session, usage, note: denied ? `${denied} tool request(s) refused in ${o.mode} mode` : "" };
 }
 const RUN = { codex: runCodex, claude: runClaude, print: runPrint, acp: runAcp };
 
@@ -249,7 +252,7 @@ async function run(o, prompt) {
     const t0 = Date.now(); let r;
     try { r = await RUN[x.s.kind](x, task, { ...o, started: x.started }); } catch (e) { r = { ok: false, error: String(e) }; } finally { x.release(); }
     const outcome = classify(x.id, r); const secs = Math.round((Date.now() - t0) / 1000);
-    ledger({ id: o.id, seat: x.id, vendor: x.s.vendor, class: o.class, mode: o.mode, cwd: o.cwd, model: r.model ?? x.model, secs, outcome, error: outcome === "ok" ? undefined : String(r.error).slice(0, 300) });
+    ledger({ id: o.id, seat: x.id, vendor: x.s.vendor, class: o.class, mode: o.mode, cwd: o.cwd, model: r.model ?? x.model, session: r.session, usage: r.usage, secs, outcome, error: outcome === "ok" ? undefined : String(r.error).slice(0, 300) });
     if (outcome === "ok") return { code: 0, text: `${r.text}\n\n[seat ${x.id} | vendor ${x.s.vendor} | ${r.model ?? x.model ?? "default model"} | ${secs}s${r.note ? ` | ${r.note}` : ""}${tried.length ? ` | after ${tried.join("; ")}` : ""}]` };
     tried.push(`${x.id} ${outcome}`); skip.add(x.id); failed ||= outcome === "error";
     if (outcome === "timeout" || (outcome === "error" && o.mode !== "read")) return { code: 1, text: `${r.text ?? ""}\nseat: ${x.id} ${outcome} after ${secs}s: ${String(r.error).slice(0, 600)}` };
