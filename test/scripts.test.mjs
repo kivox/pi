@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+const root = new URL("..", import.meta.url).pathname;
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), "scripts-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { HOME: dir, PATH: `${dir}:/usr/bin:/bin`, ORCHESTRA_HOME: dir, ORCH_STATE: dir, WIP_SAVE_DIR: join(dir, "backup") };
+  const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: dir, env, encoding: "utf8", stdio: "pipe" });
+  const git = (...args) => run("git", ...args);
+  const put = (f, v = "sample") => writeFileSync(join(dir, f), v, { mode: 0o700 });
+  mkdirSync(join(dir, "src"));
+  git("init", "-q", "src");
+  git("-C", "src", "config", "user.name", "Test");
+  git("-C", "src", "config", "user.email", "test@example.org");
+  return { dir, run, git, put };
+}
+
+test("offload scans changed and staged files, skips credentials and links, and retrieves a folder by name", (t) => {
+  const { dir, run, git, put } = fixture(t);
+  mkdirSync(join(dir, ".cache/orchestra/tmp"), { recursive: true });
+  put("config.json", '{"offload":{"hosts":["fake"]}}');
+  put("ssh", "#!/bin/bash\nexit 0");
+  put("rsync", '#!/bin/bash\nfor last do :; done; case $last in */scan/) exec /usr/bin/rsync "$@";; */) echo "$*" >> "$HOME/copies";; esac');
+  put("gitleaks", '#!/bin/bash\nls -1 "$2" > "$HOME/scanned"');
+  put("src/changed");
+  git("-C", "src", "add", ".");
+  git("-C", "src", "commit", "-qm", "base");
+  put("src/changed", "edited");
+  put("src/staged");
+  git("-C", "src", "add", "staged");
+  for (const f of ["new", "local.env", "id_ecdsa", "id_dsa", ".git-credentials", ".pgpass", "key.jks", "kubeconfig"]) put(`src/${f}`);
+  symlinkSync("new", join(dir, "src/link"));
+  run(`${root}bin/offload`, "-C", "src", "-m", "fake", "-g", "dist/", "--", "true");
+  assert.equal(readFileSync(join(dir, "scanned"), "utf8"), "changed\nnew\nstaged\n");
+  assert.match(readFileSync(join(dir, "copies"), "utf8"), /\/dist /);
+});
+
+test("Go builds with explicit output stay local", (t) => {
+  const { dir, run, put } = fixture(t);
+  mkdirSync(join(dir, "shims"));
+  mkdirSync(join(dir, "bin"));
+  put("shims/go", readFileSync(`${root}shims/shim`));
+  put("go", "#!/bin/bash\necho local");
+  put("bin/offload", "#!/bin/bash\necho remote");
+  put("git", "#!/bin/bash\nexit 0");
+  for (const arg of ["-o=bin/app", "-obin/app"]) assert.equal(run(join(dir, "shims/go"), "build", arg, "./..."), "local\n");
+});
+
+test("wip-save keeps distinct unborn worktrees and every stash", (t) => {
+  const { dir, run, git, put } = fixture(t);
+  put("src/base");
+  git("-C", "src", "add", ".");
+  git("-C", "src", "commit", "-qm", "base");
+  const stashes = [];
+  for (const path of ["a/b_c", "a_b/c"]) {
+    git("init", "-q", path);
+    put(`${path}/file`, path);
+    git("-C", path, "add", ".");
+    put("src/base", path);
+    git("-C", "src", "stash", "push");
+    stashes.push(git("-C", "src", "rev-parse", "refs/stash").trim());
+  }
+  run(`${root}bin/wip-save`, dir);
+  const out = join(dir, "backup", readdirSync(join(dir, "backup"))[0]);
+  const patches = readdirSync(out)
+    .filter((f) => f.endsWith(".patch"))
+    .map((f) => readFileSync(join(out, f), "utf8"));
+  assert.equal(patches.length, 2);
+  for (const path of ["a/b_c", "a_b/c"]) assert.ok(patches.some((p) => p.includes(path)));
+  const heads = git("-C", "src", "bundle", "list-heads", join(out, "src.bundle"));
+  for (const id of stashes) assert.ok(heads.includes(id));
+});
+
+test("failed backups keep the previous three days", (t) => {
+  const { dir, run, put, git } = fixture(t);
+  for (const day of ["20000101", "20000102", "20000103"]) mkdirSync(join(dir, "backup", day), { recursive: true });
+  put("src/file");
+  git("-C", "src", "add", ".");
+  git("-C", "src", "commit", "-qm", "base");
+  put("git", '#!/bin/bash\nif [[ $3 == bundle ]]; then exit 1; fi\nexec /usr/bin/git "$@"');
+  assert.throws(() => run(`${root}bin/wip-save`, join(dir, "src")));
+  assert.equal(readdirSync(join(dir, "backup")).length, 4);
+});

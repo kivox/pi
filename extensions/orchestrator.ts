@@ -68,18 +68,16 @@ export default function (pi: ExtensionAPI) {
         .sort()) {
         const file = join(inbox, f);
         const m: Message | undefined = readJson(file, undefined);
-        fs.rmSync(file, { force: true });
-        if (!m?.text) continue;
         const idle = ctx.isIdle();
-        if (m.from === "loop") {
-          if (!idle) continue; // it is working already
-          loop = true;
-          await route("loop", ctx);
-        } else {
-          if (m.route) routes.push(m.route);
-          if (idle) await route(m.from === "owner" ? "smart" : "loop", ctx);
+        if (!m?.text || (m.from === "loop" && !idle)) {
+          fs.rmSync(file, { force: true });
+          continue;
         }
+        if (idle) await route(m.from === "owner" ? "smart" : "loop", ctx);
         pi.sendUserMessage(m.text, idle ? undefined : { deliverAs: "steer" });
+        if (m.from === "loop") loop = true;
+        else if (m.route) routes.push(m.route);
+        fs.rmSync(file, { force: true });
         if (idle) break; // the next one goes in once this run is streaming
       }
     } catch {
@@ -137,5 +135,6 @@ export default function (pi: ExtensionAPI) {
     routes = [];
     loop = false;
     last = "";
+    failed = false;
   });
 }

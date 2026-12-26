@@ -1,6 +1,8 @@
+import { basename } from "node:path";
 // Discord: one private channel per orchestrator, created on first start, visible to you and the bot only.
 // options: token_file, guild, owners (user ids) or owners_file (JSON with owner_ids), category (default "ORCHESTRA")
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, Client, GatewayIntentBits, PermissionFlagsBits } from "discord.js";
+import { attachment } from "../../lib/home.mjs";
 
 export function create(core, o) {
   const NAME = o.name ?? "discord";
@@ -20,7 +22,9 @@ export function create(core, o) {
       m = await c.send({
         content: t,
         ...(i === 0 && replyTo ? { reply: { messageReference: replyTo, failIfNotExists: false } } : {}),
-        ...(i === parts.length - 1 ? { ...extra, ...(files.length ? { files } : {}) } : {}),
+        ...(i === parts.length - 1
+          ? { ...extra, ...(files.length ? { files: files.map((path) => ({ attachment: attachment(path), name: basename(path) })) } : {}) }
+          : {}),
       });
       core.remember(NAME, m.id, agent);
     }
@@ -93,7 +97,9 @@ export function create(core, o) {
     quiet: o.quiet ?? false,
     say: (agent, text, { replyTo, files } = {}) =>
       // Discord refuses bigger uploads from bots; the text still arrives and names what was left out
-      send(agent, text, { replyTo, files }).catch((e) => (files?.length ? send(agent, `${text}\n[files not attached here: ${e.message}]`, { replyTo }) : Promise.reject(e))),
+      send(agent, text, { replyTo, files }).catch((e) =>
+        files?.length ? send(agent, `${text}\n[files not attached here: ${e.message}]`, { replyTo }) : Promise.reject(e),
+      ),
     async ask(q) {
       const styles = [ButtonStyle.Success, ButtonStyle.Primary, ButtonStyle.Danger];
       const buttons = q.options.map((x, i) =>

@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { join } from "node:path";
-import { config, ensure, HOME, names, PACKAGE, projects, readJson, STATE, secret, toInbox, writeJson } from "../lib/home.mjs";
+import { config, ensure, HOME, names, PACKAGE, projects, readJson, STATE, secret, sendable, toInbox, writeJson } from "../lib/home.mjs";
 
 export const log = (...a) => console.log(...a);
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -195,13 +195,13 @@ export function createCore() {
   }
 
   // ---------- from the orchestrators ----------
-  async function say(agent, text, { loud = false, files = [] } = {}) {
+  async function say(agent, text, { loud = false, files = [], progress } = {}) {
     let sent = 0;
     let error;
     for (const c of channels) {
       if (c.quiet && !loud && !files.length) continue; // a phone gets only what is worth interrupting someone for
       try {
-        await c.say(agent, text, { files });
+        await c.say(agent, text, { files, progress });
         sent++;
       } catch (e) {
         error = e;
@@ -212,9 +212,10 @@ export function createCore() {
   }
   async function turn(o) {
     const round = o.loop ? readRound(o.text) : { text: o.text };
-    for (const r of o.routes ?? []) {
+    for (const r of (o.routes ?? []).slice(o.delivered ?? 0)) {
       const c = channels.find((x) => x.name === r.via);
       if (c) await c.say(o.agent, round.text, { replyTo: r.id });
+      o.delivered = (o.delivered ?? 0) + 1;
     }
     if (!o.loop) return;
     const b = (loop.by[o.agent] ??= {});
@@ -224,7 +225,9 @@ export function createCore() {
     saveLoop();
     if (!o.routes?.length && (round.text || o.failed)) await say(o.agent, `${round.text}\n(next round in ${minutes} min)`).catch(() => {});
   }
+  const sending = new Set();
   async function outbox() {
+    const pending = new Map();
     const dir = join(STATE, "outbox");
     for (const f of fs
       .readdirSync(dir)
@@ -236,27 +239,50 @@ export function createCore() {
         fs.rmSync(p, { force: true });
         continue;
       }
-      o.text = redact(o.text);
-      try {
-        if (o.kind === "ask") await ask(o);
-        else if (o.kind === "say") await say(o.agent, o.text, { loud: o.loud || o.telegram || o.agent === "hq", files: o.files });
-        else await turn(o);
-        fs.rmSync(p, { force: true });
-      } catch (e) {
-        log("outbox", o.kind, e.message);
-        o.tries = (o.tries ?? 0) + 1;
-        if (o.tries > 20) fs.renameSync(p, `${p}.failed`);
-        else {
-          writeJson(p, o);
-          return; // keep the order, try again in a moment
+      if (sending.has(o.agent) || o.retryAt > Date.now()) continue;
+      if (!pending.has(o.agent)) pending.set(o.agent, []);
+      pending.get(o.agent).push({ p, o });
+    }
+    await Promise.all(
+      [...pending].map(async ([agent, items]) => {
+        sending.add(agent);
+        try {
+          for (const { p, o } of items) await dispatch(p, o);
+        } finally {
+          sending.delete(agent);
         }
+      }),
+    );
+  }
+  async function dispatch(p, o) {
+    o.text = redact(o.text);
+    try {
+      if (o.files) o.files = o.files.map(sendable);
+    } catch (e) {
+      log("outbox attachment", e.message);
+      fs.renameSync(p, `${p}.failed`);
+      return;
+    }
+    try {
+      if (o.kind === "ask") await ask(o);
+      else if (o.kind === "say") await say(o.agent, o.text, { loud: o.loud || o.telegram || o.agent === "hq", files: o.files, progress: (o.progress ??= {}) });
+      else await turn(o);
+      fs.rmSync(p, { force: true });
+    } catch (e) {
+      log("outbox", o.kind, e.message);
+      o.tries = (o.tries ?? 0) + 1;
+      if (e.permanent || e.code === "ENOENT" || o.tries >= 5) fs.renameSync(p, `${p}.failed`);
+      else {
+        o.retryAt = Date.now() + 5000 * 2 ** (o.tries - 1);
+        writeJson(p, o);
       }
     }
   }
 
   // ---------- work rounds ----------
   const roundText = () => {
-    for (const f of [join(HOME, "round.md"), join(PACKAGE, "daemon/round.md")]) if (fs.existsSync(f)) return [fs.readFileSync(f, "utf8").trim(), estate()].filter(Boolean).join("\n\n");
+    for (const f of [join(HOME, "round.md"), join(PACKAGE, "daemon/round.md")])
+      if (fs.existsSync(f)) return [fs.readFileSync(f, "utf8").trim(), estate()].filter(Boolean).join("\n\n");
   };
   // What is free right now, from "estate"; left out when it has gone stale.
   const estate = () => {
@@ -388,7 +414,13 @@ export function createCore() {
     addChannel: (c) => channels.push(c),
     start() {
       for (const b of Object.values(loop.by)) b.running = 0;
-      void core.every(1500, outbox, "outbox");
+      void core.every(
+        1500,
+        () => {
+          void outbox().catch((e) => log("outbox", e.message));
+        },
+        "outbox",
+      );
       void core.every(20_000, rounds, "rounds");
     },
     stop: () => Promise.all(channels.map((c) => c.stop?.())),
