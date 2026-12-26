@@ -1,0 +1,10 @@
+[Unit]
+Description=Orchestra: keep a second copy of unpushed and uncommitted work
+
+[Service]
+Type=oneshot
+Environment=PATH={{PATH}}
+ExecStart={{PACKAGE}}/bin/wip-save
+TimeoutStartSec=1800
+Nice=15
+IOSchedulingClass=idle

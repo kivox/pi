@@ -30,6 +30,16 @@ function pause(err: string): number {
   if (s) return Math.max(20, Math.min(21600, +s[1]));
   return QUOTA.test(err) ? 3600 : GONE.test(err) ? 1800 : 60;
 }
+// A spent plan stays spent until it resets. "avail" and "seat" record that time per seat; do not retry the plan before it.
+// routes.json "seats" maps a provider name to its seat where the two differ.
+function seatReset(provider: string): number {
+  try {
+    const seat = { "opencode-go": "opencode", ...JSON.parse(fs.readFileSync(ROUTES, "utf8")).seats }[provider] ?? provider;
+    return Number(JSON.parse(fs.readFileSync(join(COOL, `${String(seat).replace(/[^\w.-]/g, "_")}.json`), "utf8")).until) || 0;
+  } catch {
+    return 0;
+  }
+}
 let n = 0;
 function park(key: string, err: string) {
   try {
@@ -38,7 +48,8 @@ function park(key: string, err: string) {
     try {
       old = JSON.parse(fs.readFileSync(file(key), "utf8"));
     } catch {}
-    const until = Math.max(old.until ?? 0, now() + Math.round(pause(err))); // a short pause never replaces a longer one
+    // a short pause never replaces a longer one
+    const until = Math.max(old.until ?? 0, now() + Math.round(pause(err)), QUOTA.test(err) ? seatReset(split(key)[0]) : 0);
     const t = `${file(key)}.${process.pid}.${n++}.tmp`;
     fs.writeFileSync(t, JSON.stringify({ model: key, until, reason: err.slice(0, 200), at: now(), fails: old.fails }), { mode: 0o600 });
     fs.renameSync(t, file(key));

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# wip-save [ROOT] - keep a second copy of work that exists only in your repositories: unpushed commits, uncommitted
+# changes and new files. Writes to WIP_SAVE_DIR (default ~/Backups/wip), one folder per day, newest 3 kept.
+# Restore: clone the remote, `git fetch <repo>.bundle`, then `git apply <name>.patch` and unpack <name>.new.tgz.
+set -uo pipefail
+root=${1:-$HOME/src}; base=${WIP_SAVE_DIR:-$HOME/Backups/wip}; out=$base/$(date +%Y%m%d); umask 077; mkdir -p "$out"
+saved=0; failed=0
+while IFS= read -r g; do
+  repo=$(dirname "$g"); name=$(realpath --relative-to="$root" "$repo" | tr / _)
+  # Commits that no remote has, on any branch or detached worktree head.
+  mapfile -t heads < <(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^HEAD /{print $2}' | grep -v '^0*$')
+  if [ -n "$(git -C "$repo" rev-list -n 1 --branches "${heads[@]}" --not --remotes 2>/dev/null)" ]; then
+    refs=(); i=0
+    for h in "${heads[@]}"; do git -C "$repo" update-ref "refs/wip-save/$i" "$h" && refs+=("refs/wip-save/$i"); i=$((i + 1)); done
+    if git -C "$repo" bundle create -q "$out/$name.bundle" --branches "${refs[@]}" --not --remotes 2>/dev/null; then saved=$((saved + 1)); else failed=$((failed + 1)); echo "bundle failed: $repo" >&2; fi
+    for r in "${refs[@]}"; do git -C "$repo" update-ref -d "$r"; done
+  fi
+  # What is not committed, in every worktree.
+  while IFS= read -r w; do
+    [ -d "$w" ] || continue
+    [ -n "$(git -C "$w" status --porcelain 2>/dev/null | head -n 1)" ] || continue
+    n=$(printf %s "$w" | sed "s#^$HOME/##" | tr / _)
+    git -C "$w" diff HEAD --binary >"$out/$n.patch" 2>/dev/null; [ -s "$out/$n.patch" ] || rm -f "$out/$n.patch"
+    # New files, without ignored ones, credentials, or anything over 5 MB.
+    (cd "$w" && git ls-files -z -o --exclude-standard | while IFS= read -r -d '' f; do
+      case ${f##*/} in .env*|*.pem|*.key|*.p12|*.pfx|*.pass|id_rsa*|id_ed25519*|.npmrc|.netrc|*.tfvars|credentials*.json) continue ;; esac
+      [ -f "$f" ] && [ "$(stat -c %s "$f")" -le 5242880 ] && printf '%s\0' "$f"
+    done >"$out/.list"; [ -s "$out/.list" ] && tar --null -T "$out/.list" -czf "$out/$n.new.tgz"; rm -f "$out/.list")
+    saved=$((saved + 1))
+  done < <(git -C "$repo" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+done < <(find "$root" -maxdepth 4 -type d -name .git -not -path '*/node_modules/*' 2>/dev/null)
+find "$base" -mindepth 1 -maxdepth 1 -type d -name '20*' | sort -r | tail -n +4 | xargs -r rm -rf
+echo "wip-save: $saved saved, $failed failed, $(du -sh "$out" | cut -f1) in $out"
+[ "$failed" -eq 0 ]

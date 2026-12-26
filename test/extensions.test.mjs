@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -69,4 +69,15 @@ test("routes fail over, skip parked models and never offer one without a login",
   );
   assert.match(e.message.errorMessage, /provider returned error/);
   assert.equal(route(), "free");
+});
+
+test("a spent plan is parked until its seat resets, not for an hour", async () => {
+  const pi = fakePi();
+  (await load("router"))(pi);
+  const reset = Math.floor(Date.now() / 1000) + 90_000;
+  mkdirSync(join(home, "state/cool"), { recursive: true });
+  writeFileSync(join(home, "state/cool/opencode.json"), JSON.stringify({ until: reset }));
+  const ctx = { model: { provider: "auto", id: "smart" } };
+  await pi.emit("message_end", { message: { role: "assistant", stopReason: "error", provider: "opencode-go", model: "k", errorMessage: "weekly usage limit" } }, ctx);
+  assert.equal(JSON.parse(readFileSync(join(home, "state/cool/model__opencode-go_k.json"), "utf8")).until, reset);
 });
