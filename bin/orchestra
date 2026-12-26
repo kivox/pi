@@ -55,7 +55,7 @@ if (cmd === "init") {
     const path = [...new Set([at, dirname(process.execPath), join(homedir(), ".npm-global/bin"), "/usr/local/bin", "/usr/bin", "/bin"])].join(":");
     for (const f of fs.readdirSync(join(PACKAGE, "systemd"))) fs.writeFileSync(join(units, f), fs.readFileSync(join(PACKAGE, "systemd", f), "utf8").replaceAll("{{PACKAGE}}", PACKAGE).replaceAll("{{NODE}}", process.execPath).replaceAll("{{PATH}}", path));
     execFileSync("systemctl", ["--user", "daemon-reload"]);
-    console.log("Units are written. Start them: systemctl --user enable --now orchestrad.service orchestra-avail.timer orchestra-a2a.service wip-save.timer orchestra-fill.timer");
+    console.log("Units are written. Start them: systemctl --user enable --now orchestrad.service orchestra-avail.timer orchestra-a2a.service wip-save.timer orchestra-fill.timer orchestra-watch.timer");
   }
   if (!at || !(process.env.PATH ?? "").split(delimiter).includes(at)) console.log(`Add ${at} to PATH.`);
 } else if (cmd === "doctor") {

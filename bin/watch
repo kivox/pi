@@ -1,0 +1,52 @@
+#!/usr/bin/env node
+// watch - tell the owner and one orchestrator when a public endpoint goes down or comes back.
+// Targets: ORCHESTRA_HOME/watch.json  { "agent": "fleet", "targets": [ { "name", "url", "ok": [200] } ] }
+// watch --once prints the state and sends nothing.
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { HOME, STATE, readJson, toInbox, toOutbox, writeJson } from "../lib/home.mjs";
+
+const dry = process.argv.includes("--once");
+const { agent = "fleet", targets = [], retryMs = 30_000 } = readJson(join(HOME, "watch.json"), {});
+const probe = async (t) => {
+  try {
+    const r = await fetch(t.url, { redirect: "manual", signal: AbortSignal.timeout(15_000) });
+    return (t.ok ?? [200]).includes(r.status) ? "" : `HTTP ${r.status}`;
+  } catch (e) {
+    return e.cause?.code ?? e.name;
+  }
+};
+// One failed request is not an outage: a target is down only if it fails again after a pause.
+const results = await Promise.all(
+  targets.map(async (t) => {
+    let why = await probe(t);
+    if (why) {
+      await sleep(retryMs);
+      why = await probe(t);
+    }
+    return { ...t, why };
+  }),
+);
+if (dry) {
+  for (const t of results) console.log(`${t.why ? "DOWN" : "up  "} ${t.name} ${t.why}`);
+  process.exit(0);
+}
+const file = join(STATE, "watch.json");
+const down = readJson(file, {});
+const lines = [];
+for (const t of results) {
+  if (t.why && !down[t.name]) {
+    down[t.name] = new Date().toISOString();
+    lines.push(`DOWN ${t.name}: ${t.why} at ${t.url}`);
+  } else if (!t.why && down[t.name]) {
+    lines.push(`UP ${t.name}, after being down since ${down[t.name].slice(0, 16)}Z`);
+    delete down[t.name];
+  }
+}
+if (lines.length) {
+  toOutbox({ kind: "say", agent, text: lines.join("\n"), loud: results.some((t) => t.why), options: [] });
+  if (lines.some((l) => l.startsWith("DOWN")))
+    toInbox(agent, { from: "watch", text: `${lines.join("\n")}\nFind out why, read-only. Do not deploy or restart without the owner's approval.` });
+  writeJson(file, down);
+}
+console.log(`watch: ${results.length} checked, ${Object.keys(down).length} down`);

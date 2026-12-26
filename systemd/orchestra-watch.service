@@ -1,0 +1,8 @@
+[Unit]
+Description=Orchestra: alert when a public endpoint goes down or comes back
+
+[Service]
+Type=oneshot
+Environment=PATH={{PATH}}
+ExecStart={{PACKAGE}}/bin/watch
+TimeoutStartSec=120
