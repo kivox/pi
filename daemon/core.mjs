@@ -230,13 +230,13 @@ export function createCore() {
   }
 
   // ---------- from the orchestrators ----------
-  async function say(agent, text, { loud = false, files = [], progress, route } = {}) {
+  async function say(agent, text, { loud = false, files = [], progress, route, mention = false } = {}) {
     let sent = 0;
     let error;
     for (const c of channels) {
       if (c.quiet && !loud && !files.length) continue; // a phone gets only what is worth interrupting someone for
       try {
-        await c.say(agent, text, { files, progress, loud, route });
+        await c.say(agent, text, { files, progress, loud, route, mention });
         sent++;
       } catch (e) {
         error = e;
@@ -362,7 +362,9 @@ export function createCore() {
         saveLoop();
         log("round lost", n, `try ${b.fails}`);
         if (b.fails === 3)
-          await say(n, `${n} did not start for three work rounds. Look at its tab in herdr.`, { loud: true, route: "PLATFORM/daemon" }).catch(() => {});
+          await say(n, `${n} did not start for three work rounds. Look at its tab in herdr.`, { loud: true, route: "PLATFORM/daemon", mention: true }).catch(
+            () => {},
+          );
         continue;
       }
       // A card or message is waiting for one that sleeps: wake it now.

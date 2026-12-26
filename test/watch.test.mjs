@@ -23,7 +23,7 @@ test("watch alerts once when a target goes down and once when it returns", async
       ? fs
           .readdirSync(out)
           .sort()
-          .map((f) => JSON.parse(fs.readFileSync(join(out, f), "utf8")).text)
+          .map((f) => JSON.parse(fs.readFileSync(join(out, f), "utf8")))
       : [];
   };
   try {
@@ -33,11 +33,13 @@ test("watch alerts once when a target goes down and once when it returns", async
     await run(bin, { env });
     await run(bin, { env });
     assert.equal(sent().length, 1);
-    assert.match(sent()[0], /^DOWN svc: HTTP 503/);
+    assert.match(sent()[0].text, /^DOWN svc: HTTP 503/);
+    assert.equal(sent()[0].mention, true); // a down endpoint needs the owner: it pings
     status = 200;
     await run(bin, { env });
     assert.equal(sent().length, 2);
-    assert.match(sent()[1], /^UP svc/);
+    assert.match(sent()[1].text, /^UP svc/);
+    assert.equal(sent()[1].mention, true); // so does its recovery
   } finally {
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });
