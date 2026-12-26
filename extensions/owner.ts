@@ -19,6 +19,7 @@ export default function (pi: ExtensionAPI) {
       text: Type.String(),
       options: Type.Optional(Type.Array(Type.String(), { maxItems: 5, description: "ask: short answers to choose from" })),
       loud: Type.Optional(Type.Boolean({ description: "say: worth interrupting someone for" })),
+      mention: Type.Optional(Type.Boolean({ description: "say: @-mention the owner because this needs their action; plain says never ping" })),
       files: Type.Optional(Type.Array(Type.String(), { maxItems: 10, description: "say: file paths to send, such as finished clips" })),
     }),
     async execute(_id, p) {
@@ -28,6 +29,7 @@ export default function (pi: ExtensionAPI) {
         agent: me,
         text: p.text,
         loud: p.loud ?? false,
+        mention: p.mention ?? false,
         approve: p.action === "approve",
         options: p.options ?? [],
         ...(p.action === "say" && p.files?.length ? { files: p.files } : {}),

@@ -29,11 +29,13 @@ const soon = usable.filter((s) => s.expires && s.expires - now < 48 * 3600 && s.
 const list = (a) => a.map((s) => (s.left == null ? s.id : `${s.id} ${Math.round(s.left)}%`)).join(", ") || "none";
 const hosts = Object.entries(readJson(join(HOME, "hosts.json"), {}));
 const parked = cool.filter(([k]) => k.startsWith("model__")).map(([, c]) => `${c.model} until ${when(c.until)}`);
+const runtime = Object.entries(readJson(join(STATE, "availability.json"), {}).runtime ?? {});
 
 const summary = [
   `Seats usable now: ${list(usable)}.`,
   soon.length ? `Use before they reset (under 48 h): ${list(soon)}.` : "",
   `Builds and tests go to: ${(config().offload?.hosts ?? []).join(", ") || "this machine"} (offload). No agent work on: ${hosts.filter(([, h]) => h.work === "never").map(([n]) => n).join(", ")}.`,
+  runtime.length ? `Runtime: ${runtime.map(([n, r]) => `${n} ${r.ok ? "up" : "down"}`).join(", ")}.` : "",
 ].filter(Boolean);
 const text = `---
 name: estate
@@ -53,6 +55,11 @@ ${seats.map((s) => `| ${s.id} | ${s.left == null ? "?" : `${Math.round(s.left)}%
 
 ## Models parked after errors
 ${parked.slice(0, 20).join("\n") || "none"}
+
+## Runtime
+| sink | state | note |
+|---|---|---|
+${runtime.map(([n, r]) => `| ${n} | ${r.ok ? "up" : "down"} | ${r.note ?? ""} |`).join("\n") || "| none | | run avail refresh |"}
 
 ## Machines
 | host | cpu | RAM | role | agent work |

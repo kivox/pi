@@ -14,6 +14,11 @@ export function projectNames() {
 export function mention(owners) {
   return { prefix: [...owners].map((id) => `<@${id}>`).join(" "), allowedMentions: { parse: [], users: [...owners] } };
 }
+/** Only what needs the owner's action or answer pings them. Plain says, round reports, loud alerts and
+ *  replies do not — the owner said so after being tagged on posts that needed nothing from them. */
+export function pingOnSay(o = {}) {
+  return o.mention === true;
+}
 export async function reconcile(g, owners, legacy, names, s, save) {
   const all = await g.channels.fetch();
   const allow = [P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.SendMessagesInThreads];

@@ -28,7 +28,8 @@
     "avail": "bin/avail",
     "a2a": "bin/a2a",
     "offload": "bin/offload",
-    "kb": "bin/kb"
+    "kb": "bin/kb",
+    "metrics": "bin/metrics"
   },
   "pi": {
     "extensions": [
@@ -63,7 +64,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",
-    "@earendil-works/pi-coding-agent": "^1.11.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
     "@types/node": "^26.0.0",
     "jiti": "^2.7.0",
     "typescript": "^7.1.0"

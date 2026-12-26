@@ -134,10 +134,27 @@ export default function (pi: ExtensionAPI) {
     flush();
     live({ busy: false, up: false });
   });
-  pi.on("agent_start", () => live({ busy: true, since: Date.now(), lastToolAt: Date.now() }));
-  // The daemon reports an orchestrator that is busy but silent: every tool call refreshes the stamp.
-  pi.on("tool_call", () => live({ lastToolAt: Date.now() }));
-  pi.on("tool_execution_end", () => live({ lastToolAt: Date.now() }));
+  pi.on("agent_start", () => live({ busy: true, since: Date.now(), lastToolAt: Date.now(), toolRunning: false }));
+  // A tool that runs for minutes (a seat wait, a CI sleep) is work, not silence. Refresh the stamp while it runs.
+  let toolDepth = 0;
+  let beat: ReturnType<typeof setInterval> | undefined;
+  const touch = () => live({ lastToolAt: Date.now(), toolRunning: toolDepth > 0 });
+  pi.on("tool_call", () => {
+    toolDepth++;
+    touch();
+    if (!beat) {
+      beat = setInterval(touch, 30_000);
+      beat.unref?.();
+    }
+  });
+  pi.on("tool_execution_end", () => {
+    toolDepth = Math.max(0, toolDepth - 1);
+    touch();
+    if (toolDepth === 0 && beat) {
+      clearInterval(beat);
+      beat = undefined;
+    }
+  });
   pi.on("agent_end", (e) => {
     const m = [...e.messages].reverse().find((x) => x.role === "assistant") as { content?: Text[]; stopReason?: string; errorMessage?: string } | undefined;
     if (!m) return;
@@ -152,7 +169,12 @@ export default function (pi: ExtensionAPI) {
   });
   // agent_end can be followed by a retry or a queued message; settled means it is really finished.
   pi.on("agent_settled", (_e, ctx) => {
-    live({ busy: false });
+    toolDepth = 0;
+    if (beat) {
+      clearInterval(beat);
+      beat = undefined;
+    }
+    live({ busy: false, toolRunning: false });
     footer(ctx);
     if (routes.length || loop) pending.push({ text: last, failed, loop, routes: [...routes] });
     flush();

@@ -1,0 +1,63 @@
+#!/usr/bin/env node
+// metrics - orchestra gauges for the local VictoriaMetrics sink.
+//   metrics           print Prometheus text
+//   metrics push      write STATE/metrics.prom and POST it to the mesh VictoriaMetrics import
+// No prompts, secrets, or model calls. A sink that is down is reported and does not fail the snapshot.
+import fs from "node:fs";
+import { join } from "node:path";
+import { HOME, names, readJson, STATE } from "../lib/home.mjs";
+
+const observe = readJson(join(HOME, "config.json"), {}).observe ?? {};
+const VM = process.env.ORCH_VM ?? (observe.victoriametrics ? `${String(observe.victoriametrics).replace(/\/$/, "")}/api/v1/import/prometheus` : "");
+const now = Date.now();
+
+function lines() {
+  const out = ["# orchestra harness gauges"];
+  const add = (name, labels, value) => {
+    const lab = Object.entries(labels)
+      .map(([k, v]) => `${k}="${String(v).replace(/["\\]/g, "")}"`)
+      .join(",");
+    out.push(`${name}{${lab}} ${value}`);
+  };
+  let busy = 0;
+  let staleTool = 0;
+  for (const n of names()) {
+    const live = readJson(join(STATE, "live", `${n}.json`), {});
+    const up = live.up ? 1 : 0;
+    const isBusy = live.busy ? 1 : 0;
+    busy += isBusy;
+    const toolAge = live.lastToolAt ? Math.max(0, Math.round((now - live.lastToolAt) / 1000)) : -1;
+    if (isBusy && toolAge > 300 && !live.toolRunning) staleTool++;
+    add("orchestra_up", { orchestrator: n }, up);
+    add("orchestra_busy", { orchestrator: n }, isBusy);
+    add("orchestra_tool_running", { orchestrator: n }, live.toolRunning ? 1 : 0);
+    add("orchestra_tool_age_seconds", { orchestrator: n }, toolAge);
+  }
+  const queue = fs.existsSync(join(STATE, "queue")) ? fs.readdirSync(join(STATE, "queue")).filter((f) => f.endsWith(".json")).length : 0;
+  const leases = fs.existsSync(join(STATE, "leases")) ? fs.readdirSync(join(STATE, "leases")).filter((f) => f.endsWith(".json")).length : 0;
+  out.push(`orchestra_busy_total ${busy}`);
+  out.push(`orchestra_stale_tool_total ${staleTool}`);
+  out.push(`orchestra_seat_queue ${queue}`);
+  out.push(`orchestra_seat_leases ${leases}`);
+  return `${out.join("\n")}\n`;
+}
+
+const text = lines();
+if (process.argv[2] !== "push") {
+  process.stdout.write(text);
+} else {
+  const file = join(STATE, "metrics.prom");
+  fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, text, { mode: 0o600 });
+  if (!VM) {
+    console.log("no metrics sink configured");
+    process.exitCode = 1;
+  } else try {
+    const res = await fetch(VM, { method: "POST", headers: { "content-type": "text/plain" }, body: text, signal: AbortSignal.timeout(5000) });
+    console.log(res.ok ? `pushed ${text.trim().split("\n").length - 1} samples` : `victoria ${res.status}`);
+    if (!res.ok) process.exitCode = 1;
+  } catch (e) {
+    console.log(`victoria unreachable: ${e.cause?.code ?? e.name}`);
+    process.exitCode = 1;
+  }
+}

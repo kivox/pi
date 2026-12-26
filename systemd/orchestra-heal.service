@@ -1,0 +1,8 @@
+[Unit]
+Description=Orchestra: recycle idle orchestrators older than the pi binary
+
+[Service]
+Type=oneshot
+Environment=PATH={{PATH}}
+ExecStart={{PACKAGE}}/bin/pio heal
+TimeoutStartSec=180

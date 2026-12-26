@@ -12,7 +12,7 @@ import { config, expand, HOME, names, PACKAGE, projects, writeJson } from "../li
 
 const [cmd, arg] = process.argv.slice(2);
 const AGENT = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi/agent");
-const COMMANDS = ["orchestra", "pio", "board", "owner", "seat", "avail", "a2a", "offload", "kb", "repo-audit"];
+const COMMANDS = ["orchestra", "pio", "board", "owner", "seat", "avail", "a2a", "offload", "kb", "repo-audit", "fill", "wip-save", "estate", "metrics"];
 const which = (c) => (process.env.PATH ?? "").split(delimiter).some((d) => fs.existsSync(join(d, c)));
 const die = (m) => {
   console.error(`orchestra: ${m}`);
@@ -55,13 +55,30 @@ if (cmd === "init") {
     const path = [...new Set([at, dirname(process.execPath), join(homedir(), ".npm-global/bin"), "/usr/local/bin", "/usr/bin", "/bin"])].join(":");
     for (const f of fs.readdirSync(join(PACKAGE, "systemd"))) fs.writeFileSync(join(units, f), fs.readFileSync(join(PACKAGE, "systemd", f), "utf8").replaceAll("{{PACKAGE}}", PACKAGE).replaceAll("{{NODE}}", process.execPath).replaceAll("{{PATH}}", path));
     execFileSync("systemctl", ["--user", "daemon-reload"]);
-    console.log("Units are written. Start them: systemctl --user enable --now orchestrad.service orchestra-avail.timer orchestra-a2a.service wip-save.timer orchestra-fill.timer orchestra-watch.timer");
+    console.log("Units are written. Start them: systemctl --user enable --now orchestrad.service orchestra-avail.timer orchestra-a2a.service wip-save.timer orchestra-fill.timer orchestra-watch.timer orchestra-heal.timer orchestra-metrics.timer");
   }
   if (!at || !(process.env.PATH ?? "").split(delimiter).includes(at)) console.log(`Add ${at} to PATH.`);
 } else if (cmd === "doctor") {
   const rows = [];
   const check = (ok, what, fix) => rows.push(`${ok ? "ok  " : "FIX "} ${what}${ok ? "" : `: ${fix}`}`);
   for (const [c, why] of [["pi", "npm i -g @earendil-works/pi-coding-agent"], ["jq", "needed by pio"], ["herdr", "pio up starts orchestrators in its tabs; pio NAME works without"]]) check(which(c), c, why);
+  try {
+    const ver = execFileSync("pi", ["--version"], { encoding: "utf8" }).trim();
+    check(ver.startsWith("1.12."), `pi ${ver}`, "install pi 1.12.0; older sessions crash after the upgrade");
+  } catch {
+    check(false, "pi version", "pi --version failed");
+  }
+  const bin = (() => { try { return fs.realpathSync(execFileSync("bash", ["-lc", "command -v pi"], { encoding: "utf8" }).trim()); } catch { return ""; } })();
+  const binM = bin && fs.existsSync(bin) ? fs.statSync(bin).mtimeMs : 0;
+  for (const n of names()) {
+    const live = join(process.env.ORCH_STATE ?? join(homedir(), ".local/state/orchestra"), "live", `${n}.json`);
+    let rec = {};
+    try { rec = JSON.parse(fs.readFileSync(live, "utf8")); } catch {}
+    if (!rec.up || !rec.pid) continue;
+    let start = 0;
+    try { start = fs.statSync(`/proc/${rec.pid}`).mtimeMs; } catch { check(false, `${n} process`, "live pid is gone; pio up " + n); continue; }
+    if (binM && start < binM) check(false, `${n} is older than the pi binary`, rec.busy ? "busy: leave it until the tool finishes, then pio heal" : "pio heal");
+  }
   check(fs.existsSync(join(HOME, "projects.json")), HOME, "orchestra init");
   for (const n of names()) check(fs.existsSync(join(HOME, n, "AGENTS.md")), `${n} has a charter`, `write ${join(HOME, n, "AGENTS.md")}`);
   for (const f of ["routes.json", "seats.json"]) check(fs.existsSync(join(HOME, f)), f, `copy it from ${join(PACKAGE, "examples/orchestra", f)}`);

@@ -9,7 +9,7 @@
 A seat is due when its last probe is older than its interval, when one of its windows has reset since, or when its cooldown ends.
 State: ~/.local/state/orchestra/availability.json. Probes use each CLI's own quota command; no prompts are spent on seats.
 """
-import fcntl, json, os, pathlib, subprocess, sys, time
+import fcntl, json, os, pathlib, subprocess, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -141,7 +141,7 @@ def refresh(everything):
     for c in reg.get("credentials", []):
         p = providers.setdefault(c.get("provider") or "?", {"working": 0, "failing": 0})
         p["working" if c.get("status") == "WORKING" else "failing"] += 1
-    save(F, {"generated_at": int(now()), "seats": rows, "providers": providers, "providers_at": reg.get("generated_at")})
+    save(F, {"generated_at": int(now()), "seats": rows, "providers": providers, "providers_at": reg.get("generated_at"), "runtime": runtime()})
     back = [s for s, r in rows.items() if ok(s, r) and was.get(s) is False and r["state"] != "unknown"]
     print(f"checked {len(todo)} accounts")
     d = subprocess.run([str(PKG / "bin/seat"), "dispatch"], capture_output=True, text=True, timeout=60)
@@ -170,6 +170,64 @@ def tell(back, rows):
     subprocess.run(["node", str(cli), "send", "--name", "availability", "--to", "hq", "--text", msg], capture_output=True, timeout=20)
 
 
+def probe_http(url, timeout=4):
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status
+    except Exception as e:
+        return getattr(e, "code", 0) or 0
+
+
+def runtime():
+    """Harness and observability sinks. Names and status only; no credentials."""
+    import shutil
+    import subprocess as sp
+    out = {}
+    pi = shutil.which("pi")
+    if pi:
+        p = sp.run([pi, "--version"], capture_output=True, text=True, timeout=8)
+        out["pi"] = {"ok": p.returncode == 0 and p.stdout.strip().startswith("1.12."), "note": (p.stdout or p.stderr).strip()[:40]}
+    herdr = shutil.which("herdr")
+    if herdr:
+        p = sp.run([herdr, "pane", "list"], capture_output=True, text=True, timeout=8)
+        try:
+            panes = json.loads(p.stdout)["result"]["panes"]
+            out["herdr"] = {"ok": p.returncode == 0, "note": f"{len(panes)} panes"}
+        except (ValueError, KeyError, TypeError):
+            out["herdr"] = {"ok": False, "note": "pane list failed"}
+    grok = shutil.which("grok")
+    if grok:
+        p = sp.run([grok, "models"], capture_output=True, text=True, timeout=12)
+        text = (p.stdout or "") + (p.stderr or "")
+        out["grok"] = {"ok": "logged in" in text.lower(), "note": "signed in" if "logged in" in text.lower() else "not signed in"}
+    observe = load(ROOT / "config.json", {}).get("observe") or {}
+    sinks = {}
+    if observe.get("victoriametrics"):
+        sinks["victoriametrics"] = observe["victoriametrics"].rstrip("/") + "/health"
+    if observe.get("victorialogs"):
+        sinks["victorialogs"] = observe["victorialogs"].rstrip("/") + "/health"
+    if observe.get("tempo"):
+        sinks["tempo"] = observe["tempo"].rstrip("/") + "/ready"
+    if observe.get("otlp"):
+        sinks["otlp"] = observe["otlp"].rstrip("/") + "/v1/metrics"
+    if observe.get("grafana"):
+        sinks["grafana"] = observe["grafana"]
+    for name, url in sinks.items():
+        code = probe_http(url)
+        # OTLP answers GET with 405; that still means the receiver is up.
+        ok = code in (200, 204) or (name == "otlp" and code == 405)
+        out[name] = {"ok": ok, "note": f"HTTP {code}"}
+    mcp = load(H / ".pi/agent/mcp.json", {})
+    servers = mcp.get("mcpServers") or mcp.get("servers") or {}
+    for name in ("sentry", "grafana"):
+        row = servers.get(name) or {}
+        out[f"mcp:{name}"] = {"ok": bool(row) and row.get("enabled") is not False, "note": "enabled" if row.get("enabled") is not False and row else "off until owner sign-in"}
+    nr = any((H / p).exists() for p in (".config/newrelic", ".newrelic", ".config/newrelic-infra"))
+    out["newrelic"] = {"ok": nr, "note": "config present" if nr else "no local New Relic config; student account not wired"}
+    return out
+
+
 def show():
     d = load(F, None)
     if not d:
@@ -186,6 +244,8 @@ def show():
     for name, r in ROUTES.items():
         up = [m for m in r["models"] if not (load(COOL / ('model__' + ''.join(ch if ch.isalnum() or ch in '_.-' else '_' for ch in m) + '.json'), {"until": 0})["until"] > now())]
         print(f"  auto/{name:<6} next: {', '.join(up[:3]) or 'nothing healthy'}  ({len(up)}/{len(r['models'])} not cooling)")
+    for name, row in (d.get("runtime") or {}).items():
+        print(f"  {'live' if row.get('ok') else 'wait'}  {name:<22}{row.get('note') or ''}")
 
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else "show"

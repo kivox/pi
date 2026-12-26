@@ -59,7 +59,13 @@ const freeMb = () => Math.floor(+/MemAvailable:\s+(\d+)/.exec(fs.readFileSync("/
 // SQLite's write lock is released by the kernel when a process dies, so a crash can't leave it behind.
 function locked(fn) {
   const db = new DatabaseSync(join(S, "lock.db"), { timeout: 15000 });
-  try { db.exec("BEGIN IMMEDIATE"); const r = fn(); db.exec("COMMIT"); return r; } finally { db.close(); }
+  try {
+    if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") db.exec("PRAGMA journal_mode=WAL");
+    db.exec("BEGIN IMMEDIATE");
+    const r = fn();
+    db.exec("COMMIT");
+    return r;
+  } finally { db.close(); }
 }
 
 function ranked(o, skip = new Set()) {
@@ -127,7 +133,7 @@ async function killTree(p) {
 }
 // Read mode is enforced by the kernel, not by each agent's settings: the whole disk is read-only except the folders the CLIs
 // keep their own state in, and SSH keys and stored secrets are hidden.
-const RW = [".cache", ".local/state", ".local/share/opencode", ".local/share/pnpm", ".config/opencode", ".codex", ".codex-1", ".codex-2", ".codex-3", ".codex-4", ".claude", ".claude.json", ".claude-account-0", ".claude-account-1", ".claude-account-2", ".claude-account-3", ".agy-accounts", ".gemini", ".commandcode", ".command-code", ".dsh", ".pi", ".opencode", ".npm", ".kiro", ".vibe", ".vibe-accounts", ".local/share/kiro-cli"];
+const RW = [".cache", ".local/state", ".local/share/opencode", ".local/share/pnpm", ".config/opencode", ".codex", ".codex-1", ".codex-2", ".codex-3", ".codex-4", ".claude", ".claude.json", ".claude-account-0", ".claude-account-1", ".claude-account-2", ".claude-account-3", ".agy-accounts", ".gemini", ".commandcode", ".command-code", ".dsh", ".pi", ".grok", ".opencode", ".npm", ".kiro", ".vibe", ".vibe-accounts", ".local/share/kiro-cli"];
 const HIDE = [".ssh", ".gnupg", ".aws", "ops/secrets"];
 const TMP = process.env.TMPDIR?.startsWith(H) ? process.env.TMPDIR : join(H, ".cache/orchestra/tmp");
 fs.mkdirSync(TMP, { recursive: true, mode: 0o700 });
@@ -313,24 +319,31 @@ if (cmd === "run") {
   // Called by the availability timer: start queued jobs whose class has a live seat again.
   const unit = (id) => `seat-${id}.service`, Q = join(S, "queue"), N = join(S, "jobs");
   const giveUp = (f, j, why) => { fs.writeFileSync(join(S, "results", `${j.id}.md`), `Not finished: ${why}\n`, { mode: 0o600 }); fs.rmSync(f); if (j.notify) notify(j.notify, `Queued ${j.class} task ${j.id} (${j.cwd}) failed: ${why}`); console.log(`gave up on ${j.id}: ${why}`); };
-  locked(() => {
-    const active = new Set(spawnSync("systemctl", ["--user", "list-units", "seat-*", "--plain", "--no-legend", "--state=active,activating,deactivating"], { encoding: "utf8", timeout: 10000 }).stdout?.split("\n").map((l) => l.split(" ")[0]));
+  // systemctl and systemd-run can take seconds. Do them outside the seat lock so a waiting seat is not stuck behind dispatch.
+  const active = new Set(spawnSync("systemctl", ["--user", "list-units", "seat-*", "--plain", "--no-legend", "--state=active,activating,deactivating"], { encoding: "utf8", timeout: 10000 }).stdout?.split("\n").map((l) => l.split(" ")[0]));
+  const starts = locked(() => {
     for (const f of fs.readdirSync(N)) if (f.endsWith(".job") && !active.has(unit(f.slice(0, -4)))) {
       const j = readJson(join(N, f)); if (!j) { fs.renameSync(join(N, f), join(N, `${f}.bad`)); continue; }
       j.crashes = (j.crashes ?? 0) + 1; if (j.crashes >= 3) { giveUp(join(N, f), j, "its worker died three times"); continue; }
       writeJson(join(N, f), j); fs.renameSync(join(N, f), join(Q, f.replace(/job$/, "json"))); console.log(`requeued ${j.id}: its worker is gone`);
     }
-    const planned = {};
+    const planned = [];
+    const busyAdd = {};
     for (const f of fs.readdirSync(Q).sort()) {
       const j = readJson(join(Q, f)); if (!f.endsWith(".json") || !j) continue;
       if ((j.attempts ?? 0) >= 20) { giveUp(join(Q, f), j, "no seat finished it in 20 attempts"); continue; }
-      const x = ranked(j).find((c) => c.h.ok && c.busy + (planned[c.s.account] ?? 0) < c.s.max); if (!x) continue;
-      planned[x.s.account] = (planned[x.s.account] ?? 0) + 1; const run = join(N, `${j.id}.job`);
+      const x = ranked(j).find((c) => c.h.ok && c.busy + (busyAdd[c.s.account] ?? 0) < c.s.max); if (!x) continue;
+      busyAdd[x.s.account] = (busyAdd[x.s.account] ?? 0) + 1; const run = join(N, `${j.id}.job`);
       writeJson(join(Q, f), { ...j, attempts: (j.attempts ?? 0) + 1 }); fs.renameSync(join(Q, f), run);
-      const r = spawnSync("systemd-run", ["--user", "--collect", "--quiet", `--unit=${unit(j.id)}`, `--setenv=PATH=${process.env.PATH}`, `--setenv=TMPDIR=${TMP}`, process.execPath, SELF, "job", j.id], { encoding: "utf8", timeout: 15000 });
-      if (r.status === 0) console.log(`started ${j.id} (${j.class})`); else { fs.renameSync(run, join(Q, f)); console.log(`could not start ${j.id}: ${String(r.stderr || r.error).trim().slice(0, 200)}`); }
+      planned.push(j);
     }
+    return planned;
   });
+  for (const j of starts) {
+    const r = spawnSync("systemd-run", ["--user", "--collect", "--quiet", `--unit=${unit(j.id)}`, `--setenv=PATH=${process.env.PATH}`, `--setenv=TMPDIR=${TMP}`, process.execPath, SELF, "job", j.id], { encoding: "utf8", timeout: 15000 });
+    if (r.status === 0) console.log(`started ${j.id} (${j.class})`);
+    else { fs.renameSync(join(N, `${j.id}.job`), join(Q, `${j.id}.json`)); console.log(`could not start ${j.id}: ${String(r.stderr || r.error).trim().slice(0, 200)}`); }
+  }
 } else if (cmd === "job") {
   const f = join(S, "jobs", `${argv[0]}.job`); const j = readJson(f); if (!j) { console.error("seat: no such job"); process.exit(1); }
   const again = (j.attempts ?? 1) > 1 && j.mode !== "read" ? "This task was started before and did not finish. Check git status and git diff first and continue from what is there.\n\n" : "";

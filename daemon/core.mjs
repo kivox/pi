@@ -64,6 +64,35 @@ export function createCore() {
       return null;
     }
   };
+  // MCP sidecars stay up for the life of the session. A shell, a seat, or a sleep means a tool is still running.
+  const toolInFlight = (pid) => {
+    const kids = new Map();
+    for (const name of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const stat = fs.readFileSync(`/proc/${name}/stat`, "utf8");
+        const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+        if (!kids.has(ppid)) kids.set(ppid, []);
+        kids.get(ppid).push(Number(name));
+      } catch {}
+    }
+    const stack = [...(kids.get(pid) ?? [])];
+    while (stack.length) {
+      const child = stack.pop();
+      stack.push(...(kids.get(child) ?? []));
+      let comm = "";
+      let cmd = "";
+      try {
+        comm = fs.readFileSync(`/proc/${child}/comm`, "utf8").trim();
+        cmd = fs.readFileSync(`/proc/${child}/cmdline`, "utf8");
+      } catch {
+        continue;
+      }
+      if (["bash", "sh", "sleep", "timeout", "ssh", "git", "gh"].includes(comm)) return true;
+      if (cmd.includes("/bin/seat") || cmd.includes("seat run")) return true;
+    }
+    return false;
+  };
   // Work rounds an orchestrator has not read yet say the same thing, so only the newest stays.
   const dropUnreadRounds = (n) => {
     const dir = join(STATE, "inbox", n);
@@ -273,7 +302,13 @@ export function createCore() {
     try {
       if (o.kind === "ask") await ask(o);
       else if (o.kind === "say")
-        await say(o.agent, o.text, { route: o.route, loud: o.loud || o.telegram || o.agent === "hq", files: o.files, progress: (o.progress ??= {}) });
+        await say(o.agent, o.text, {
+          route: o.route,
+          loud: o.loud || o.telegram || o.agent === "hq",
+          mention: o.mention,
+          files: o.files,
+          progress: (o.progress ??= {}),
+        });
       else await turn(o);
       fs.rmSync(p, { force: true });
     } catch (e) {
@@ -375,7 +410,8 @@ export function createCore() {
     for (const n of names()) {
       const l = isUp(n) || null;
       const stamp = l?.busy ? Math.max(l.lastToolAt ?? 0, l.since ?? 0) : 0;
-      if (l?.busy && Date.now() - stamp > 5 * 60_000) {
+      const working = l?.busy && (l.toolRunning || toolInFlight(l.pid));
+      if (l?.busy && !working && Date.now() - stamp > 5 * 60_000) {
         if (silentSaid.has(n)) continue;
         silentSaid.add(n);
         log("silent", n);

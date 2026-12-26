@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ChannelType, Collection } from "discord.js";
 import { commands, slash } from "../daemon/discord-commands.mjs";
-import { mention, publish, reconcile, renderBoard, syncCards } from "../daemon/discord-layout.mjs";
+import { mention, pingOnSay, publish, reconcile, renderBoard, syncCards } from "../daemon/discord-layout.mjs";
 
 const save = () => {};
 test("Discord migrates only scoped channels and archives and restores by ID", async () => {
@@ -232,4 +232,14 @@ test("a message that needs the owner pings them and nothing else pings anyone", 
   const none = mention([]);
   assert.equal(none.prefix, "");
   assert.deepEqual(none.allowedMentions.users, []);
+});
+
+test("says never ping unless they explicitly ask for the owner; asks always do", () => {
+  // The owner was tagged on round reports and plain says that needed nothing from them: never again.
+  assert.equal(pingOnSay({ loud: true }), false);
+  assert.equal(pingOnSay({ route: "COMMAND/results" }), false);
+  assert.equal(pingOnSay({ replyTo: 123 }), false); // a reply says a thing back; it does not demand action
+  assert.equal(pingOnSay({ loud: true, route: "COMMAND/alerts", replyTo: 9 }), false);
+  assert.equal(pingOnSay({}), false);
+  assert.equal(pingOnSay({ mention: true }), true); // the rare explicit case
 });

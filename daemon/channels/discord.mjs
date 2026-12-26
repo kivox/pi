@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, GatewayIntentBits } from "discord.js";
 import { attachment, STATE, writeJson } from "../../lib/home.mjs";
 import { commands, slash } from "../discord-commands.mjs";
-import { mention, projectNames, reconcile, refresh } from "../discord-layout.mjs";
+import { mention, pingOnSay, projectNames, reconcile, refresh } from "../discord-layout.mjs";
 
 export function create(core, o) {
   const NAME = o.name ?? "discord";
@@ -136,11 +136,12 @@ export function create(core, o) {
   return {
     name: NAME,
     quiet: o.quiet ?? false,
-    async say(agent, text, { replyTo, files, loud, route } = {}) {
+    async say(agent, text, { replyTo, files, loud, route, mention: pingOwner = false } = {}) {
       const target = rooms[route ?? (loud ? "COMMAND/alerts" : "")];
       if (target) text = `**${agent}** · ${text}`;
-      // A reply here answers the owner (only owners may write in these channels), so it pings like a routed say.
-      const needsOwner = !!target || !!loud || !!replyTo;
+      // Only what needs the owner's action or answer pings them (ask/approve, or an explicit mention):
+      // round reports, progress and plain says must not. pingOnSay holds the rule; the tests pin it.
+      const needsOwner = pingOnSay({ mention: pingOwner, loud, route, replyTo });
       try {
         return await send(agent, text, { target, replyTo, files, needsOwner });
       } catch (e) {
