@@ -1,0 +1,82 @@
+#!/usr/bin/env node
+// fill - give idle subscription quota the next useful read-only job, so it is not lost at the reset.
+// Work: READY board cards first (investigated, nothing changed), then ORCHESTRA_HOME/standing.json
+//   { "max": 4, "jobs": [ { "id", "cwd", "class", "every_h", "prompt", "context" } ] }
+// Read-only seats of some CLIs cannot run commands, so "context" (a shell command run here in cwd) is added to the prompt.
+// A seat is used when more of its weekly quota is left than of its week: what would otherwise expire unused.
+//   fill          start what fits, wait, record results in STATE/findings and on the card
+//   fill --plan   only say what it would start
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { cpus, loadavg } from "node:os";
+import { join, resolve } from "node:path";
+import { openBoard } from "../lib/board.mjs";
+import { ensure, expand, HOME, PACKAGE, readJson, STATE, writeJson } from "../lib/home.mjs";
+
+const plan = process.argv.includes("--plan");
+const now = Math.floor(Date.now() / 1000);
+const cfg = { max: 4, jobs: [], ...readJson(join(HOME, "standing.json"), {}) };
+const seatBin = join(PACKAGE, "bin/seat");
+const status = JSON.parse(spawnSync(seatBin, ["status", "--json"], { encoding: "utf8" }).stdout || "{}");
+const seats = status.seats ?? [];
+
+const surplus = (s) => {
+  const week = s.windows?.find((w) => w.name === "weekly");
+  const short = s.windows?.find((w) => w.name === "5h");
+  if (!s.ok || s.busy || !week?.resets_at || (short?.used_pct ?? 0) > 70) return 0;
+  const left = 1 - week.used_pct / 100;
+  return left - Math.max(0, week.resets_at - now) / (7 * 86400);
+};
+const running = seats.reduce((n, s) => n + (s.busy ?? 0), 0);
+const room = loadavg()[0] > 2 * cpus().length ? 0 : Math.max(0, cfg.max - running);
+const free = seats.filter((s) => surplus(s) > 0).sort((a, b) => surplus(b) - surplus(a)).slice(0, room);
+
+const stateFile = join(STATE, "fill.json");
+const last = readJson(stateFile, {});
+const worker = "Read ~/src/kivox/skills/vendor/pstack/skills/poteto-mode/worker.md before anything else.";
+const board = openBoard({ me: "hq" });
+const cards = board
+  .cards({})
+  .filter((c) => c.col === "ready" && now - (last[`card-${c.id}`] ?? 0) > 72 * 3600)
+  .sort((a, b) => a.prio - b.prio || a.id - b.id)
+  .map((c) => ({
+    id: `card-${c.id}`,
+    card: c,
+    cwd: join(HOME, c.project),
+    class: "research",
+    prompt: `${worker}\nInvestigate board card #${c.id} of project ${c.project}: ${c.title}\n${c.why ?? ""}\nAGENTS.md and STATE.md here say what the project covers and where its code is. Read only: change nothing, send nothing, contact no one. Report what you found with the evidence, then the single next step and who should take it. Under 500 words.`,
+  }));
+const standing = cfg.jobs
+  .filter((j) => now - (last[j.id] ?? 0) >= (j.every_h ?? 24) * 3600)
+  .sort((a, b) => (last[a.id] ?? 0) - (last[b.id] ?? 0))
+  .map((j) => ({ ...j, cwd: expand(j.cwd), prompt: `${worker}\n${j.prompt}` }));
+const work = [...cards, ...standing].filter((j) => fs.existsSync(j.cwd));
+
+const picks = free.slice(0, work.length).map((s, i) => ({ seat: s, job: work[i] }));
+console.log(`fill: ${running} running, ${free.length} seats with quota to spare, ${work.length} jobs waiting, starting ${picks.length}`);
+for (const p of picks) console.log(`  ${p.seat.id} <- ${p.job.id}`);
+if (plan || !picks.length) process.exit(0);
+
+const dir = ensure("findings");
+await Promise.all(
+  picks.map(
+    ({ seat, job }) =>
+      new Promise((done) => {
+        const out = resolve(dir, `${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "")}-${job.id}.md`);
+        const fd = fs.openSync(out, "w", 0o600);
+        last[job.id] = now;
+        writeJson(stateFile, last);
+        const p = spawn(seatBin, ["run", "--seat", seat.id, "--class", job.class ?? "research", "--mode", "read", "--cwd", job.cwd, "--timeout", "1800"], { stdio: ["pipe", fd, fd] });
+        const context = job.context ? spawnSync("bash", ["-c", job.context], { cwd: job.cwd, encoding: "utf8", timeout: 60_000, maxBuffer: 1 << 24 }).stdout?.slice(0, 120_000) : "";
+        p.stdin.end(context ? `${job.prompt}\n\nOutput of \`${job.context}\`:\n${context}` : job.prompt);
+        p.on("close", (code) => {
+          fs.closeSync(fd);
+          console.log(`fill: ${job.id} on ${seat.id} exit ${code} -> ${out}`);
+          if (code !== 0) delete last[job.id];
+          else if (job.card) board.note(job.card.id, `looked into by ${seat.id}: ${out}`);
+          writeJson(stateFile, last);
+          done();
+        });
+      }),
+  ),
+);

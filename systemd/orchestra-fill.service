@@ -1,0 +1,9 @@
+[Unit]
+Description=Orchestra: give idle subscription quota the next read-only job
+
+[Service]
+Type=oneshot
+Environment=PATH={{PATH}} TMPDIR=%h/.cache/orchestra/tmp
+ExecStart={{PACKAGE}}/bin/fill
+TimeoutStartSec=2700
+Nice=10
