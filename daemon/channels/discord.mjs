@@ -2,47 +2,128 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 // Discord: one private channel per orchestrator, created on first start, visible to you and the bot only.
 // options: token_file, guild, owners (user ids) or owners_file (JSON with owner_ids), category (default "ORCHESTRA")
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, GatewayIntentBits } from "discord.js";
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  Client,
+  GatewayIntentBits,
+  MessageFlags,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+} from "discord.js";
 import { attachment, STATE, writeJson } from "../../lib/home.mjs";
+import { redact } from "../../lib/redact.mjs";
 import { commands, slash } from "../discord-commands.mjs";
+import { card, format, messageText, preview, summary, timestamp } from "../discord-format.mjs";
 import { mention, pingOnSay, projectNames, reconcile, refresh } from "../discord-layout.mjs";
 
-export function create(core, o) {
+export function create(core, o, deps = {}) {
   const NAME = o.name ?? "discord";
   const owners = new Set((o.owners ?? JSON.parse(core.secret(o.owners_file)).owner_ids).map(String));
   let channels = Object.create(null),
-    rooms = {},
+    rooms = deps.rooms ?? {},
     timer,
     running = false,
     registered = false;
   const file = join(STATE, `discord-${o.guild}.json`);
-  const state = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-  const save = () => writeJson(file, state);
+  const state = deps.state ?? (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {});
+  const save = deps.save ?? (() => writeJson(file, state));
   const replies = new Map();
 
-  const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
-    allowedMentions: { parse: [] },
-  });
+  const client =
+    deps.client ??
+    new Client({
+      intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+      allowedMentions: { parse: [] },
+    });
 
   // The owner mutes every channel except mentions: a message that needs them must ping them.
-  async function send(agent, text, { target, extra = {}, replyTo, files = [], needsOwner = false } = {}) {
+  const silent = MessageFlags.SuppressNotifications;
+  const reportFile = (text) => ({ attachment: Buffer.from(text), name: "report.txt" });
+  async function send(
+    agent,
+    text,
+    { target, rows = [], replyTo, files = [], needsOwner = false, status = needsOwner ? "needs you" : "done", footer = "Orchestra", result } = {},
+  ) {
     const c = target ?? replies.get(replyTo) ?? channels[agent] ?? rooms["COMMAND/hq"];
     if (!c) throw new Error("discord is not connected");
     const ping = needsOwner ? mention(owners) : undefined;
-    if (ping) text = `${ping.prefix} ${text}`;
-    const parts = core.chunks(text, 1900);
+    const attachments = files.map((path) => ({ attachment: attachment(path), name: basename(path) }));
+    const common = {
+      allowedMentions: ping?.allowedMentions ?? { parse: [] },
+      files: attachments,
+      ...(replyTo ? { reply: { messageReference: replyTo, failIfNotExists: false } } : {}),
+    };
+    text = redact(text);
+    const previous = result && state.results?.[agent];
+    const raw = text || status;
+    let body = raw;
+    let payload;
+    try {
+      body = format(raw, Date.now()) || status;
+      if (result) body = summary(body);
+      const options = { agent, status, body, footer, rows, files: attachments, ping: ping?.prefix };
+      payload = card(options);
+      if (!result && !messageText(payload).includes(body)) {
+        attachments.push(reportFile(raw));
+        payload = card(options);
+      }
+    } catch (e) {
+      payload = undefined;
+      core.log("discord build", e.name);
+    }
+    const plain = () => {
+      const content = [ping?.prefix, `**${agent} · ${status}**`, body, footer].filter(Boolean).join("\n");
+      return {
+        content: preview(content, 2000),
+        components: rows,
+        flags: ping ? 0 : silent,
+        files: content.length > 2000 && !result && attachments.length === files.length ? [...attachments, reportFile(raw)] : attachments,
+      };
+    };
     let m;
-    for (const [i, t] of parts.entries()) {
-      m = await c.send({
-        content: t,
-        ...(ping ? { allowedMentions: ping.allowedMentions } : {}),
-        ...(i === 0 && replyTo ? { reply: { messageReference: replyTo, failIfNotExists: false } } : {}),
-        ...(i === parts.length - 1
-          ? { ...extra, ...(files.length ? { files: files.map((path) => ({ attachment: attachment(path), name: basename(path) })) } : {}) }
-          : {}),
-      });
-      core.remember(NAME, m.id, agent);
+    if (previous) {
+      let current;
+      try {
+        current = await c.messages.fetch({ message: previous.id, force: true });
+        // Discord does not allow removing the V2 flag. Keep plain fallback messages editable.
+        const update = current.flags.has(MessageFlags.IsComponentsV2) ? payload : plain();
+        if (update && messageText(current) === messageText(update)) {
+          if (previous.text !== raw) {
+            previous.text = raw;
+            save();
+          }
+          core.remember(NAME, current.id, agent);
+          return current.id;
+        }
+        // An edit may only carry the V2 flag; "silent" is refused there, and edits never notify anyway.
+        if (update) m = await current.edit({ ...common, ...update, flags: update.flags & MessageFlags.IsComponentsV2 });
+      } catch (e) {
+        if (e.code !== 10008) {
+          if (!current || e.status === 429 || e.status >= 500) throw e;
+          core.log("discord edit", e.code ?? e.name);
+          payload = null;
+        }
+      }
+    }
+    if (!m && payload) {
+      try {
+        m = await c.send({ ...common, ...payload });
+      } catch (e) {
+        core.log("discord card", e.code ?? e.message);
+      }
+    }
+    if (!m) m = await c.send({ ...common, ...plain() });
+    core.remember(NAME, m.id, agent);
+    if (result) {
+      (state.results ??= {})[agent] = { id: m.id, text: raw };
+      save();
+      if (result.failed || result.finished) {
+        const event = await c.send({ content: `**${agent} · ${status}**\n${preview(body, 300)}`, flags: silent });
+        core.remember(NAME, event.id, agent);
+      }
     }
     return m.id;
   }
@@ -91,9 +172,9 @@ export function create(core, o) {
     text = text.trim();
     if (!text) return;
 
-    if (from?.startsWith("q:")) return m.reply(await core.answer(from.slice(2), { text }, NAME));
+    if (from?.startsWith("q:")) return m.reply({ content: preview(redact(await core.answer(from.slice(2), { text }, NAME)), 2000), flags: silent });
     const c = /^!(\w+)\s*([\s\S]*)$/.exec(text);
-    if (c) return m.reply(`\`\`\`\n${(await core.command(c[1].toLowerCase(), c[2])).slice(0, 1850)}\n\`\`\``);
+    if (c) return m.reply({ flags: silent, content: `\`\`\`\n${(await core.command(c[1].toLowerCase(), c[2])).slice(0, 1850)}\n\`\`\`` });
     m.channel.sendTyping().catch(() => {});
     replies.set(m.id, m.channel);
     if (replies.size > 500) replies.delete(replies.keys().next().value);
@@ -107,7 +188,7 @@ export function create(core, o) {
     if (m.reference?.messageId) {
       const ref = await m.channel.messages.fetch(m.reference.messageId).catch(() => null);
       if (ref)
-        reply = ` (reply to ${ref.author?.username ?? "?"} at ${new Date(ref.createdTimestamp).toISOString().slice(11, 16)}Z: "${ref.content.replace(/\s+/g, " ").slice(0, 160)}")`;
+        reply = ` (reply to ${ref.author?.username ?? "?"} at ${new Date(ref.createdTimestamp).toISOString().slice(11, 16)}Z: "${messageText(ref).replace(/\s+/g, " ").slice(0, 160)}")`;
     }
     let header = `[The owner, on Discord, in ${where ?? "unknown channel"}${thread}${reply}, at ${when}]`;
     if (!reply && text.length < 25) {
@@ -133,11 +214,33 @@ export function create(core, o) {
   client.on("messageCreate", (m) =>
     onMessage(m).catch((e) => {
       core.log("discord message", e.message);
-      m.reply(`That did not work: ${e.message}`.slice(0, 500)).catch(() => {});
+      m.reply({ content: redact(`That did not work: ${e.message}`).slice(0, 500), flags: silent }).catch(() => {});
     }),
   );
   client.on("interactionCreate", async (i) => {
-    if (i.guildId !== o.guild) return;
+    if (i.guildId !== o.guild || !owners.has(i.user.id)) return;
+    try {
+      if (i.isButton() && i.customId === "report") {
+        await i.deferReply({ flags: MessageFlags.Ephemeral });
+        const report = Object.values(state.results ?? {}).find((r) => r.id === i.message.id);
+        const text = report?.text ?? "This report is no longer available.";
+        return await i.editReply(text.length <= 2000 ? { content: text } : { files: [reportFile(text)] });
+      }
+      const words = /^words:([a-z0-9]+)$/.exec(i.customId);
+      if (words && i.isButton()) {
+        const input = new TextInputBuilder().setCustomId("answer").setLabel("Your answer").setStyle(TextInputStyle.Paragraph);
+        return await i.showModal(
+          new ModalBuilder().setCustomId(i.customId).setTitle("Answer in words").addComponents(new ActionRowBuilder().addComponents(input)),
+        );
+      }
+      if (words && i.isModalSubmit()) {
+        await i.deferReply({ flags: MessageFlags.Ephemeral });
+        const reply = await core.answer(words[1], { text: i.fields.getTextInputValue("answer") }, NAME);
+        return await i.editReply(preview(redact(reply), 2000));
+      }
+    } catch (e) {
+      return core.log("discord interaction", e.code ?? e.message);
+    }
     // Acknowledge first: Discord gives 3 s, and this host runs at load 40 (card #183). Any work before
     // this point risks 10062 'Unknown interaction', which silently loses the owner's click.
     const t0 = Date.now();
@@ -158,8 +261,8 @@ export function create(core, o) {
         return;
       }
     }
-    const m = i.isButton() && owners.has(i.user.id) && /^q:([a-z0-9]+):(\d+)$/.exec(i.customId);
-    const menu = i.isStringSelectMenu() && owners.has(i.user.id) && /^q:([a-z0-9]+)$/.exec(i.customId);
+    const m = i.isButton() && /^q:([a-z0-9]+):(\d+)$/.exec(i.customId);
+    const menu = i.isStringSelectMenu() && /^q:([a-z0-9]+)$/.exec(i.customId);
     if (!m && !menu) return;
     try {
       const id = m ? m[1] : menu[1];
@@ -173,9 +276,18 @@ export function create(core, o) {
   return {
     name: NAME,
     quiet: o.quiet ?? false,
-    async say(agent, text, { replyTo, files, loud, route, mention: pingOwner = false } = {}) {
+    async say(agent, text, { replyTo, files, loud, route, result, mention: pingOwner = false } = {}) {
       const target = rooms[route ?? (loud ? "COMMAND/alerts" : "")];
-      if (target) text = `**${agent}** · ${text}`;
+      if (result) {
+        const row = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId("report").setLabel("Full report").setStyle(ButtonStyle.Secondary));
+        return send(agent, result.text, {
+          target: rooms["COMMAND/results"],
+          result,
+          rows: [row],
+          status: result.failed ? "failed" : result.finished || result.idle ? "done" : "working",
+          footer: `Next round ${timestamp(result.next)}`,
+        });
+      }
       // Only what needs the owner's action or answer pings them (ask/approve, or an explicit mention):
       // round reports, progress and plain says must not. pingOnSay holds the rule; the tests pin it.
       const needsOwner = pingOnSay({ mention: pingOwner, loud, route, replyTo });
@@ -191,7 +303,7 @@ export function create(core, o) {
       const buttons = q.options.map((x, i) =>
         new ButtonBuilder()
           .setCustomId(`q:${q.id}:${i}`)
-          .setLabel(x.slice(0, 78))
+          .setLabel(redact(x).slice(0, 78))
           .setStyle(q.approve ? styles[i] : ButtonStyle.Secondary),
       );
       // Up to five options are buttons; more becomes a select menu (Discord caps both rows and menus at 25 entries).
@@ -201,14 +313,18 @@ export function create(core, o) {
           new (await import("discord.js")).StringSelectMenuBuilder()
             .setCustomId(`q:${q.id}`)
             .setPlaceholder("Choose an answer")
-            .addOptions(q.options.slice(0, 25).map((x, i) => ({ label: x.slice(0, 100), value: String(i) }))),
+            .addOptions(q.options.slice(0, 25).map((x, i) => ({ label: redact(x).slice(0, 100), value: String(i) }))),
         );
       else if (buttons.length) row = new ActionRowBuilder().addComponents(buttons);
-      return send(
-        q.agent,
-        `**${q.approve ? "Needs your approval" : "Question"}** · ${q.agent} · ${q.id}\n${q.question}${row ? "" : "\n\nReply to this message to answer."}`,
-        { target: rooms["COMMAND/approvals"], extra: row ? { components: [row] } : {}, needsOwner: true },
+      const words = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`words:${q.id}`).setLabel("Answer in words").setStyle(ButtonStyle.Secondary),
       );
+      return send(q.agent, q.question, {
+        target: rooms["COMMAND/approvals"],
+        rows: row ? [row, words] : [words],
+        needsOwner: true,
+        footer: `${q.approve ? "Approval" : "Question"} · ${q.id}`,
+      });
     },
     async settle(q, ref, said) {
       let m;
@@ -218,7 +334,14 @@ export function create(core, o) {
         if (e.code !== 10008) throw e;
       }
       if (!m) m = await channels[q.agent]?.messages.fetch(ref);
-      await m?.edit({ content: `${m.content}\n\n**Your answer:** ${said}`.slice(0, 1990), components: [] });
+      if (!m) return;
+      const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
+      if (m.flags?.has(MessageFlags.IsComponentsV2)) {
+        const question = preview(format(redact(q.question), Date.now()), 2100);
+        // Edits cannot add SuppressNotifications to a message originally sent with a ping.
+        const update = card({ agent: q.agent, status: "done", body: `${question}\n\n${answer}`, footer: `Answered · ${q.id}` });
+        await m.edit({ components: update.components, allowedMentions: { parse: [] } });
+      } else await m.edit({ content: `${preview(m.content, 1998 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
     },
     async start() {
       for (let wait = 5; ; wait = Math.min(300, wait * 2)) {

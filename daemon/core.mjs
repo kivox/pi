@@ -261,13 +261,13 @@ export function createCore() {
   }
 
   // ---------- from the orchestrators ----------
-  async function say(agent, text, { loud = false, files = [], progress, route, mention = false } = {}) {
+  async function say(agent, text, { loud = false, files = [], progress, route, result, mention = false } = {}) {
     let sent = 0;
     let error;
     for (const c of channels) {
       if (c.quiet && !loud && !files.length) continue; // a phone gets only what is worth interrupting someone for
       try {
-        await c.say(agent, text, { files, progress, loud, route, mention });
+        await c.say(agent, text, { files, progress, loud, route, result, mention });
         sent++;
       } catch (e) {
         error = e;
@@ -322,12 +322,17 @@ export function createCore() {
     const minutes = o.failed ? Math.min(120, 2 ** (b.fails - 1)) : round.minutes;
     // Floor (card #170): an orchestrator with ready cards or a doing card is never parked more than an hour
     // out — a 505-minute wait with work waiting was how two sessions stayed dead for hours unnoticed.
-    const waiting = withBoard(o.agent, (board) => board.cards({ project: o.agent }).some((c) => c.col === "ready" || c.col === "doing"));
+    const cards = withBoard(o.agent, (board) => board.cards({ project: o.agent }));
+    const waiting = cards.some((c) => c.col === "ready" || c.col === "doing");
+    const finished = b.running && cards.some((c) => c.col === "done" && c.updated >= Math.floor(b.running / 1000));
     const capped = waiting ? Math.min(minutes ?? 60, 60) : minutes;
     Object.assign(b, { next: Date.now() + capped * 60_000, running: 0 });
     saveLoop();
     if (!o.routes?.length && (round.text || o.failed))
-      await say(o.agent, `${round.text}\n(next round in ${capped} min)`, { route: o.failed ? "PLATFORM/alerts" : "COMMAND/results" }).catch(() => {});
+      await say(o.agent, `${round.text}\n(next round in ${capped} min)`, {
+        route: o.failed ? "PLATFORM/alerts" : "COMMAND/results",
+        result: { text: round.text, next: b.next, failed: o.failed, finished, idle: /(?:^|\n)\W*ROUND:\s*done\b[^\n]*\s*$/i.test(o.text) },
+      }).catch(() => {});
   }
   const sending = new Set();
   async function outbox() {
