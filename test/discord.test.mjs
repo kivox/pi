@@ -453,3 +453,20 @@ test("Discord fallback preserves long redacted text and edits a plain result in 
   assert.equal(sent.length, 2);
   assert.match(edits[0].content, /different/);
 });
+
+test("a plain card keeps one answer block and a receipt line, and a late settle cannot undo a receipt", async () => {
+  const { channel, sent, edits, room } = fakeDiscord();
+  room.reject = true; // components refused: a plain card
+  const q = { id: "pl1", agent: "app", question: "Deploy?", options: ["Yes", "No"] };
+  const ref = await channel.ask(q);
+  assert.match(sent[0].content, /Deploy\?/);
+  await channel.settle(q, ref, "Yes");
+  await channel.settle(q, ref, "No");
+  const last = edits.at(-1).content;
+  assert.equal(last.match(/Your answer/g).length, 1);
+  assert.match(last, /No$/);
+  await channel.onReceived(q, ref, "No");
+  const done = edits.at(-1).content;
+  assert.equal(done.match(/Your answer/g).length, 1);
+  assert.match(done, /app received it/);
+});

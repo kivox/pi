@@ -382,13 +382,19 @@ export function create(core, o, deps = {}) {
         core.log("discord settle missing", q.id, q.agent);
         return;
       }
+      // Re-check after the fetch: the receipt may have landed while we were reading the card.
+      if (core.question?.(q.id)?.received) return;
       const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
       if (m.flags?.has(MessageFlags.IsComponentsV2)) {
         const question = preview(format(redact(q.question), Date.now()), 2100);
         // Edits cannot add SuppressNotifications to a message originally sent with a ping.
         const update = card({ agent: q.agent, status: "answered", body: `${question}\n\n${answer}`, footer: `Answered, sent to ${q.agent} · ${q.id}` });
         await m.edit({ components: update.components, allowedMentions: { parse: [] } });
-      } else await m.edit({ content: `${preview(redact(m.content), 1998 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
+      } else {
+        // Legacy plain card: replace any earlier answer block instead of stacking a second one.
+        const base = redact(m.content).replace(/\n+\*\*Your answer:\*\*[\s\S]*$/, "");
+        await m.edit({ content: `${preview(base, 1988 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
+      }
     },
     async onReceived(q, ref, said) {
       let m;
@@ -410,7 +416,11 @@ export function create(core, o, deps = {}) {
       if (m.flags?.has(MessageFlags.IsComponentsV2)) {
         const update = card({ agent: q.agent, status: "received", body: `${question}\n\n${answer}`, footer: `${q.agent} received it · ${q.id}` });
         await m.edit({ components: update.components, allowedMentions: { parse: [] } });
-      } else await m.edit({ content: `${preview(redact(m.content), 1998 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
+      } else {
+        const base = redact(m.content).replace(/\n+\*\*Your answer:\*\*[\s\S]*$/, "");
+        const receipt = `${answer}\n**${redact(q.agent)} received it**`;
+        await m.edit({ content: `${preview(base, 1998 - receipt.length)}\n\n${receipt}`, components: [], allowedMentions: { parse: [] } });
+      }
     },
     async start() {
       for (let wait = 5; ; wait = Math.min(300, wait * 2)) {

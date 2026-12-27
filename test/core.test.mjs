@@ -187,3 +187,30 @@ test("received outbox confirms on each channel that saw the card", async () => {
   await core.received(q2.id, "app");
   assert.equal(received.length, 4);
 });
+
+test("a receipt that no channel could show is retried, not marked as received", async () => {
+  let fail = true;
+  const shown = [];
+  const core = createCore();
+  core.addChannel({
+    name: "desk",
+    quiet: false,
+    say: async () => {},
+    ask: async () => "m-desk",
+    onReceived: async (_q, ref) => {
+      if (fail) throw new Error("discord down");
+      shown.push(ref);
+    },
+  });
+  core.start();
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v10?" });
+  await until(() => core.open().some((x) => x.question === "Deploy v10?"));
+  const q = core.open().find((x) => x.question === "Deploy v10?");
+  await core.answer(q.id, { index: 0 }, "desk");
+  await assert.rejects(core.received(q.id, "app"), /no channel showed the receipt/);
+  assert.equal(core.question(q.id).received, undefined);
+  fail = false;
+  await core.received(q.id, "app");
+  assert.deepEqual(shown, ["m-desk"]);
+  assert.ok(core.question(q.id).received);
+});

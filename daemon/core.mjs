@@ -197,8 +197,16 @@ export function createCore() {
     const q = readJson(qfile(id));
     // Only the orchestrator the question was put to can confirm it, and only once.
     if (!q?.answer || q.agent !== agent || q.received) return;
+    const targets = channels.filter((c) => q.refs?.[c.name] && c.onReceived);
+    if (!targets.length) return;
+    // Mark only after at least one channel showed the receipt; when none landed, fail so
+    // the outbox retries (a swallowed error suppressed the retry for good).
+    const results = await Promise.allSettled(targets.map((c) => c.onReceived(q, q.refs[c.name], q.answer)));
+    const ok = results.filter((r) => r.status === "fulfilled").length;
+    for (const [i, r] of results.entries())
+      if (r.status === "rejected") log(`${targets[i].name} received`, String(r.reason?.message ?? r.reason).slice(0, 200));
+    if (!ok) throw new Error("no channel showed the receipt");
     writeJson(qfile(id), { ...q, received: Date.now() });
-    for (const c of channels) if (q.refs?.[c.name]) await c.onReceived?.(q, q.refs[c.name], q.answer).catch((e) => log(`${c.name} received`, e.message));
   }
 
   // ---------- commands, the same in every channel ----------
