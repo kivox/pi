@@ -271,6 +271,20 @@ test("retake cannot launder a same-family review into an independent one", (t) =
   assert.throws(() => b.retake(fresh, "google"), /already set/);
 });
 
+test("a review recorded before the family was set cannot count after adoption", (t) => {
+  const { b } = setup(t);
+  const id = b.add({ title: "pre-family review", kind: "code", ready: true }).card.id;
+  b.take(id, undefined); // author family unset
+  receipt(b, id);
+  review(b, id, "openai"); // recorded while family unknown: snapshot is null
+  b.retake(id, "anthropic"); // adopt a family afterwards
+  // The openai review was not recorded against 'anthropic': it must not count.
+  assert.throws(() => b.done(id, "finished the work"), /different vendor family/);
+  // A genuine review recorded against the adopted family counts.
+  review(b, id, "google");
+  assert.equal(b.done(id, "finished the work").col, "done");
+});
+
 test("a passing receipt does not swallow a later failed round", (t) => {
   const { b } = setup(t);
   const id = b.add({ title: "feedback", kind: "code", ready: true }).card.id;
