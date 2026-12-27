@@ -26,6 +26,7 @@
     "owner": "bin/owner",
     "seat": "bin/seat",
     "avail": "bin/avail",
+    "intel": "bin/intel",
     "a2a": "bin/a2a",
     "offload": "bin/offload",
     "kb": "bin/kb",
