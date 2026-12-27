@@ -60,7 +60,7 @@ async function catalogue() {
 function history() {
   const H = {};
   const since = Date.now() - 14 * DAY;
-  const dir = join(homedir(), ".pi/agent/sessions");
+  const dir = join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi/agent"), "sessions");
   for (const f of fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }) : []) {
     const p = join(dir, String(f));
     if (!p.endsWith(".jsonl") || fs.statSync(p).mtimeMs < since) continue;
@@ -129,7 +129,9 @@ async function refresh() {
     const kind = r.kind ?? KIND[id] ?? "code";
     const here = r.models.filter((k) => by.has(k)).map((k) => ({ key: k, cost: by.get(k).cost, paid: paid(by.get(k)) }));
     const ranked = rank(here, kind, o);
-    routes[id] = { kind, pin: !!r.pin, equals: equals(ranked), models: ranked, missing: r.models.filter((k) => k !== "@free" && !by.has(k)) };
+    const scored = new Map(ranked.map((m) => [m.key, m]));
+    const models = r.pin ? here.map((m) => scored.get(m.key)) : ranked;
+    routes[id] = { kind, pin: !!r.pin, equals: r.pin ? Math.min(1, models.length) : equals(ranked), models, missing: r.models.filter((k) => k !== "@free" && !by.has(k)) };
     const third = ranked[Math.min(2, ranked.length - 1)]?.score ?? 0;
     const have = new Set(r.models.map((k) => canon(k, alias)));
     const more = all.filter((m) => used.has(m.provider) && !r.models.includes(m.key) && !ignore.some((x) => x.test(m.key)) && (m.ctx ?? 0) >= Math.min(r.contextWindow ?? 128_000, 1_000_000));
@@ -139,7 +141,9 @@ async function refresh() {
       .slice(0, 8);
   }
   const quality1 = Object.fromEntries(Object.keys(bench).map((k) => [k, Object.fromEntries(["plan", "code", "review", "read", "quick"].map((x) => [x, Math.round(quality(bench[k], x).q)]))]));
-  writeJson(OUT, { at: Date.now(), routes, gaps, seats: seats(), quality: quality1 });
+  const snapshot = { at: Date.now(), routes, gaps, seats: seats(), quality: quality1 };
+  writeJson(OUT, snapshot);
+  if (json) return JSON.stringify(snapshot);
   return `${Object.keys(bench).length} models with benchmarks, ${all.length} you can call, ${Object.keys(hist).length} with a record here`;
 }
 
