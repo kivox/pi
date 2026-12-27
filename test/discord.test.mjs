@@ -470,3 +470,29 @@ test("a plain card keeps one answer block and a receipt line, and a late settle 
   assert.equal(done.match(/Your answer/g).length, 1);
   assert.match(done, /app received it/);
 });
+
+test("a settle that starts before the receipt cannot overwrite it, a missing card is an error, and a question may contain the marker text", async () => {
+  const { channel, edits, room, messages } = fakeDiscord();
+  room.reject = true;
+  const q = { id: "pl2", agent: "app", question: "Deploy?\n**Your answer:** is shown below", options: ["Yes", "No"] };
+  const ref = await channel.ask(q);
+  // Slow the first edit so the receipt overlaps it.
+  const card = messages.get(ref);
+  const edit = card.edit.bind(card);
+  let first = true;
+  card.edit = async (next) => {
+    if (first) {
+      first = false;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    return edit(next);
+  };
+  const settled = channel.settle(q, ref, "Yes");
+  const got = channel.onReceived(q, ref, "Yes");
+  await Promise.all([settled, got]);
+  const last = edits.at(-1).content;
+  assert.match(last, /app received it/);
+  assert.match(last, /Deploy\?\n\*\*Your answer:\*\* is shown below/); // the question survives intact
+  await assert.rejects(channel.onReceived(q, "nope", "Yes"), /not found/);
+  await assert.rejects(channel.settle(q, "nope", "Yes"), /not found/);
+});

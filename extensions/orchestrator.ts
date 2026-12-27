@@ -66,7 +66,15 @@ export default function (pi: ExtensionAPI) {
   // A turn leaves through the outbox. When writing it fails (a full disk, for instance), it is kept here and
   // retried: the text, the reply routes and the ROUND decision are all in it, and a drop loses them for good.
   let pending: { text: string; failed: boolean; loop: boolean; routes: unknown[] }[] = [];
+  // Receipts for answered questions are kept the same way until the outbox takes them.
+  let receipts: string[] = [];
   const flush = () => {
+    for (const id of [...receipts]) {
+      try {
+        toOutbox({ kind: "received", agent: name, id });
+        receipts = receipts.filter((x) => x !== id);
+      } catch {}
+    }
     for (const t of [...pending]) {
       try {
         toOutbox({ kind: "turn", agent: name, ...t });
@@ -105,9 +113,8 @@ export default function (pi: ExtensionAPI) {
         // instruction, and we emit only after sendUserMessage accepted the turn.
         const mm = m.from === "owner" ? /^\[The owner answered your question ([a-z0-9]+)\](?:\n|$)/.exec(m.text ?? "") : null;
         if (mm) {
-          try {
-            toOutbox({ kind: "received", agent: name, id: mm[1] });
-          } catch {}
+          receipts.push(mm[1]);
+          flush();
         }
         if (m.from === "loop") loop = true;
         else if (m.route) routes.push(m.route);

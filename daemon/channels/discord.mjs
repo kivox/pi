@@ -41,6 +41,55 @@ export function create(core, o, deps = {}) {
       allowedMentions: { parse: [] },
     });
 
+  // Cards of answered questions: render "answered" or "received" from the current state.
+  const MARK = "\u2063"; // invisible; separates the question from our answer block
+  const gotReceipt = new Set();
+  const chains = new Map();
+  function serial(id, run) {
+    const p = (chains.get(id) ?? Promise.resolve()).catch(() => {}).then(run);
+    chains.set(id, p);
+    p.then(
+      () => chains.get(id) === p && chains.delete(id),
+      () => chains.get(id) === p && chains.delete(id),
+    );
+    return p;
+  }
+  async function cardOf(q, ref) {
+    let m;
+    try {
+      m = await rooms["COMMAND/approvals"]?.messages.fetch(ref);
+    } catch (e) {
+      if (e.code !== 10008) throw e;
+    }
+    if (!m) m = await channels[q.agent]?.messages.fetch(ref).catch((e) => core.log("discord card fetch", e.code ?? e.name));
+    // A card that cannot be found is an error: the caller must not count it as shown.
+    if (!m) throw new Error(`card for ${q.id} not found`);
+    return m;
+  }
+  async function show(q, ref, said) {
+    const m = await cardOf(q, ref);
+    const got = gotReceipt.has(q.id) || Boolean(core.question?.(q.id)?.received);
+    const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
+    if (m.flags?.has(MessageFlags.IsComponentsV2)) {
+      const question = preview(format(redact(q.question), Date.now()), 2100);
+      // Edits cannot add SuppressNotifications to a message originally sent with a ping.
+      const update = card({
+        agent: q.agent,
+        status: got ? "received" : "answered",
+        body: `${question}\n\n${answer}`,
+        footer: got ? `${q.agent} received it \u00b7 ${q.id}` : `Answered, sent to ${q.agent} \u00b7 ${q.id}`,
+      });
+      await m.edit({ components: update.components, allowedMentions: { parse: [] } });
+      return;
+    }
+    // Plain card: keep the question, replace only our own marked block.
+    const text = redact(m.content);
+    const cut = text.indexOf(MARK);
+    const base = (cut < 0 ? text : text.slice(0, cut)).replaceAll(MARK, "").trimEnd();
+    const block = `${MARK}${answer}${got ? `\n**${redact(q.agent)} received it**` : ""}`;
+    await m.edit({ content: `${preview(base, 1996 - block.length)}\n\n${block}`, components: [], allowedMentions: { parse: [] } });
+  }
+
   // The owner mutes every channel except mentions: a message that needs them must ping them.
   const silent = MessageFlags.SuppressNotifications;
   const reportFile = (text) => ({ attachment: Buffer.from(text), name: "report.txt" });
@@ -365,62 +414,12 @@ export function create(core, o, deps = {}) {
         footer: `${q.approve ? "Approval" : "Question"} · ${q.id}`,
       });
     },
-    async settle(q, ref, said) {
-      // A slow settle must not overwrite the later "received" state.
-      if (core.question?.(q.id)?.received) return;
-      let m;
-      try {
-        m = await rooms["COMMAND/approvals"]?.messages.fetch(ref);
-      } catch (e) {
-        if (e.code !== 10008) {
-          core.log("discord settle fetch", e.code ?? e.name);
-          throw e;
-        }
-      }
-      if (!m) m = await channels[q.agent]?.messages.fetch(ref).catch((e) => core.log("discord settle", e.code ?? e.name));
-      if (!m) {
-        core.log("discord settle missing", q.id, q.agent);
-        return;
-      }
-      // Re-check after the fetch: the receipt may have landed while we were reading the card.
-      if (core.question?.(q.id)?.received) return;
-      const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
-      if (m.flags?.has(MessageFlags.IsComponentsV2)) {
-        const question = preview(format(redact(q.question), Date.now()), 2100);
-        // Edits cannot add SuppressNotifications to a message originally sent with a ping.
-        const update = card({ agent: q.agent, status: "answered", body: `${question}\n\n${answer}`, footer: `Answered, sent to ${q.agent} · ${q.id}` });
-        await m.edit({ components: update.components, allowedMentions: { parse: [] } });
-      } else {
-        // Legacy plain card: replace any earlier answer block instead of stacking a second one.
-        const base = redact(m.content).replace(/\n+\*\*Your answer:\*\*[\s\S]*$/, "");
-        await m.edit({ content: `${preview(base, 1988 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
-      }
-    },
+    // One renderer for both states, run one at a time per question, so whichever edit lands last
+    // shows the latest state (a late settle can never overwrite "received").
+    settle: (q, ref, said) => serial(q.id, () => show(q, ref, said)),
     async onReceived(q, ref, said) {
-      let m;
-      try {
-        m = await rooms["COMMAND/approvals"]?.messages.fetch(ref);
-      } catch (e) {
-        if (e.code !== 10008) {
-          core.log("discord received fetch", e.code ?? e.name);
-          throw e;
-        }
-      }
-      if (!m) m = await channels[q.agent]?.messages.fetch(ref).catch(() => undefined);
-      if (!m) {
-        core.log("discord received missing", q.id, q.agent);
-        return;
-      }
-      const question = preview(format(redact(q.question), Date.now()), 2100);
-      const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
-      if (m.flags?.has(MessageFlags.IsComponentsV2)) {
-        const update = card({ agent: q.agent, status: "received", body: `${question}\n\n${answer}`, footer: `${q.agent} received it · ${q.id}` });
-        await m.edit({ components: update.components, allowedMentions: { parse: [] } });
-      } else {
-        const base = redact(m.content).replace(/\n+\*\*Your answer:\*\*[\s\S]*$/, "");
-        const receipt = `${answer}\n**${redact(q.agent)} received it**`;
-        await m.edit({ content: `${preview(base, 1998 - receipt.length)}\n\n${receipt}`, components: [], allowedMentions: { parse: [] } });
-      }
+      gotReceipt.add(q.id);
+      await serial(q.id, () => show(q, ref, said));
     },
     async start() {
       for (let wait = 5; ; wait = Math.min(300, wait * 2)) {

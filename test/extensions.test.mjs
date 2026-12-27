@@ -563,3 +563,33 @@ test("an answered-question receipt is sent only for the owner's message, after i
     [["recv", "abc123"]],
   );
 });
+
+test("a receipt the outbox refuses is kept and delivered later", async (t) => {
+  process.env.ORCH_NAME = "recv2";
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "recv2", sendUserMessage: () => {} });
+  (await load("orchestrator"))(pi);
+  let poll;
+  let flush;
+  t.mock.method(globalThis, "setInterval", (fn, ms) => {
+    if (ms === 1500) poll = fn;
+    if (ms === 30_000) flush = fn;
+    return {};
+  });
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "smart" }, modelRegistry: { find: () => ({}) } };
+  await pi.emit("session_start", {}, ctx);
+  const outbox = join(home, "state/outbox");
+  rmSync(outbox, { recursive: true, force: true });
+  writeFileSync(outbox, "a file where the directory should be"); // the outbox cannot be written
+  mkdirSync(join(home, "state/inbox/recv2"), { recursive: true });
+  writeFileSync(join(home, "state/inbox/recv2/a.json"), JSON.stringify({ from: "owner", text: "[The owner answered your question zz9]\nAnswer: Yes" }));
+  poll();
+  await new Promise((resolve) => setImmediate(resolve));
+  rmSync(outbox, { force: true });
+  mkdirSync(outbox, { recursive: true });
+  flush();
+  const sent = readdirSync(outbox).map((f) => JSON.parse(readFileSync(join(outbox, f), "utf8")));
+  assert.deepEqual(
+    sent.filter((o) => o.kind === "received").map((o) => [o.agent, o.id]),
+    [["recv2", "zz9"]],
+  );
+});
