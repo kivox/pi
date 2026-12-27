@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { promisify } from "node:util";
 import { ChannelType, Client, Collection } from "discord.js";
+import { messageText } from "../daemon/discord-format.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "reminders-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -351,7 +352,10 @@ test("Discord answers the commands itself, and a due one pings in the alerts roo
   clock(t, Date.now() + 2 * HOUR);
   posted.length = 0;
   await daemon(discord)();
-  assert.deepEqual(posted, [{ room: alerts, content: "<@1> Reminder: call the bank", allowedMentions: { parse: [], users: ["1"] } }]);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].room, alerts);
+  assert.deepEqual(posted[0].allowedMentions, { parse: [], users: ["1"] });
+  assert.match(messageText(posted[0]), /^### Reminder · needs you <@1>[\s\S]*call the bank/);
 });
 
 test("a send that hangs holds up no other channel, and is tried again after the time limit", async (t) => {

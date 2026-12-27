@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ChannelType, Collection } from "discord.js";
+import { ChannelType, Collection, MessageFlags } from "discord.js";
+import { create } from "../daemon/channels/discord.mjs";
 import { commands, slash } from "../daemon/discord-commands.mjs";
+import { card, format, messageText, preview, summary } from "../daemon/discord-format.mjs";
 import { mention, pingOnSay, publish, reconcile, renderBoard, syncCards } from "../daemon/discord-layout.mjs";
 
 const save = () => {};
@@ -83,7 +85,11 @@ test("Discord card events reuse one thread through completion", async () => {
   assert.equal(s.threads[7], t.id);
   await tick(2, "tested", [card]);
   await tick(3, "doing -> done", []);
-  assert.deepEqual(sent, ["app · taken", "app · tested", "app · doing -> done"]);
+  assert.ok(sent.every((m) => m.flags & MessageFlags.SuppressNotifications));
+  assert.deepEqual(
+    sent.map((m) => m.content),
+    ["app · taken", "app · tested", "app · doing -> done"],
+  );
   assert.equal(created, 1);
   assert.equal(t.archived, true);
   assert.equal(s.cursor, 3);
@@ -106,7 +112,7 @@ test("a secret in a card title or note never reaches Discord", async () => {
   await tick(2, "used token sk-abcdefghijklmnopqrstuv in a note", [card]);
   assert.match(names[0], /\[hidden\]/);
   assert.ok(!names[0].includes("sk-abcdefghijklmnopqrstuv"));
-  for (const m of sent) assert.ok(!m.includes("sk-abcdefghijklmnopqrstuv"), m);
+  for (const m of sent) assert.ok(!m.content.includes("sk-abcdefghijklmnopqrstuv"), m);
 });
 test("Discord board fixture and durable single message", async () => {
   const result = renderBoard(
@@ -127,11 +133,12 @@ test("Discord board fixture and durable single message", async () => {
       calls.push("send");
       return { id: "42" };
     },
-    messages: { edit: (id) => calls.push(id) },
+    messages: { fetch: ({ message }) => calls.push("fetch " + message), edit: (id) => calls.push(id) },
   };
   await publish(hq, state, save, result);
   await publish(hq, { ...state }, save, result);
-  assert.deepEqual(calls, ["send", "42"]);
+  await publish(hq, state, save, "changed");
+  assert.deepEqual(calls, ["send", "fetch 42", "42"]);
 });
 test("Discord owner slash interactions dispatch through core and approve once", async () => {
   const calls = [];
@@ -242,4 +249,200 @@ test("says never ping unless they explicitly ask for the owner; asks always do",
   assert.equal(pingOnSay({ loud: true, route: "COMMAND/alerts", replyTo: 9 }), false);
   assert.equal(pingOnSay({}), false);
   assert.equal(pingOnSay({ mention: true }), true); // the rare explicit case
+});
+
+test("Discord formats markdown outside fences and budgets the entire component tree", () => {
+  const table = "| Item | Status |\n|---|---|\n| Build | OK |";
+  const fence = "```md\n" + table + "\n```";
+  assert.equal(format("Final summary - round complete:\n" + table + "\n" + fence, 0), "**Build**: OK\n" + fence);
+  assert.equal(format("Item | State | Note\n---|---|---\nA|OK|Ready", 0), "**A**: OK · Ready");
+  assert.equal(
+    format("#### Check\n/home/user/repo/file.js 1970-01-01T00:01:00Z (next round in 2 min)", 0),
+    "**Check**\n`file.js` <t:60:R> (Next round <t:120:R>)",
+  );
+  assert.equal(preview("Hello\n" + fence, 20), "Hello…");
+  const data = { agent: "app", status: "done", footer: "Next round", body: "x".repeat(9000) };
+  assert.match(summary(format(data.body + "\nNext: run checks", 0)), /Next:\*\* run checks/);
+  const payload = card(data);
+  assert.equal(messageText(payload).replaceAll("\n", "").length, 4000);
+  assert.throws(() => card({ ...data, rows: Array(6).fill({ toJSON: () => ({ components: Array(5).fill({}) }) }) }), RangeError);
+});
+
+function fakeDiscord() {
+  const handlers = {},
+    state = {},
+    sent = [],
+    edits = [],
+    answers = [],
+    remembered = [];
+  const client = {
+    on: (name, cb) => {
+      handlers[name] = cb;
+    },
+    once() {},
+  };
+  const messages = new Map();
+  const room = {
+    id: "results",
+    isThread: () => false,
+    sendTyping: async () => {},
+    messages: {
+      async fetch(ref) {
+        const m = messages.get(ref.message ?? ref);
+        if (!m) throw Object.assign(new Error("deleted"), { code: 10008 });
+        return m;
+      },
+    },
+    async send(data) {
+      if (room.reject && data.flags & MessageFlags.IsComponentsV2) throw new Error("no components");
+      sent.push(data);
+      const m = {
+        ...data,
+        id: String(sent.length),
+        createdTimestamp: 0,
+        flags: { has: (f) => Boolean(f & data.flags) },
+        async edit(next) {
+          edits.push(next);
+          Object.assign(this, next, { flags: this.flags });
+          return this;
+        },
+      };
+      messages.set(m.id, m);
+      return m;
+    },
+  };
+  const calls = [];
+  const core = {
+    log() {},
+    remember: (...a) => remembered.push(a),
+    answer: (...a) => {
+      answers.push(a);
+      return "ok";
+    },
+    origin: () => "app",
+    names: () => ["app"],
+    deliver: (...a) => calls.push(a),
+  };
+  const connect = () => create(core, { guild: "g", owners: ["owner"] }, { client, rooms: { "COMMAND/results": room, "COMMAND/approvals": room }, state, save });
+  const channel = connect();
+  const round = (text, extra = {}) => channel.say("app", text, { result: { text, next: 120000, ...extra } });
+  return { channel, connect, room, round, handlers, state, messages, sent, edits, answers, remembered, calls };
+}
+
+test("Discord results survive restart, skip unchanged edits, replace deleted cards and keep the full report private", async () => {
+  const { round, connect, room, handlers, messages, sent, edits, remembered, calls } = fakeDiscord();
+  const text = "x".repeat(9000);
+  await round("starting");
+  const channel = connect();
+  await channel.say("app", "starting", { result: { text: "starting", next: 120000 } });
+  assert.equal(edits.length, 0);
+  await round("changed");
+  assert.equal(edits.length, 1);
+  assert.equal(edits[0].flags, MessageFlags.IsComponentsV2, "Discord refuses any other flag on an edit");
+  messages.delete("1");
+  await round(text);
+  assert.equal(sent.length, 2);
+  assert.ok(sent[1].flags & MessageFlags.SuppressNotifications);
+  assert.equal(sent[1].components[1].components[0].label, "Full report");
+  assert.deepEqual(remembered.at(-1), ["discord", "2", "app"]);
+  const replies = [];
+  const click = {
+    guildId: "g",
+    user: { id: "other" },
+    isButton: () => true,
+    customId: "report",
+    message: { id: "2" },
+    deferReply: (x) => replies.push(x),
+    editReply: (x) => replies.push(x),
+  };
+  await handlers.interactionCreate(click);
+  assert.deepEqual(replies, []);
+  await handlers.interactionCreate({ ...click, user: { id: "owner" } });
+  assert.equal(replies[0].flags, MessageFlags.Ephemeral);
+  assert.equal(replies[1].files[0].attachment.toString(), text);
+  await handlers.messageCreate({
+    id: "3",
+    guildId: "g",
+    author: { id: "owner" },
+    channel: room,
+    channelId: room.id,
+    reference: { messageId: "2" },
+    content: "explain",
+    attachments: new Map(),
+    createdTimestamp: 0,
+  });
+  assert.match(calls[0][2], /reply to .*app · working.*xxx/);
+  await round("fixed", { finished: true });
+  await round("failed", { failed: true });
+  assert.equal(sent.length, 4);
+});
+
+test("Discord approval, typed answer and settlement retain owner checks and legacy content", async () => {
+  const { channel, handlers, sent, edits, answers, room } = fakeDiscord();
+  const q = {
+    id: "abc",
+    agent: "app",
+    approve: true,
+    question: "What: restart\nWhy: fix\nProof: pass\nRollback: revert",
+    options: ["Approve once", "Always allow", "No"],
+  };
+  const id = await channel.ask(q);
+  assert.match(messageText(sent[0]), /\*\*Rollback:\*\* revert/);
+  assert.deepEqual(sent[0].allowedMentions.users, ["owner"]);
+  const events = [];
+  const click = {
+    guildId: "g",
+    user: { id: "other" },
+    isButton: () => true,
+    customId: "q:abc:1",
+    showModal: (m) => events.push(m.toJSON()),
+    deferUpdate: () => events.push("ack"),
+    isAutocomplete: () => false,
+    isChatInputCommand: () => false,
+    isStringSelectMenu: () => false,
+  };
+  await handlers.interactionCreate(click);
+  assert.equal(answers.length, 0);
+  click.user.id = "owner";
+  await handlers.interactionCreate(click);
+  assert.deepEqual(answers[0], ["abc", { index: 1 }, "discord"]);
+  click.customId = "words:abc";
+  await handlers.interactionCreate(click);
+  assert.equal(events[1].custom_id, click.customId);
+  const submit = {
+    ...click,
+    isButton: () => false,
+    isModalSubmit: () => true,
+    fields: { getTextInputValue: () => "No" },
+    deferReply: (x) => events.push(x),
+    editReply: (x) => events.push(x),
+  };
+  await handlers.interactionCreate({ ...submit, user: { id: "other" } });
+  assert.equal(answers.length, 1);
+  await handlers.interactionCreate(submit);
+  assert.deepEqual(answers[1], ["abc", { text: "No" }, "discord"]);
+  await channel.settle(q, id, "No");
+  assert.equal(edits[0].components.length, 1);
+  assert.match(messageText(edits[0]), /Your answer:\*\* No/);
+  room.reject = true;
+  const plain = await channel.ask(q);
+  assert.match(sent[1].content, /restart/);
+  await channel.settle(q, plain, "No");
+  assert.deepEqual(edits[1].components, []);
+  assert.match(edits[1].content, /No$/);
+});
+
+test("Discord fallback preserves long redacted text and edits a plain result in place", async () => {
+  const { channel, room, sent, round, edits, state } = fakeDiscord();
+  room.reject = true;
+  const text = "sk-abcdefghijklmnopqrstuv\n" + "x".repeat(9000);
+  await channel.say("app", text, { route: "COMMAND/results" });
+  assert.equal(sent[0].files.length, 1);
+  assert.equal(sent[0].files[0].attachment.toString(), "[hidden]\n" + "x".repeat(9000));
+  assert.ok(sent[0].content.length <= 2000);
+  await round(text);
+  assert.match(state.results.app.text, /^\[hidden\]/);
+  await round("different");
+  assert.equal(sent.length, 2);
+  assert.match(edits[0].content, /different/);
 });

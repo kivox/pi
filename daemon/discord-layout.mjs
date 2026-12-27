@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { ChannelType, PermissionFlagsBits as P } from "discord.js";
+import { ChannelType, MessageFlags, PermissionFlagsBits as P } from "discord.js";
 import { HOME, readJson, STATE } from "../lib/home.mjs";
 import { redact } from "./core.mjs";
 
@@ -108,7 +108,7 @@ export async function syncCards(g, projects, s, save, { cards, events, end }) {
   for (const e of events) {
     if (threads[e.id] || e.text === "taken" || / -> doing\b/.test(e.text)) {
       const t = await thread(e);
-      if (t) await t.send(redact(`${e.who} · ${e.text}`.slice(0, 1990)));
+      if (t) await t.send({ content: redact(`${e.who} · ${e.text}`).slice(0, 1990), flags: MessageFlags.SuppressNotifications });
     }
     s.cursor = e.seq;
     save();
@@ -116,7 +116,7 @@ export async function syncCards(g, projects, s, save, { cards, events, end }) {
   for (const c of cards)
     if (c.col === "doing" && !threads[c.id]) {
       const t = await thread(c);
-      if (t) await t.send(redact(`Doing · ${c.title}`));
+      if (t) await t.send({ content: redact(`Doing · ${c.title}`), flags: MessageFlags.SuppressNotifications });
     }
   const open = new Set(cards.map((c) => String(c.id)));
   for (const [id, tid] of Object.entries(threads)) {
@@ -155,13 +155,20 @@ export function renderBoard(status, seats, estate, cards, down) {
 export async function publish(hq, s, save, content) {
   if (s.board) {
     try {
+      if (s.boardContent === content) {
+        await hq.messages.fetch({ message: s.board, force: true });
+        return;
+      }
       await hq.messages.edit(s.board, { content });
+      s.boardContent = content;
+      save();
       return;
     } catch (e) {
       if (e.code !== 10008) throw e;
     }
   }
-  s.board = (await hq.send({ content })).id;
+  s.boardContent = content;
+  s.board = (await hq.send({ content, flags: MessageFlags.SuppressNotifications })).id;
   save();
 }
 export async function refresh(core, layout, g, s, save) {
