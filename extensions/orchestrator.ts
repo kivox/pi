@@ -8,6 +8,7 @@ import { ensure, readJson, STATE, toInbox, toOutbox, writeJson } from "../lib/ho
 import { orchestratorName } from "../lib/session.mjs";
 
 const FAIL_ALERT_AFTER = 3; // consecutive failed rounds before we tell hq a fresh session is needed
+const FRESH_DIR = () => join(STATE, "fresh"); // marker dir the daemon honors for a fresh restart
 
 type Message = { from: string; text: string; route?: unknown };
 type Text = { type: string; text?: string };
@@ -246,6 +247,13 @@ export default function (pi: ExtensionAPI) {
           // Only mark as delivered once the write succeeded; otherwise a transient failure suppresses
           // every later alert until a successful turn (review: codex4).
           failAlerted = true;
+          // Also drop a fresh-session marker for the daemon: it restarts this orchestrator with a
+          // brand-new session (pio new), which reloads STATE.md instead of resuming the stuck one.
+          // Marker is emptied first so a crash before the write leaves no stale request; written after
+          // the hq alert so the daemon only acts once hq has been told (review: codex4, High).
+          const d = FRESH_DIR();
+          fs.mkdirSync(d, { recursive: true });
+          fs.writeFileSync(join(d, `${name}.json`), JSON.stringify({ at: Date.now(), due: failStreak, last }));
         } catch {}
       }
     } else {

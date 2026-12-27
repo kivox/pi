@@ -491,6 +491,25 @@ export function createCore() {
         return void (await sh(bin("pio"), ["down", rest[0]]));
       }
     }
+    // Card #301: a fresh-session marker (written by the orchestrator extension after several failed
+    // rounds) means the session must be restarted brand-new (pio new), which reloads STATE.md instead
+    // of resuming a stuck session. Act on every marker once, then clear it. The extension wrote the
+    // marker only AFTER telling hq, so the daemon is the recovery agent, not a second notification.
+    const freshDir = join(STATE, "fresh");
+    if (fs.existsSync(freshDir)) {
+      for (const f of fs.readdirSync(freshDir).filter((x) => x.endsWith(".json"))) {
+        const n = f.slice(0, -5);
+        const marker = readJson(join(freshDir, f), undefined);
+        fs.rmSync(join(freshDir, f), { force: true }); // always clear; one action per marker
+        if (!names().includes(n) || loop.paused || loop.off[n]) continue;
+        log("fresh", n, marker?.due ? `after ${marker.due} failed rounds` : "");
+        if (isUp(n)) await sh(bin("pio"), ["down", n]).catch(() => {});
+        await sh(bin("pio"), ["new", n]);
+        await say(n, `${n} was restarted fresh after repeated failed rounds. Its session reloaded from STATE.md.`, { route: "PLATFORM/daemon" }).catch(
+          () => {},
+        );
+      }
+    }
     for (const [n, b] of Object.entries(loop.by)) {
       if (b.running && now - b.running > 3 * 3600_000) b.running = 0; // its answer was lost
       if (b.running && now - b.running > 120_000 && !isUp(n)) {
