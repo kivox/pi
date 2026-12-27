@@ -7,7 +7,17 @@
 set -euo pipefail
 B=viking://resources/orchestra; M="${ORCH_STATE:-$HOME/.local/state/orchestra}/kb-sync"; slug() { tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g' | cut -c1-80; }
 put() { ov write "$2" --from-file "$1" --mode replace "${@:3}" >/dev/null 2>&1 || ov write "$2" --from-file "$1" --mode create "${@:3}" >/dev/null; }
-clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1; then return 0; else echo "kb: this looks like it contains a secret, or gitleaks failed; not saved" >&2; return 1; fi; }
+clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1; then
+    # gitleaks 8.x has no NVIDIA rule; additionally reject known NVIDIA key shapes
+    # (pattern check only; never echo the value). nvapi- keys are case-insensitive
+    # base64-ish tokens that may contain '-' and '_'.
+    if grep -qiE "nvapi-[a-z0-9_-]{10,}|NVIDIA_API_KEY[=:[:space:]]|\bsk-nv[a-z0-9_-]{10,}" "$1"; then
+      echo "kb: this looks like it contains an NVIDIA API key; not saved" >&2; return 1
+    fi
+    return 0
+  else
+    echo "kb: this looks like it contains a secret, or gitleaks failed; not saved" >&2; return 1
+  fi; }
 case ${1:-} in
   ask) timeout 30 ov search "${2:?question}" --mode context;;
   find) timeout 30 ov find "${2:?words}" -n "${3:-8}";;
