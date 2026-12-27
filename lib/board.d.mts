@@ -39,6 +39,8 @@ export interface Board {
   roundResult(text: string, isFailure: boolean, started: number): void;
   feedback(): { card: number; summary: string } | undefined;
   take(id?: number | string, family?: string): Card | undefined;
+  /** Recovery for a live claimant whose author family is unset; never changes a set family. */
+  retake(id: number | string, family: string): Card;
   note(id: number | string | undefined, text: string | undefined): Card;
   move(id: number | string | undefined, to: string | undefined, why?: string): Card;
   done(id: number | string | undefined, proof: string | undefined, artifact?: string): Card;

@@ -3,6 +3,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import type { Board } from "../lib/board.d.mts";
 import { ago, type CardView, COLUMNS, type Column, line, openBoard, render } from "../lib/board.mjs";
 import { names } from "../lib/home.mjs";
 import { orchestratorName } from "../lib/session.mjs";
@@ -144,7 +145,14 @@ export default function (pi: ExtensionAPI) {
             });
             text = `${one(card)}${isNew ? ` in ${card.col}` : " exists already"}`;
           } else if (p.action === "take") {
-            const c = b.take(p.id, p.family);
+            let c: ReturnType<Board["take"]>;
+            try {
+              c = b.take(p.id, p.family);
+            } catch (e) {
+              const held = p.family && /is doing/.test((e as Error).message) && b.get(p.id!)?.claim === me;
+              if (!held) throw e;
+              c = b.retake(p.id!, p.family!);
+            }
             text = c ? full(c) : "nothing is ready";
           } else if (p.action === "review") {
             b.review(p.id, { family: p.family, text: p.text, verdict: p.verdict as "pass" | "fail" | undefined });

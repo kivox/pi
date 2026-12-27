@@ -253,3 +253,37 @@ test("claimant re-take recovers a missing author family without losing evidence"
   assert.throws(() => other.take(held, "google"), /is doing/);
   other.close();
 });
+
+test("retake cannot launder a same-family review into an independent one", (t) => {
+  const { b } = setup(t);
+  const id = b.add({ title: "launder", kind: "code", ready: true }).card.id;
+  b.take(id, "openai");
+  receipt(b, id);
+  review(b, id, "openai"); // same-family review, correctly insufficient
+  assert.throws(() => b.done(id, "finished the work"), /different vendor family/);
+  // Changing the author family after a review is recorded must be refused.
+  assert.throws(() => b.retake(id, "anthropic"), /already set/);
+  assert.throws(() => b.done(id, "finished the work"), /different vendor family/);
+  // Retake is only a recovery path while the family is unset.
+  const fresh = b.add({ title: "fresh", kind: "code", ready: true }).card.id;
+  b.take(fresh, undefined);
+  assert.equal(b.retake(fresh, "openai").author_family, "openai");
+  assert.throws(() => b.retake(fresh, "google"), /already set/);
+});
+
+test("a passing receipt does not swallow a later failed round", (t) => {
+  const { b } = setup(t);
+  const id = b.add({ title: "feedback", kind: "code", ready: true }).card.id;
+  b.take(id, "openai");
+  receipt(b, id, 0, "OK");
+  // Round ends failed AFTER the passing receipt: feedback must still be recorded.
+  b.roundResult("round failed: #1 exit 1 boom 42", true, Date.now() - 1);
+  assert.ok(b.feedback(), "failed round after a passing receipt must leave feedback");
+  // A failed receipt recorded DURING its round already handled it: the same
+  // round's result must not be processed twice. (started is that round's start.)
+  const started = Date.now() - 10;
+  b.receipt(id, { command: "verify", exit: 1, output: "boom 42" });
+  const before = b.feedback()?.summary;
+  b.roundResult("round failed: #1 exit 1 boom 42", true, started);
+  assert.equal(b.feedback()?.summary, before, "handled failure stays stable");
+});
