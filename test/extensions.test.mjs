@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -355,4 +355,24 @@ test("a provider at its learned cap is skipped, and a dead process's slots are f
   write(holder.pid, 3, Date.now() - 20 * 60_000);
   assert.equal(await pick(), "one", "a stale reservation is not a live request");
   holder.kill();
+});
+
+test("park() refuses a virtual model outright", async () => {
+  const pi = fakePi();
+  (await load("router"))(pi);
+  const ctx = { model: { provider: "auto", id: "smart" } };
+  await pi.emit(
+    "message_end",
+    {
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        provider: "auto",
+        model: "smart",
+        errorMessage: "insufficient credit: the account is empty",
+      },
+    },
+    ctx,
+  );
+  assert.ok(!existsSync(join(home, "state/cool/model__auto_smart.json")), "the virtual alias is never parked");
 });

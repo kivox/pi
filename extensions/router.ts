@@ -56,6 +56,9 @@ function seatReset(provider: string): number {
 }
 let n = 0;
 function park(key: string, err: string) {
+  // A virtual model (auto/…) is a route, not a model: parking it parks the alias for every session
+  // while the physical model goes unpunished. Refuse at the source, whatever the caller passed.
+  if (split(key)[0] === "auto") return;
   try {
     fs.mkdirSync(COOL, { recursive: true, mode: 0o700 });
     let old: { until?: number; fails?: number } = {};

@@ -132,8 +132,13 @@ def refresh(everything):
                 rows[s] = new
     for f in COOL.glob("*.json"):  # expired seat cooldowns are over
         c = load(f, None)
-        # inflight.json lives here too; it is a dict WITHOUT an 'until' key, so
-        # membership (not a default) decides, or the sweep would delete it.
+        # Only cooldowns live here (shape: {"until": int}). Anything else is foreign state:
+        # move it out to state/inflight (in-flight request counts) instead of touching it.
+        if not f.name.startswith("model__") and (not isinstance(c, dict) or "until" not in c):
+            if c is not None:
+                (S / "inflight").mkdir(parents=True, exist_ok=True)
+                os.replace(f, S / "inflight" / f.name)
+            continue
         if not f.name.startswith("model__") and isinstance(c, dict) and "until" in c and c["until"] <= now():
             f.unlink(missing_ok=True)
     for s, r in rows.items():
