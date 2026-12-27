@@ -132,7 +132,9 @@ def refresh(everything):
                 rows[s] = new
     for f in COOL.glob("*.json"):  # expired seat cooldowns are over
         c = load(f, None)
-        if not f.name.startswith("model__") and c and c["until"] <= now():
+        # inflight.json lives here too; it is a dict WITHOUT an 'until' key, so
+        # membership (not a default) decides, or the sweep would delete it.
+        if not f.name.startswith("model__") and isinstance(c, dict) and "until" in c and c["until"] <= now():
             f.unlink(missing_ok=True)
     for s, r in rows.items():
         r["ok"] = ok(s, r)
