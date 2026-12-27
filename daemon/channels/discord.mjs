@@ -16,6 +16,7 @@ import {
 import { attachment, STATE, writeJson } from "../../lib/home.mjs";
 import { redact } from "../../lib/redact.mjs";
 import { asReminder } from "../../lib/reminders.mjs";
+import { intake } from "../../lib/secrets.mjs";
 import { commands, slash } from "../discord-commands.mjs";
 import { card, format, messageText, preview, summary, timestamp } from "../discord-format.mjs";
 import { mention, pingOnSay, projectNames, reconcile, refresh } from "../discord-layout.mjs";
@@ -113,7 +114,7 @@ export function create(core, o, deps = {}) {
       try {
         m = await c.send({ ...common, ...payload });
       } catch (e) {
-        core.log("discord card", e.code ?? e.message);
+        core.log("discord card", e.code ?? e.name);
       }
     }
     if (!m) m = await c.send({ ...common, ...plain() });
@@ -159,26 +160,37 @@ export function create(core, o, deps = {}) {
     const n =
       Object.keys(channels).find((k) => channels[k].id === parent) ?? (shared ? (channels[from] ? from : channels.hq ? "hq" : core.names()[0]) : undefined);
     if (!n && !from?.startsWith("q:")) return;
-    let text = m.content;
-    for (const a of m.attachments.values()) {
-      if (a.size > 25e6) {
-        text += `\n[attached file ${a.name} is over 25 MB and was not downloaded]`;
-        continue;
+    const secrets = intake(NAME);
+    let text = secrets.clean(m.content);
+    try {
+      for (const a of m.attachments.values()) {
+        const name = secrets.clean(a.name);
+        if (a.size > 25e6) {
+          text += `\n[attached file ${name} is over 25 MB and was not downloaded]`;
+          continue;
+        }
+        const r = await fetch(a.url, { signal: AbortSignal.timeout(60_000) });
+        if (!r.ok) throw new Error(`could not download ${name}`);
+        const p = core.save(name, secrets.file(Buffer.from(await r.arrayBuffer())));
+        text += /^audio\//.test(a.contentType ?? "") ? `\n${secrets.clean(await core.hear(p))}` : `\n[attached file: ${p}]`;
       }
-      const r = await fetch(a.url, { signal: AbortSignal.timeout(60_000) });
-      if (!r.ok) throw new Error(`could not download ${a.name}`);
-      const p = core.save(a.name, Buffer.from(await r.arrayBuffer()));
-      text += /^audio\//.test(a.contentType ?? "") ? `\n${await core.hear(p)}` : `\n[attached file: ${p}]`;
+    } finally {
+      await secrets.finish(
+        () => m.delete(),
+        (content) => m.channel.send({ content, flags: silent, allowedMentions: { parse: [] } }),
+      );
     }
+    const respond = (content) =>
+      secrets.notice() ? m.channel.send({ content, flags: silent, allowedMentions: { parse: [] } }) : m.reply({ content, flags: silent });
     text = text.trim();
     if (!text) return;
 
-    if (from?.startsWith("q:")) return m.reply(await core.answer(from.slice(2), { text }, NAME));
+    if (from?.startsWith("q:")) return respond(preview(redact(await core.answer(from.slice(2), { text }, NAME)), 2000));
     const reminder = asReminder(text);
-    if (reminder) return m.reply(await core.command(...reminder));
-    if (from?.startsWith("q:")) return m.reply({ content: preview(redact(await core.answer(from.slice(2), { text }, NAME)), 2000), flags: silent });
+    if (reminder) return respond(redact(await core.command(...reminder)));
+
     const c = /^!(\w+)\s*([\s\S]*)$/.exec(text);
-    if (c) return m.reply({ flags: silent, content: `\`\`\`\n${(await core.command(c[1].toLowerCase(), c[2])).slice(0, 1850)}\n\`\`\`` });
+    if (c) return respond(`\`\`\`\n${redact(await core.command(c[1].toLowerCase(), c[2])).slice(0, 1850)}\n\`\`\``);
     m.channel.sendTyping().catch(() => {});
     replies.set(m.id, m.channel);
     if (replies.size > 500) replies.delete(replies.keys().next().value);
@@ -192,7 +204,7 @@ export function create(core, o, deps = {}) {
     if (m.reference?.messageId) {
       const ref = await m.channel.messages.fetch(m.reference.messageId).catch(() => null);
       if (ref)
-        reply = ` (reply to ${ref.author?.username ?? "?"} at ${new Date(ref.createdTimestamp).toISOString().slice(11, 16)}Z: "${messageText(ref).replace(/\s+/g, " ").slice(0, 160)}")`;
+        reply = ` (reply to ${ref.author?.username ?? "?"} at ${new Date(ref.createdTimestamp).toISOString().slice(11, 16)}Z: "${redact(messageText(ref)).replace(/\s+/g, " ").slice(0, 160)}")`;
     }
     let header = `[The owner, on Discord, in ${where ?? "unknown channel"}${thread}${reply}, at ${when}]`;
     if (!reply && text.length < 25) {
@@ -201,12 +213,12 @@ export function create(core, o, deps = {}) {
         .open()
         .filter((q) => !n || q.agent === n)
         .slice(-5)
-        .map((q) => `${q.id}: ${String(q.question).replace(/\s+/g, " ").slice(0, 120)}`);
+        .map((q) => `${q.id}: ${redact(q.question).replace(/\s+/g, " ").slice(0, 120)}`);
       header += open.length
         ? `\nNo reply target. Open questions:\n${open.join("\n")}\nDo not guess which one it answers; ask with option buttons.`
         : "\nNo reply target and no open questions.";
     }
-    await core.deliver(n, "owner", `${header}\n${text}`, { via: NAME, id: m.id });
+    await core.deliver(n, "owner", `${redact(header)}\n${text}`, { via: NAME, id: m.id });
   }
 
   client.once("clientReady", () => {
@@ -214,11 +226,13 @@ export function create(core, o, deps = {}) {
     timer.unref();
     void setup();
   });
-  client.on("error", (e) => core.log("discord", e.message));
+  client.on("error", (e) => core.log("discord", redact(e.message)));
   client.on("messageCreate", (m) =>
-    onMessage(m).catch((e) => {
-      core.log("discord message", e.message);
-      m.reply({ content: redact(`That did not work: ${e.message}`).slice(0, 500), flags: silent }).catch(() => {});
+    onMessage(m).catch(() => {
+      core.log("discord message failed");
+      m.channel
+        .send({ content: "That did not work. Check the message and delete any secrets.", flags: silent, allowedMentions: { parse: [] } })
+        .catch(() => {});
     }),
   );
   client.on("interactionCreate", async (i) => {
@@ -227,7 +241,7 @@ export function create(core, o, deps = {}) {
       if (i.isButton() && i.customId === "report") {
         await i.deferReply({ flags: MessageFlags.Ephemeral });
         const report = Object.values(state.results ?? {}).find((r) => r.id === i.message.id);
-        const text = report?.text ?? "This report is no longer available.";
+        const text = redact(report?.text ?? "This report is no longer available.");
         return await i.editReply(text.length <= 2000 ? { content: text } : { files: [reportFile(text)] });
       }
       const words = /^words:([a-z0-9]+)$/.exec(i.customId);
@@ -239,11 +253,15 @@ export function create(core, o, deps = {}) {
       }
       if (words && i.isModalSubmit()) {
         await i.deferReply({ flags: MessageFlags.Ephemeral });
-        const reply = await core.answer(words[1], { text: i.fields.getTextInputValue("answer") }, NAME);
+        const secrets = intake(NAME);
+        const text = secrets.clean(i.fields.getTextInputValue("answer"));
+        if (secrets.notice()) await i.editReply(secrets.notice());
+        const reply = await core.answer(words[1], { text }, NAME);
+        if (secrets.notice()) return;
         return await i.editReply(preview(redact(reply), 2000));
       }
     } catch (e) {
-      return core.log("discord interaction", e.code ?? e.message);
+      return core.log("discord interaction", e.code ?? e.name);
     }
     // Acknowledge first: Discord gives 3 s, and this host runs at load 40 (card #183). Any work before
     // this point risks 10062 'Unknown interaction', which silently loses the owner's click.
@@ -253,7 +271,7 @@ export function create(core, o, deps = {}) {
         await i.deferUpdate();
         core.log("discord ack", `${Date.now() - t0}ms`);
       } catch (e) {
-        return core.log("discord ack failed", `${Date.now() - t0}ms ${e.code ?? e.message}`);
+        return core.log("discord ack failed", `${Date.now() - t0}ms ${e.code ?? e.name}`);
       }
     }
     if (i.isAutocomplete() || i.isChatInputCommand()) {
@@ -273,7 +291,7 @@ export function create(core, o, deps = {}) {
       const index = m ? Number(m[2]) : Number(i.values[0]);
       await core.answer(id, { index }, NAME);
     } catch (e) {
-      core.log("discord button", e.message);
+      core.log("discord button", redact(e.message));
     }
   });
 
@@ -299,7 +317,7 @@ export function create(core, o, deps = {}) {
         return await send(agent, text, { target, replyTo, files, needsOwner });
       } catch (e) {
         if (!files?.length) throw e;
-        return send(agent, `${text}\n[files not attached here: ${e.message}]`, { target, replyTo, needsOwner });
+        return send(agent, `${text}\n[files not attached here: ${redact(e.message)}]`, { target, replyTo, needsOwner });
       }
     },
     async ask(q) {
@@ -345,7 +363,7 @@ export function create(core, o, deps = {}) {
         // Edits cannot add SuppressNotifications to a message originally sent with a ping.
         const update = card({ agent: q.agent, status: "done", body: `${question}\n\n${answer}`, footer: `Answered · ${q.id}` });
         await m.edit({ components: update.components, allowedMentions: { parse: [] } });
-      } else await m.edit({ content: `${preview(m.content, 1998 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
+      } else await m.edit({ content: `${preview(redact(m.content), 1998 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
     },
     async start() {
       for (let wait = 5; ; wait = Math.min(300, wait * 2)) {

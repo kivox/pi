@@ -8,7 +8,7 @@ import { config, ensure, HOME, names, PACKAGE, projects, readJson, STATE, secret
 import { redact } from "../lib/redact.mjs";
 import * as reminders from "../lib/reminders.mjs";
 
-export const log = (...a) => console.log(...a);
+export const log = (...a) => console.log(...a.map(redact));
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Split long text at line ends to fit a chat app's limit. */
 export function chunks(text, max) {
@@ -107,7 +107,7 @@ export function createCore() {
     toInbox(n, { from, text, route });
     if (isUp(n)) return;
     const r = await sh(bin("pio"), ["up", n]);
-    if (!r.ok) throw new Error(r.text.slice(-300));
+    if (!r.ok) throw new Error(redact(r.text).slice(-300));
   }
 
   // ---------- questions ----------
@@ -375,7 +375,10 @@ export function createCore() {
     );
   }
   async function dispatch(p, o) {
+    const original = JSON.stringify(o);
     o.text = redact(o.text);
+    if (o.options) o.options = Array.isArray(o.options) ? o.options.map(redact) : redact(o.options);
+    if (JSON.stringify(o) !== original) writeJson(p, o);
     try {
       if (o.files) o.files = o.files.map(sendable);
     } catch (e) {

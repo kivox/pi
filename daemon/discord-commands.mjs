@@ -1,4 +1,6 @@
 import { MessageFlags, SlashCommandBuilder } from "discord.js";
+import { redact } from "../lib/redact.mjs";
+import { intake } from "../lib/secrets.mjs";
 
 export function commands() {
   return Object.entries({
@@ -32,16 +34,19 @@ export async function slash(i, core, owners, via) {
   if (i.isAutocomplete()) {
     const choices =
       word === "approve"
-        ? approvals().map((q) => ({ name: `${q.id} ${q.question}`.slice(0, 100), value: q.id }))
+        ? approvals().map((q) => ({ name: `${q.id} ${redact(q.question)}`.slice(0, 100), value: q.id }))
         : core.names().map((name) => ({ name, value: name }));
     return i.respond(choices.filter((c) => c.name.toLowerCase().includes(i.options.getFocused().toLowerCase())).slice(0, 25));
   }
   await i.deferReply({ flags: MessageFlags.Ephemeral });
-  const name = i.options.getString("name") ?? "";
+  const secrets = intake(via);
+  const name = secrets.clean(i.options.getString("name"));
+  const question = word === "ask" ? secrets.clean(i.options.getString("question")) : "";
+  const id = word === "approve" ? secrets.clean(i.options.getString("id")) : "";
+  if (secrets.notice()) await i.editReply(secrets.notice());
   let result;
   if (word === "approve") {
-    const id = i.options.getString("id"),
-      qs = approvals();
+    const qs = approvals();
     result = id
       ? qs.some((q) => q.id === id)
         ? await core.answer(id, { index: 0 }, via)
@@ -50,11 +55,12 @@ export async function slash(i, core, owners, via) {
   } else if (word === "ask") {
     if (!core.names().includes(name)) result = "Unknown orchestrator";
     else {
-      await core.deliver(name, "owner", `[The owner, on Discord]\n${i.options.getString("question")}`, { via, id: i.id });
+      await core.deliver(name, "owner", `[The owner, on Discord]\n${question}`, { via, id: i.id });
       result = `Sent to ${name}. Watch its project channel for the reply.`;
     }
   } else result = await core.command(word, name);
-  const parts = core.chunks(result || "No output", 1900);
+  if (secrets.notice()) return;
+  const parts = core.chunks(redact(result || "No output"), 1900);
   await i.editReply(parts[0]);
   for (const content of parts.slice(1)) await i.followUp({ content, flags: MessageFlags.Ephemeral });
 }

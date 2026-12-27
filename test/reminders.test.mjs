@@ -347,7 +347,7 @@ test("Discord answers the commands itself, and a due one pings in the alerts roo
     content: "remind in 2h call the bank",
     reply: async (text) => replies.push(text),
   });
-  assert.match(replies[0], /^Reminder 1 set for .*: call the bank$/);
+  assert.match(replies[0].content, /^Reminder 1 set for .*: call the bank$/);
 
   clock(t, Date.now() + 2 * HOUR);
   posted.length = 0;
