@@ -37,7 +37,7 @@ test("round endings", () => {
 test("secrets never reach a chat", () => {
   const t = redact(`token ghp_${"a".repeat(36)} url postgres://u:hunter2@db/x bot 1234567890:${"A".repeat(35)}`);
   assert.ok(!/ghp_|hunter2|AAAA/.test(t), t);
-  assert.match(t, /postgres:\/\/u:\[hidden\]@db/);
+  assert.equal(t, "token [hidden] url [hidden] bot [hidden]");
 });
 
 test("long text is split at line ends and nothing is lost", () => {

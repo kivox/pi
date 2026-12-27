@@ -3,7 +3,9 @@
 
 import { basename } from "node:path";
 import { attachment } from "../../lib/home.mjs";
+import { redact } from "../../lib/redact.mjs";
 import { asReminder } from "../../lib/reminders.mjs";
+import { intake } from "../../lib/secrets.mjs";
 
 export function create(core, o) {
   const token = core.secret(o.token_file);
@@ -41,7 +43,7 @@ export function create(core, o) {
     }
   }
   async function send(agent, text, extra = {}, progress = {}) {
-    const parts = core.chunks(`${agent ? `[${agent}] ` : ""}${text}`, 4000);
+    const parts = core.chunks(redact(`${agent ? `[${agent}] ` : ""}${text}`), 4000);
     let m;
     for (const [i, t] of parts.entries()) {
       if (i < progress.parts) continue;
@@ -67,22 +69,32 @@ export function create(core, o) {
     if (!j.ok) throw failure("upload", j);
     core.remember(NAME, j.result.message_id, agent);
   }
-  async function download(id, name) {
+  async function download(id, name, secrets) {
     const f = await call("getFile", { file_id: id });
     const r = await fetch(`https://api.telegram.org/file/bot${token}/${f.file_path}`, { signal: AbortSignal.timeout(60_000) }).catch(() => null);
     if (!r?.ok) throw new Error("download failed");
-    return core.save(name || basename(f.file_path), Buffer.from(await r.arrayBuffer()));
+    return core.save(secrets.clean(name || basename(f.file_path)), secrets.file(Buffer.from(await r.arrayBuffer())));
   }
 
   async function onMessage(m) {
     if (m.chat.type !== "private" || !owners.has(String(m.from?.id))) return core.log("telegram: ignored a message from someone else");
-    let text = m.text ?? m.caption ?? "";
-    if (m.voice) {
-      text = await core.hear(await download(m.voice.file_id, "voice.ogg"));
-      await send("", `Heard: ${text}`);
+    const secrets = intake(NAME);
+    let text = secrets.clean(m.text ?? m.caption);
+    let heard;
+    try {
+      if (m.voice) {
+        heard = secrets.clean(await core.hear(await download(m.voice.file_id, "voice.ogg", secrets)));
+        text += `\n${heard}`;
+      }
+      const file = m.document ?? m.photo?.at(-1) ?? m.video ?? m.audio;
+      if (file) text += `\n[attached file: ${await download(file.file_id, m.document?.file_name, secrets)}]`;
+    } finally {
+      await secrets.finish(
+        () => call("deleteMessage", { chat_id: m.chat.id, message_id: m.message_id }),
+        (line) => send("", line, { disable_notification: true }),
+      );
     }
-    const file = m.document ?? m.photo?.at(-1) ?? m.video ?? m.audio;
-    if (file) text += `\n[attached file: ${await download(file.file_id, m.document?.file_name)}]`;
+    if (heard && !secrets.notice()) await send("", `Heard: ${heard}`);
     text = text.trim();
     if (!text) return send("", "I can read text, photos, files and voice notes.");
     const from = core.origin(NAME, m.reply_to_message?.message_id);
@@ -107,7 +119,9 @@ export function create(core, o) {
       const r = m.reply_to_message;
       const who = r.from?.username ?? r.from?.first_name ?? "?";
       const at = new Date((r.date ?? 0) * 1000).toISOString().slice(11, 16) + "Z";
-      reply = ` (reply to ${who} at ${at}: "${(r.text ?? r.caption ?? "").replace(/\s+/g, " ").slice(0, 160)}")`;
+      reply = ` (reply to ${who} at ${at}: "${redact(r.text ?? r.caption)
+        .replace(/\s+/g, " ")
+        .slice(0, 160)}")`;
     }
     let header = `[The owner, on Telegram, talking to ${to}${reply}, at ${when}]`;
     if (!reply && text.length < 25) {
@@ -116,21 +130,22 @@ export function create(core, o) {
         .open()
         .filter((q) => !to || q.agent === to)
         .slice(-5)
-        .map((q) => `${q.id}: ${String(q.question).replace(/\s+/g, " ").slice(0, 120)}`);
+        .map((q) => `${q.id}: ${redact(q.question).replace(/\s+/g, " ").slice(0, 120)}`);
       header += open.length
         ? `\nNo reply target. Open questions:\n${open.join("\n")}\nDo not guess which one it answers; ask with option buttons.`
         : "\nNo reply target and no open questions.";
     }
-    await core.deliver(to, "owner", `${header}\n${text}`, { via: NAME, id: m.message_id });
+    await core.deliver(to, "owner", `${redact(header)}\n${text}`, { via: NAME, id: m.message_id });
   }
   async function onButton(q) {
     if (!owners.has(String(q.from.id))) return;
     const m = /^q:([a-z0-9]+):(\d+)$/.exec(q.data ?? "");
     const said = m ? await core.answer(m[1], { index: Number(m[2]) }, NAME) : "Unknown button";
-    await call("answerCallbackQuery", { callback_query_id: q.id, text: said.slice(0, 190) });
+    await call("answerCallbackQuery", { callback_query_id: q.id, text: redact(said).slice(0, 190) });
   }
 
   return {
+    onMessage,
     name: NAME,
     quiet: o.quiet ?? true,
     async say(agent, text, { replyTo, files = [], progress = {} } = {}) {
@@ -140,7 +155,7 @@ export function create(core, o) {
       if (!caption) await send(agent, text, replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}, sent);
       for (const [i, p] of files.entries()) {
         if (i < sent.files) continue;
-        await upload(agent, p, i === 0 ? caption : "");
+        await upload(agent, p, i === 0 ? redact(caption) : "");
         sent.files = i + 1;
       }
     },
@@ -148,10 +163,16 @@ export function create(core, o) {
       send(
         "",
         `[${q.agent}] ${q.approve ? "needs your approval" : "asks"}:\n${q.question}${q.options.length ? "" : "\n\nReply to this message to answer."}`,
-        q.options.length ? { reply_markup: { inline_keyboard: q.options.map((x, i) => [{ text: x.slice(0, 60), callback_data: `q:${q.id}:${i}` }]) } } : {},
+        q.options.length
+          ? { reply_markup: { inline_keyboard: q.options.map((x, i) => [{ text: redact(x).slice(0, 60), callback_data: `q:${q.id}:${i}` }]) } }
+          : {},
       ),
     settle: (q, ref, said) =>
-      call("editMessageText", { chat_id: chatId, message_id: ref, text: `${`[${q.agent}] ${q.question}`.slice(0, 3800)}\n\nYour answer: ${said}` }),
+      call("editMessageText", {
+        chat_id: chatId,
+        message_id: ref,
+        text: `${`[${q.agent}] ${redact(q.question)}`.slice(0, 3800)}\n\nYour answer: ${redact(said)}`,
+      }),
     async start() {
       const menu = [...core.commands(), { name: "help", about: "How this works" }, ...core.names().map((n) => ({ name: n, about: `Message ${n}` }))];
       await call("setMyCommands", {
@@ -176,9 +197,9 @@ export function create(core, o) {
           try {
             if (u.callback_query) await onButton(u.callback_query);
             else if (u.message) await onMessage(u.message);
-          } catch (e) {
-            core.log("telegram message", e.message);
-            await send("", `That did not work: ${e.message}`).catch(() => {});
+          } catch {
+            core.log("telegram message failed");
+            await send("", "That did not work. Check the message and delete any secrets.").catch(() => {});
           }
         }
       }

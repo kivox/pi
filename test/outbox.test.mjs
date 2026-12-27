@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -137,4 +137,25 @@ test("a slow upload does not hold up a later poll for another agent", async () =
   await drain();
   slow.resolve();
   assert.deepEqual(seen, ["a", "b"]);
+});
+
+test("outbox and logs hide credentials before persistence or delivery", async (t) => {
+  const value = `cfut_${"demo9".repeat(6)}`;
+  const { log } = await import("../daemon/core.mjs");
+  const lines = [];
+  t.mock.method(console, "log", (...parts) => lines.push(parts.join(" ")));
+  log("error", value);
+  assert.deepEqual(lines, ["error [hidden]"]);
+  mkdirSync(dir, { recursive: true });
+  const before = new Set(readdirSync(dir));
+  for (const options of [[value], value]) {
+    toOutbox({ kind: "ask", agent: "a", text: value, options });
+  }
+  const added = readdirSync(dir).filter((name) => !before.has(name));
+  assert.equal(added.length, 2);
+  for (const name of added) {
+    const payload = readFileSync(join(dir, name), "utf8");
+    assert.ok(!payload.includes(value));
+    assert.equal(JSON.parse(payload).text, "[hidden]");
+  }
 });

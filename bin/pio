@@ -43,6 +43,7 @@ start() { # NAME: starts it in a herdr tab and waits until it can be messaged
   echo "pio: $n did not come online in 40 s; look at the '$WS' workspace in herdr" >&2; return 1
 }
 case "${1:-hq}" in
+  secrets) index="${ORCH_SECRETS:-$HOME/.local/share/orchestra/secrets}/index.jsonl"; if [ -f "$index" ]; then cat "$index"; fi;;
   run) shift; launch "$@";;
   remind|reminders|forget) exec "${PIO%/*}/remind" "$@";;
   new) shift; n=${1:?name}; known "$n"; launch "$n" --name "$n";;
