@@ -234,31 +234,32 @@ export default function (pi: ExtensionAPI) {
     // Card #301: repeated failed rounds must not leave an orchestrator silently dead. Once a streak
     // of consecutive failed WORK rounds crosses the threshold, tell hq that this session needs a fresh
     // start from STATE.md (the daemon's liveness loop restarts it; STATE.md carries what matters).
-    // Only count real rounds (loop) — an owner message or a tool-error turn is not a failed round, and
-    // must not advance the streak (review: codex4).
-    if (failed && loop) {
-      failStreak++;
-      if (failStreak >= FAIL_ALERT_AFTER && !failAlerted) {
-        try {
-          toInbox("hq", {
-            from: name,
-            text: `${name}: ${failStreak} consecutive failed rounds (last: ${last}). The session is stuck. Needs a fresh session from STATE.md.`,
-          });
-          // Only mark as delivered once the write succeeded; otherwise a transient failure suppresses
-          // every later alert until a successful turn (review: codex4).
-          failAlerted = true;
-          // Also drop a fresh-session marker for the daemon: it restarts this orchestrator with a
-          // brand-new session (pio new), which reloads STATE.md instead of resuming the stuck one.
-          // Marker is emptied first so a crash before the write leaves no stale request; written after
-          // the hq alert so the daemon only acts once hq has been told (review: codex4, High).
-          const d = FRESH_DIR();
-          fs.mkdirSync(d, { recursive: true });
-          fs.writeFileSync(join(d, `${name}.json`), JSON.stringify({ at: Date.now(), due: failStreak, last }));
-        } catch {}
+    // Only WORK-round outcomes affect the streak: an owner message or tool-error turn neither advances
+    // nor resets it (review: codex4).
+    if (loop) {
+      if (failed) {
+        failStreak++;
+        if (failStreak >= FAIL_ALERT_AFTER && !failAlerted) {
+          try {
+            toInbox("hq", {
+              from: name,
+              text: `${name}: ${failStreak} consecutive failed rounds (last: ${last}). The session is stuck. Needs a fresh session from STATE.md.`,
+            });
+            // Only mark as delivered once the write succeeded; otherwise a transient failure suppresses
+            // every later alert until a successful turn (review: codex4).
+            failAlerted = true;
+            // Also drop a fresh-session marker for the daemon: it restarts this orchestrator with a
+            // brand-new session (pio new), which reloads STATE.md instead of resuming the stuck one.
+            // Written only after the hq alert so the daemon acts once hq has been told (High).
+            const d = FRESH_DIR();
+            fs.mkdirSync(d, { recursive: true });
+            writeJson(join(d, `${name}.json`), { at: Date.now(), due: failStreak, last });
+          } catch {}
+        }
+      } else {
+        failStreak = 0;
+        failAlerted = false;
       }
-    } else {
-      failStreak = 0;
-      failAlerted = false;
     }
     // Compaction is measured against the physical model's window (1M here), so the auto/* virtual
     // limit never applies and background sessions grew past 400k tokens (card #191: 270 USD/day).
