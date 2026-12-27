@@ -143,7 +143,7 @@ async function killTree(p) {
 }
 // Read mode is enforced by the kernel, not by each agent's settings: the whole disk is read-only except the folders the CLIs
 // keep their own state in, and SSH keys and stored secrets are hidden.
-const RW = [".cache", ".local/state", ".local/share/opencode", ".local/share/pnpm", ".local/share/goose", ".config/opencode", ".config/goose", ".codex", ".codex-1", ".codex-2", ".codex-3", ".codex-4", ".claude", ".claude.json", ".claude-account-0", ".claude-account-1", ".claude-account-2", ".claude-account-3", ".agy-accounts", ".gemini", ".commandcode", ".command-code", ".dsh", ".pi", ".grok", ".opencode", ".npm", ".kiro", ".vibe", ".vibe-accounts", ".zcode", ".local/share/kiro-cli"];
+const RW = [".cache", ".local/state", ".local/share/opencode", ".local/share/pnpm", ".local/share/goose", ".config/opencode", ".config/goose", ".codex", ".codex-1", ".codex-2", ".codex-3", ".codex-4", ".claude", ".claude.json", ".claude-account-0", ".claude-account-1", ".claude-account-2", ".claude-account-3", ".agy-accounts", ".gemini", ".commandcode", ".command-code", ".dsh", ".pi", ".grok", ".opencode", ".npm", ".kiro", ".vibe", ".vibe-accounts", ".zcode", ".omo", ".local/share/kiro-cli"];
 const HIDE = [".ssh", ".gnupg", ".aws", "ops/secrets"];
 const TMP = process.env.TMPDIR?.startsWith(H) ? process.env.TMPDIR : join(H, ".cache/orchestra/tmp");
 fs.mkdirSync(TMP, { recursive: true, mode: 0o700 });
