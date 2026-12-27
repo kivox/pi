@@ -6,7 +6,7 @@ description: How to run and extend this orchestra - orchestrators, board, owner 
 
 # Orchestra
 
-Code is in the package; everything personal is in `ORCHESTRA_HOME` (default `~/orchestra`). State is in `~/.local/state/orchestra`. `orchestra doctor` says what is missing.
+Code is in the package; everything personal is in `ORCHESTRA_HOME` (default `~/orchestra`). State is in `~/.local/state/orchestra`. `orchestra doctor` says what is missing. Open one skill whose description matches the task. Pi skips a skill whose frontmatter is missing `name` or a quoted `description`.
 
 | To add                                   | Do                                                                                                                                                                                     |
 | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

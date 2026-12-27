@@ -23,6 +23,14 @@ bin/orchestra doctor
 Everything personal (projects, accounts, mandates, routes) lives in `ORCHESTRA_HOME` (default `~/orchestra`); state lives in
 `ORCH_STATE` (default `~/.local/state/orchestra`). The package holds code only.
 
+## Skills
+
+The package ships the `orchestra` skill. Put further skills in `ORCHESTRA_HOME` or list their paths in pi settings. Pi loads a skill only when its frontmatter has `name` and a quoted `description`. Open the one skill that matches the task.
+
+## Optional packages
+
+`orchestra doctor` checks `pi-subagents`, `pi-intercom`, and every `npm:` package named in pi settings. Other packages are a local choice. A session started before an install does not load the new package until that session starts again.
+
 ## Check
 
 ```sh

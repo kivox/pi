@@ -84,7 +84,17 @@ if (cmd === "init") {
   for (const f of ["routes.json", "seats.json"]) check(fs.existsSync(join(HOME, f)), f, `copy it from ${join(PACKAGE, "examples/orchestra", f)}`);
   for (const c of config().channels)
     for (const [k, v] of Object.entries(c)) if (k.endsWith("_file")) check(fs.existsSync(expand(v)), `${c.type} ${k}`, `${v} is missing`);
-  for (const p of ["pi-subagents", "pi-intercom"]) check(fs.existsSync(join(AGENT, "npm/node_modules", p)), p, `pi install npm:${p}`);
+  const required = new Set(["pi-subagents", "pi-intercom"]);
+  try {
+    const settings = JSON.parse(fs.readFileSync(join(AGENT, "settings.json"), "utf8"));
+    for (const spec of settings.packages ?? []) {
+      if (typeof spec !== "string" || !spec.startsWith("npm:")) continue;
+      const raw = spec.slice(4);
+      const name = raw.startsWith("@") ? raw.replace(/@[^/]+$/, "") : raw.replace(/@[^@]+$/, "");
+      if (name) required.add(name);
+    }
+  } catch {}
+  for (const p of required) check(fs.existsSync(join(AGENT, "npm/node_modules", p)), p, `pi install npm:${p}`);
   console.log(rows.join("\n"));
   process.exitCode = rows.some((r) => r.startsWith("FIX")) ? 1 : 0;
 } else {
