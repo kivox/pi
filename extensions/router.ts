@@ -97,41 +97,6 @@ function spread(chain: string[], k = 0, id: string) {
   return [...chain.slice(i, n), ...chain.slice(0, i), ...chain.slice(n)];
 }
 
-// Shared in-flight request count per provider (per exact key for acumen/*, whose models sit on
-// different upstreams): pick() prefers the less busy provider so a concurrency cap ("3 of 3 running")
-// is not hit at all (#120). Slots expire; a crashed session cannot hold one forever.
-const INF = join(COOL, "inflight.json");
-const SLOT_MS = 900_000;
-function busyOf(key: string): number {
-  const k = key.startsWith("acumen/") ? key : split(key)[0];
-  const t = Date.now();
-  try {
-    return (((JSON.parse(fs.readFileSync(INF, "utf8")) as Record<string, number[]>)[k] ?? []).filter((s) => t - s < SLOT_MS) as number[]).length;
-  } catch {
-    return 0;
-  }
-}
-function bump(key: string, up: boolean) {
-  const k = key.startsWith("acumen/") ? key : split(key)[0];
-  let all: Record<string, number[]>;
-  try {
-    all = JSON.parse(fs.readFileSync(INF, "utf8"));
-  } catch {
-    all = {};
-  }
-  const list = (all[k] ??= []).filter((s) => Date.now() - s < SLOT_MS) as number[];
-  if (up) list.push(Date.now());
-  else list.shift();
-  if (list.length) all[k] = list;
-  else delete all[k];
-  try {
-    fs.mkdirSync(COOL, { recursive: true, mode: 0o700 });
-    const t = `${INF}.${process.pid}.${n++}.tmp`;
-    fs.writeFileSync(t, JSON.stringify(all), { mode: 0o600 });
-    fs.renameSync(t, INF);
-  } catch {}
-}
-
 async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: ExtensionContext) {
   const failed = request.failed && `${request.failed.model.provider}/${request.failed.model.id}`;
   const need = needOf(request.messages);
@@ -161,8 +126,7 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
     }
     return next;
   }
-  // Least busy provider first (chain order on ties): a concurrency cap is per upstream account.
-  const best = healthy.reduce((a, b) => (busyOf(b.key) < busyOf(a.key) ? b : a));
+  const best = healthy[0];
   const prev = request.previous && `${request.previous.model.provider}/${request.previous.model.id}`;
   const sticky = healthy.find((c) => c.key === (request.state?.key ?? prev));
   // Stay on the model that has the prompt cache — but never forever: at a new user turn a clearly stronger
@@ -203,7 +167,6 @@ export default function (pi: ExtensionAPI) {
           request,
           ctx,
         );
-        bump(c.key, true); // one request to this provider starts now
         const same = request.state?.key === c.key;
         return {
           model: c.model!,
@@ -215,10 +178,6 @@ export default function (pi: ExtensionAPI) {
   }
   // Record failures for everyone, and let Pi retry quota errors it would treat as final: the retry goes to the next model.
   let last400: { key: string; fingerprint: string } | undefined;
-  pi.on("message_end", (event) => {
-    const m = event.message;
-    if (m.role === "assistant" && m.stopReason && m.stopReason !== "pending") bump(`${m.provider}/${m.model}`, false);
-  });
   pi.on("message_end", (event, ctx) => {
     const m = event.message;
     if (

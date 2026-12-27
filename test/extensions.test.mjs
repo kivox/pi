@@ -112,30 +112,6 @@ test("a concurrency cap is a 15 second wait, not an hour", async () => {
   assert.ok(left > 0 && left <= 20, `parks for ~15s, got ${left}s`);
 });
 
-test("the least busy provider is picked and slots free up when requests end", async () => {
-  const pi = fakePi();
-  (await load("router"))(pi);
-  const signedIn = new Set(["a/one", "c/free"]);
-  const ctx = {
-    model: { provider: "auto", id: "smart" },
-    modelRegistry: { find: (provider, id) => ({ provider, id, contextWindow: 200000 }), hasConfiguredAuth: (m) => signedIn.has(`${m.provider}/${m.id}`) },
-    sessionManager: { getSessionId: () => "s1" },
-  };
-  // Provider "a" already runs three requests (its cap, per the hyper error text); "c" is idle.
-  mkdirSync(join(home, "state/cool"), { recursive: true });
-  writeFileSync(join(home, "state/cool/inflight.json"), JSON.stringify({ a: [Date.now(), Date.now(), Date.now()] }));
-  const route = async (o = {}) => (await pi.models.smart.route({ messages: [], reason: "user", ...o }, ctx)).model.id;
-  assert.equal(await route(), "free"); // not the chain-first "a/one": it is busy
-  // The request to c/free took a slot; when its message ends, the slot frees.
-  const inf = JSON.parse(readFileSync(join(home, "state/cool/inflight.json"), "utf8"));
-  assert.equal(inf.c.length, 1);
-  await pi.emit("message_end", { message: { role: "assistant", stopReason: "stop", provider: "c", model: "free" } }, ctx);
-  assert.equal(JSON.parse(readFileSync(join(home, "state/cool/inflight.json"), "utf8")).c, undefined);
-  // A stale slot (crashed session) does not count after 15 minutes.
-  writeFileSync(join(home, "state/cool/inflight.json"), JSON.stringify({ a: [Date.now() - 901_000] }));
-  assert.equal(await route(), "one");
-});
-
 test("a spent plan is parked until its seat resets, not for an hour", async () => {
   const pi = fakePi();
   (await load("router"))(pi);
