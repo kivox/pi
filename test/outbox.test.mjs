@@ -65,16 +65,17 @@ test("route retries back off without replaying previous replies or blocking othe
     },
   });
   const turn = (agent, ...ids) => ({ kind: "turn", agent, text: "test", routes: ids.map((id) => ({ via: "fake", id })) });
-  // Several routes to the SAME channel coalesce to one reply (card #183); a different agent is not a duplicate.
+  // Several routes to the SAME channel coalesce to one reply, to the NEWEST message (card #183);
+  // a different agent is not a duplicate.
   toOutbox(turn("a", 1, 2));
   toOutbox(turn("b", 3));
   await drain();
   await drain();
-  assert.deepEqual(calls.sort(), [1, 3]);
+  assert.deepEqual(calls.sort(), [2, 3]); // 2 is the newest in that channel, not the first
   const now = Date.now();
   t.mock.method(Date, "now", () => now + 60000);
   await drain();
-  assert.deepEqual(calls, [1, 3]);
+  assert.deepEqual(calls, [2, 3]);
 });
 const { create } = await import("../daemon/channels/telegram.mjs");
 function telegram() {

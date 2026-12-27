@@ -282,14 +282,18 @@ export function createCore() {
     // every owner message added a route). Dedupe identical text per channel within 60 s.
     const byChannel = new Map();
     for (const r of (o.routes ?? []).slice(o.delivered ?? 0)) {
-      if (r?.via && !byChannel.has(r.via)) byChannel.set(r.via, r);
+      // Last wins: routes are appended in arrival order, so the final one is the newest owner message.
+      if (r?.via) byChannel.set(r.via, r);
       o.delivered = (o.delivered ?? 0) + 1;
     }
+    // Prune the dedupe map so it does not grow for the daemon's life.
+    const cutoff = Date.now() - 60_000;
+    for (const [k, at] of recentSaid) if (at <= cutoff) recentSaid.delete(k);
     for (const r of byChannel.values()) {
       const c = channels.find((x) => x.name === r.via);
       if (!c) continue;
       const key = `${r.via}:${o.agent}:${round.text}`;
-      const sent = (recentSaid.get(key) ?? 0) > Date.now() - 60_000;
+      const sent = (recentSaid.get(key) ?? 0) > cutoff;
       if (sent) continue;
       recentSaid.set(key, Date.now());
       await c.say(o.agent, round.text, { replyTo: r.id });
