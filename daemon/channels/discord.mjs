@@ -83,9 +83,13 @@ export function create(core, o, deps = {}) {
       return;
     }
     // Plain card: keep the question, replace only our own marked block.
+    // Our block is always appended last and begins with MARK + "Your answer:". On the first
+    // edit there is no block yet, so cut < 0 and the whole question is kept. Matching the full
+    // block start (not bare MARK) means a U+2063 that happens to live inside the question is
+    // never mistaken for our block and does not truncate the question (codex4).
     const text = redact(m.content);
-    const cut = text.indexOf(MARK);
-    const base = (cut < 0 ? text : text.slice(0, cut)).replaceAll(MARK, "").trimEnd();
+    const cut = text.lastIndexOf(`${MARK}**Your answer:**`);
+    const base = cut < 0 ? text : text.slice(0, cut);
     const block = `${MARK}${answer}${got ? `\n**${redact(q.agent)} received it**` : ""}`;
     await m.edit({ content: `${preview(base, 1996 - block.length)}\n\n${block}`, components: [], allowedMentions: { parse: [] } });
   }

@@ -476,11 +476,13 @@ test("a settle that starts before the receipt cannot overwrite it, a missing car
   room.reject = true;
   const q = { id: "pl2", agent: "app", question: "Deploy?\n**Your answer:** is shown below", options: ["Yes", "No"] };
   const ref = await channel.ask(q);
-  // Slow the first edit so the receipt overlaps it.
+  // Slow the first edit so the receipt overlaps it; serial() must keep them ordered.
   const card = messages.get(ref);
   const edit = card.edit.bind(card);
   let first = true;
+  const started = [];
   card.edit = async (next) => {
+    started.push(next.content);
     if (first) {
       first = false;
       await new Promise((r) => setTimeout(r, 30));
@@ -490,9 +492,62 @@ test("a settle that starts before the receipt cannot overwrite it, a missing car
   const settled = channel.settle(q, ref, "Yes");
   const got = channel.onReceived(q, ref, "Yes");
   await Promise.all([settled, got]);
+  // serial() runs settle then onReceived one at a time: both edits are complete cards (question + answer),
+  // never interleaved partials, and the last edit is the receipt state: settle cannot overwrite "received".
+  assert.equal(started.length, 2);
+  for (const s of started) {
+    assert.match(s, /Deploy\?\n\*\*Your answer:\*\* is shown below/); // the question survives intact in every edit
+    assert.match(s, /Your answer:\*\* Yes/); // the answer is present in every edit
+  }
+  assert.match(started[1], /app received it/);
   const last = edits.at(-1).content;
   assert.match(last, /app received it/);
-  assert.match(last, /Deploy\?\n\*\*Your answer:\*\* is shown below/); // the question survives intact
   await assert.rejects(channel.onReceived(q, "nope", "Yes"), /not found/);
   await assert.rejects(channel.settle(q, "nope", "Yes"), /not found/);
+});
+
+test("a question containing U+2063 is not truncated by the answer block", async () => {
+  const { channel, edits, room } = fakeDiscord();
+  room.reject = true; // plain-card path: show() edits m.content, where bare MARK could cut the question
+  const q = { id: "pl3", agent: "app", question: "Deploy?\u2063Is it safe?", options: ["Yes", "No"] };
+  const ref = await channel.ask(q);
+  await channel.settle(q, ref, "Yes");
+  const last = edits.at(-1).content;
+  // Both question fragments survive intact, separated by the literal U+2063 (bare U+2063 did not truncate it).
+  assert.match(last, /Deploy\?\u2063Is it safe\?/);
+  // The answer block separator is the marker + answer heading, not bare U+2063.
+  const cut = last.indexOf("\u2063**Your answer:**");
+  assert.ok(cut > 0);
+  // The full question precedes the block intact.
+  assert.ok(last.slice(0, cut).includes("Deploy?\u2063Is it safe?"));
+});
+
+test("a click whose answer throws shows the redacted error to the owner, ephemerally", async () => {
+  const handlers2 = {}, answers2 = [];
+  const client2 = { on: (n, cb) => { handlers2[n] = cb; }, once() {} };
+  let nextId2 = 0;
+  const room2 = { id: "results", isThread: () => false, sendTyping: async () => {}, messages: { async fetch() { throw Object.assign(new Error("deleted"), { code: 10008 }); } }, async send(d) { nextId2++; return { id: String(nextId2), flags: { has: () => false } }; } };
+  const core2 = { log() {}, remember() {}, answer: () => { throw new Error("sk-live_51abcdef0123456789"); }, origin: () => "app", names: () => ["app"], deliver: () => {} };
+  const channel2 = create(core2, { guild: "g", owners: ["owner"] }, { client: client2, rooms: { "COMMAND/results": room2, "COMMAND/approvals": room2 }, state: {}, save: () => {} });
+  const q = { id: "abc", agent: "app", question: "Approve?", options: ["Yes", "No"] };
+  await channel2.ask(q);
+  let last;
+  const click = {
+    guildId: "g",
+    user: { id: "owner" },
+    isButton: () => true,
+    customId: "q:abc:0",
+    deferUpdate: () => {},
+    followUp: async (x) => { last = x; },
+    reply: async (x) => { last = x; },
+    isAutocomplete: () => false,
+    isChatInputCommand: () => false,
+    isStringSelectMenu: () => false,
+  };
+  await handlers2.interactionCreate(click);
+  assert.deepEqual(answers2, []);
+  assert.ok(typeof last === "object" && last.content && last.content.includes("That failed: [hidden]."), JSON.stringify(last));
+  assert.ok(last.flags & MessageFlags.Ephemeral);
+  // the secret is redacted, never echoed verbatim
+  assert.ok(!last.content.includes("sk-live"));
 });

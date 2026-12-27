@@ -198,7 +198,7 @@ export function createCore() {
     // Only the orchestrator the question was put to can confirm it, and only once.
     if (!q?.answer || q.agent !== agent || q.received) return;
     const targets = channels.filter((c) => q.refs?.[c.name] && c.onReceived);
-    if (!targets.length) return;
+    if (!targets.length) throw new Error(`no channel to show receipt for ${id}`);
     // Mark only after at least one channel showed the receipt; when none landed, fail so
     // the outbox retries (a swallowed error suppressed the retry for good).
     const results = await Promise.allSettled(targets.map((c) => c.onReceived(q, q.refs[c.name], q.answer)));
