@@ -156,11 +156,15 @@ export default function (pi: ExtensionAPI) {
     }
   });
   pi.on("agent_end", (e) => {
-    const m = [...e.messages].reverse().find((x) => x.role === "assistant") as { content?: Text[]; stopReason?: string; errorMessage?: string } | undefined;
+    const m = [...e.messages].reverse().find((x) => x.role === "assistant") as
+      | { content?: Text[]; stopReason?: string; errorMessage?: string; provider?: string; model?: string }
+      | undefined;
     if (!m) return;
     failed = m.stopReason === "error" || m.stopReason === "aborted";
+    // Name the model and provider: a bare "Stopped" post cannot be attributed to a route (card #172).
+    const who = m.provider || m.model ? ` [${m.provider ?? "?"}/${m.model ?? "?"}]` : "";
     last = failed
-      ? `Stopped: ${m.errorMessage ?? m.stopReason}`
+      ? `Stopped${who}: ${m.errorMessage ?? m.stopReason}`
       : (m.content ?? [])
           .filter((c) => c.type === "text")
           .map((c) => c.text)

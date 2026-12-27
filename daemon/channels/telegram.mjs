@@ -97,7 +97,23 @@ export function create(core, o) {
       } else if (text[0] === "/") return send("", await core.command(word, c[2]));
     }
     await call("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
-    await core.deliver(to, "owner", `[The owner, on Telegram]\n${text}`, { via: NAME, id: m.message_id });
+    // The owner needs the orchestrator to know WHERE it was addressed and to WHAT (card #179).
+    const when = new Date((m.date ?? 0) * 1000).toISOString().slice(0, 16).replace("T", " ") + "Z";
+    let reply = "";
+    if (m.reply_to_message) {
+      const r = m.reply_to_message;
+      const who = r.from?.username ?? r.from?.first_name ?? "?";
+      const at = new Date((r.date ?? 0) * 1000).toISOString().slice(11, 16) + "Z";
+      reply = ` (reply to ${who} at ${at}: "${(r.text ?? r.caption ?? "").replace(/\s+/g, " ").slice(0, 160)}")`;
+    }
+    let header = `[The owner, on Telegram, talking to ${to}${reply}, at ${when}]`;
+    if (!reply && text.length < 25) {
+      const open = core.open().map((q) => `${q.id}: ${String(q.question).replace(/\s+/g, " ").slice(0, 120)}`);
+      header += open.length
+        ? `\nNo reply target. Open questions:\n${open.join("\n")}\nDo not guess which one it answers; ask with option buttons.`
+        : "\nNo reply target and no open questions.";
+    }
+    await core.deliver(to, "owner", `${header}\n${text}`, { via: NAME, id: m.message_id });
   }
   async function onButton(q) {
     if (!owners.has(String(q.from.id))) return;

@@ -145,15 +145,32 @@ export function createCore() {
     const q = readJson(qfile(id));
     if (!q) return "That question no longer exists.";
     if (q.answer) return `Already answered: ${q.answer}`;
-    const said = a.text?.trim() || q.options[a.index];
-    if (!said) return "The answer is empty.";
+    // A typed answer may name an option by number or exact label, so it settles the same question — but it
+    // never stands in for the button's standing-approval line (that boundary is the owner's alone).
+    let index = a.index;
+    let typedCapped = false;
+    if (a.text?.trim()) {
+      const t = a.text.trim();
+      const n = Number(t);
+      // Owners count from 1: typing "2" means the second option (index 1).
+      index = Number.isInteger(n) && n >= 1 && q.options[n - 1] !== undefined ? n - 1 : q.options.findIndex((o) => o.toLowerCase() === t.toLowerCase());
+      if (index < 0) index = undefined;
+      if (index === 1) {
+        index = 0;
+        typedCapped = true;
+      }
+    }
+    const said = index !== undefined ? q.options[index] : a.text?.trim();
+    if (!said) return a.text ? "That is not one of the options; reply with its number or exact text." : "The answer is empty.";
     Object.assign(q, { answer: said, answered: Date.now() });
     writeJson(qfile(id), q);
     // Only this line, reached only by the owner's button, ever widens what is allowed without asking.
+    // A typed "Always allow" is capped to approve-once above, so it cannot reach this write.
     if (q.approve && a.index === 1)
       fs.appendFileSync(join(HOME, "MANDATES.md"), `- ${new Date().toISOString().slice(0, 10)} ${q.agent}: ${q.question.replace(/\s+/g, " ").slice(0, 400)}\n`);
     for (const c of channels) if (q.refs?.[c.name]) c.settle?.(q, q.refs[c.name], said).catch(() => {});
     await deliver(q.agent, "owner", `[The owner answered your question ${id}]\nQuestion: ${q.question}\nAnswer: ${said}`, { via: via ?? channels[0]?.name });
+    if (typedCapped) return `Sent to ${q.agent}: ${said} — a standing approval can only be recorded from the button, so this was treated as ${q.options[0]}.`;
     return `Sent to ${q.agent}: ${said}`;
   }
 
@@ -261,22 +278,36 @@ export function createCore() {
   }
   async function turn(o) {
     const round = o.loop ? readRound(o.text) : { text: o.text };
+    // One reply per channel, to the newest message there (card #183: one answer was posted 29 times because
+    // every owner message added a route). Dedupe identical text per channel within 60 s.
+    const byChannel = new Map();
     for (const r of (o.routes ?? []).slice(o.delivered ?? 0)) {
-      const c = channels.find((x) => x.name === r.via);
-      if (c) await c.say(o.agent, round.text, { replyTo: r.id });
+      if (r?.via && !byChannel.has(r.via)) byChannel.set(r.via, r);
       o.delivered = (o.delivered ?? 0) + 1;
+    }
+    for (const r of byChannel.values()) {
+      const c = channels.find((x) => x.name === r.via);
+      if (!c) continue;
+      const key = `${r.via}:${o.agent}:${round.text}`;
+      const sent = (recentSaid.get(key) ?? 0) > Date.now() - 60_000;
+      if (sent) continue;
+      recentSaid.set(key, Date.now());
+      await c.say(o.agent, round.text, { replyTo: r.id });
     }
     if (!o.loop) return;
     const b = (loop.by[o.agent] ??= {});
     withBoard(o.agent, (board) => board.roundResult(round.text, o.failed, b.running));
     b.fails = o.failed ? (b.fails ?? 0) + 1 : 0;
-    const minutes = o.failed ? Math.min(360, 15 * 2 ** (b.fails - 1)) : round.minutes;
+    // A stopped round retries on the next model within a minute (the router moves families); only repeated
+    // failures back off. 15/30/60/120 min of idle after every stop was a stall multiplier (card #172).
+    const minutes = o.failed ? Math.min(120, 2 ** (b.fails - 1)) : round.minutes;
     Object.assign(b, { next: Date.now() + minutes * 60_000, running: 0 });
     saveLoop();
     if (!o.routes?.length && (round.text || o.failed))
       await say(o.agent, `${round.text}\n(next round in ${minutes} min)`, { route: o.failed ? "PLATFORM/alerts" : "COMMAND/results" }).catch(() => {});
   }
   const sending = new Set();
+  const recentSaid = new Map(); // channel+text -> last sent ms, for the 60 s turn-reply dedupe (card #183)
   async function outbox() {
     const pending = new Map();
     const dir = join(STATE, "outbox");

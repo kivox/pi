@@ -119,3 +119,37 @@ test("a pipe-joined options string splits into real options, and a button click 
   const settled = JSON.parse(readFileSync(join(process.env.ORCH_STATE, "questions", `${q.id}.json`), "utf8"));
   assert.equal(settled.answer, "Mine it"); // the settled answer is the one option, not the list
 });
+
+test("a typed answer by number or exact label settles like the button, but never widens a mandate", async () => {
+  const core = createCore();
+  core.addChannel({ name: "desk", quiet: false, say: async () => {}, ask: async (q) => `m-${q.id}` });
+  core.start();
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v9?", approve: true });
+  await until(() => core.open().some((x) => x.question === "Deploy v9?"));
+  const q = core.open().find((x) => x.question === "Deploy v9?");
+  // "2" is Always allow; typed, it is capped to Approve once and MANDATES.md stays untouched (owner's rule).
+  const before = (() => {
+    try {
+      return readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8");
+    } catch {
+      return "";
+    }
+  })();
+  assert.match(await core.answer(q.id, { text: "2" }, "desk"), /standing approval can only be recorded from the button/);
+  const settled = JSON.parse(readFileSync(join(process.env.ORCH_STATE, "questions", `${q.id}.json`), "utf8"));
+  assert.equal(settled.answer, "Approve once");
+  const after = (() => {
+    try {
+      return readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8");
+    } catch {
+      return "";
+    }
+  })();
+  assert.equal(after, before);
+  // Exact label works for a plain question.
+  toOutbox({ kind: "ask", agent: "app", text: "Which colour?", options: ["red", "green", "blue"] });
+  await until(() => core.open().some((x) => x.question === "Which colour?"));
+  const q2 = core.open().find((x) => x.question === "Which colour?");
+  await core.answer(q2.id, { text: "green" }, "desk");
+  assert.equal(JSON.parse(readFileSync(join(process.env.ORCH_STATE, "questions", `${q2.id}.json`), "utf8")).answer, "green");
+});

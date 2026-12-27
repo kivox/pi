@@ -97,7 +97,26 @@ export function create(core, o) {
     m.channel.sendTyping().catch(() => {});
     replies.set(m.id, m.channel);
     if (replies.size > 500) replies.delete(replies.keys().next().value);
-    await core.deliver(n, "owner", `[The owner, on Discord]\n${text}`, { via: NAME, id: m.id });
+    // The owner needs the orchestrator to know WHERE it was addressed and to WHAT, or a bare "no" is a guess (card #179).
+    const where = Object.entries(rooms)
+      .concat(Object.entries(channels).map(([k, v]) => [`PROJECTS/${k}`, v]))
+      .find(([, ch]) => ch?.id === parent)?.[0];
+    const thread = m.channel.isThread() ? ` thread "${m.channel.name}"` : "";
+    const when = new Date(m.createdTimestamp).toISOString().slice(0, 16).replace("T", " ") + "Z";
+    let reply = "";
+    if (m.reference?.messageId) {
+      const ref = await m.channel.messages.fetch(m.reference.messageId).catch(() => null);
+      if (ref)
+        reply = ` (reply to ${ref.author?.username ?? "?"} at ${new Date(ref.createdTimestamp).toISOString().slice(11, 16)}Z: "${ref.content.replace(/\s+/g, " ").slice(0, 160)}")`;
+    }
+    let header = `[The owner, on Discord, in ${where ?? "unknown channel"}${thread}${reply}, at ${when}]`;
+    if (!reply && text.length < 25) {
+      const open = core.open().map((q) => `${q.id}: ${String(q.question).replace(/\s+/g, " ").slice(0, 120)}`);
+      header += open.length
+        ? `\nNo reply target. Open questions:\n${open.join("\n")}\nDo not guess which one it answers; ask with option buttons.`
+        : "\nNo reply target and no open questions.";
+    }
+    await core.deliver(n, "owner", `${header}\n${text}`, { via: NAME, id: m.id });
   }
 
   client.once("clientReady", () => {
@@ -114,6 +133,17 @@ export function create(core, o) {
   );
   client.on("interactionCreate", async (i) => {
     if (i.guildId !== o.guild) return;
+    // Acknowledge first: Discord gives 3 s, and this host runs at load 40 (card #183). Any work before
+    // this point risks 10062 'Unknown interaction', which silently loses the owner's click.
+    const t0 = Date.now();
+    if (i.isButton() || i.isStringSelectMenu()) {
+      try {
+        await i.deferUpdate();
+        core.log("discord ack", `${Date.now() - t0}ms`);
+      } catch (e) {
+        return core.log("discord ack failed", `${Date.now() - t0}ms ${e.code ?? e.message}`);
+      }
+    }
     if (i.isAutocomplete() || i.isChatInputCommand()) {
       try {
         return await slash(i, core, owners, NAME);
@@ -127,7 +157,6 @@ export function create(core, o) {
     const menu = i.isStringSelectMenu() && owners.has(i.user.id) && /^q:([a-z0-9]+)$/.exec(i.customId);
     if (!m && !menu) return;
     try {
-      await i.deferUpdate();
       const id = m ? m[1] : menu[1];
       const index = m ? Number(m[2]) : Number(i.values[0]);
       await core.answer(id, { index }, NAME);
