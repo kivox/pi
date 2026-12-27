@@ -505,14 +505,16 @@ export function createCore() {
         const n = f.slice(0, -5);
         const marker = readJson(join(freshDir, f), undefined);
         if (!names().includes(n) || loop.paused || loop.off[n]) continue; // leave the marker
-        const lastFresh = (loop.fresh?.[n] ?? 0);
+        const lastFresh = loop.fresh?.[n] ?? 0;
         if (now - lastFresh < 30 * 60_000) continue; // cooldown: at most one fresh restart per 30 min
+        // Stamp before the attempt so a failing start cannot retry every pass; the marker is kept on
+        // failure and removed only after a successful start, so a later pass after cooldown retries it.
+        (loop.fresh ??= {})[n] = now;
+        saveLoop();
         log("fresh", n, marker?.due ? `after ${marker.due} failed rounds` : "");
         if (isUp(n)) await sh(bin("pio"), ["down", n]).catch(() => {});
-        const started = await sh(bin("pio"), ["new", n]).catch(() => ({}));
-        if (started?.ok || started?.status === 0) {
-          (loop.fresh ??= {})[n] = now;
-          saveLoop();
+        const started = await sh(bin("pio"), ["fresh", n]).catch(() => ({}));
+        if (started?.ok) {
           fs.rmSync(join(freshDir, f), { force: true }); // only clear on success; retry next pass otherwise
           await say(n, `${n} was restarted fresh after repeated failed rounds. Its session reloaded from STATE.md.`, { route: "PLATFORM/daemon" }).catch(
             () => {},

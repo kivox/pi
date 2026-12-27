@@ -125,6 +125,8 @@ test("pio passes an orchestrator's fixed args on every start, also when it conti
   assert.equal(run("run", "free", "--name", "free"), "--name|free|");
   put(`.pi/agent/sessions/--${join(home, "orch/safe").slice(1).replaceAll("/", "-")}--/1.jsonl`, "{}");
   assert.equal(run("run", "safe"), "--tools|owner,mcp__a__*|--continue|");
+  // A fresh start passes extra pi args (--name); launch must not add --continue even with a session present.
+  assert.equal(run("run", "safe", "--name", "safe"), "--tools|owner,mcp__a__*|--name|safe|");
 
   put("secret/file", "x");
   put("orch/hid/AGENTS.md", "x");

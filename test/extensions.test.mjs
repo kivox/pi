@@ -346,6 +346,10 @@ test("request errors pass through and a lone cooling model waits interruptibly",
   // An unexplained 400 is retried on another model (a gateway may report a dead model as a 400).
   assert.match((await fail("400 parameter not supported")).message.errorMessage, /retrying on another model/);
   assert.equal(await fail("invalid input"), undefined); // a non-400 client error still passes through
+  // Pi treats finish_reason content_filter as a final error. Rewrite it so the route retries.
+  assert.match((await fail("Provider finish_reason: content_filter")).message.errorMessage, /provider returned error: c\/free filtered the request/);
+  assert.equal(JSON.parse(readFileSync(join(home, "state/cool/model__c_free.json"), "utf8")).model, "c/free");
+
   assert.equal((await pi.models.free.route({ messages: [] }, ctx)).model.id, "free");
   await fail("503 overloaded");
   const controller = new AbortController();
