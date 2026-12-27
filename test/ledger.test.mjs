@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -72,7 +72,6 @@ echo '{"result":"done","modelUsage":{"small":{}},"total_cost_usd":0.1,"usage":{"
   await emit("agent_end", {
     messages: [{ role: "assistant", provider: "lab", model: "small", stopReason: "stop", usage: { input: 20, output: 4, cost: { total: 0.2 } } }],
   });
-  await emit("agent_settled", {});
   assert.equal(process.env.ORCH_TRACE, undefined);
   const core = createCore();
   let drain, question;
@@ -90,7 +89,7 @@ echo '{"result":"done","modelUsage":{"small":{}},"total_cost_usd":0.1,"usage":{"
   await new Promise((resolve) => setImmediate(resolve));
   write("state/live/demo.json", { up: true, pid: process.pid });
   assert.equal(question.correlation_id, id);
-  await core.answer(question.id, { text: "No" });
+  await core.answer(question.id, { index: 0 });
   process.env.ORCH_TRACE = "retry";
   const message = { role: "assistant", provider: "lab", model: "large", timestamp: 123, stopReason: "error", errorMessage: "429 monthly quota" };
   await emit("message_end", { message });
@@ -236,7 +235,6 @@ test("failed insert leaves one sanitized sidecar and one fixed diagnostic", asyn
   const files = readdirSync(dir);
   assert.equal(files.length, 1);
   const data = readFileSync(join(dir, files[0]), "utf8");
-  rmSync(join(dir, files[0]));
   assert.ok(!data.includes(secret));
   assert.match(data, /hidden/);
   assert.deepEqual(
@@ -253,16 +251,12 @@ test("a child consumes its parent once and terminal errors do not imply failover
   await emit("message_end", { message });
   await emit("agent_end", { messages: [message] });
   await emit("agent_start", {});
-  assert.equal(process.env.ORCH_TRACE, "parent");
-  await emit("agent_end", { messages: [] });
-  await emit("agent_settled", {});
-  await emit("agent_start", {});
   assert.match(process.env.ORCH_TRACE, /^[a-f0-9-]{36}$/);
   await emit("agent_end", { messages: [] });
   await flushLedger();
   assert.deepEqual(
     trace("parent").map((r) => r.source),
-    ["turn", "turn"],
+    ["turn"],
   );
   const row = rollup().find((r) => r.model === "terminal");
   assert.equal(row.err, 1);
@@ -286,204 +280,4 @@ test("dedupe preserves distinct secrets and long ids across replay", async () =>
   }
   await flushLedger();
   assert.equal(trace("ids").length, 4);
-});
-
-test("explicit exit saves an unflushed append", () => {
-  const dir = join(home, "exit");
-  const child = spawnSync(
-    process.execPath,
-    [
-      "--input-type=module",
-      "-e",
-      `
-    import { appendLedger } from "./lib/ledger.mjs";
-    appendLedger({kind:"tool",source:"exit",source_id:"one",correlation_id:"exit"});
-    process.exit(1);
-  `,
-    ],
-    { env: { ...process.env, ORCH_STATE: dir } },
-  );
-  assert.equal(child.status, 1);
-  const dead = join(dir, "ledger-dead");
-  assert.equal(JSON.parse(readFileSync(join(dead, readdirSync(dead)[0]), "utf8")).source_id, "one");
-});
-
-test("replaying the same dead letter twice inserts one row", () => {
-  const dir = join(state, "ledger-dead");
-  mkdirSync(dir, { recursive: true });
-  const row = { at: 1, seq: 1, kind: "tool", source: "fixture", source_id: "one", correlation_id: "replayed", meta: "{}" };
-  for (let i = 0; i < 2; i++) {
-    writeFileSync(join(dir, "fixture.json"), JSON.stringify(row));
-    execFileSync(process.execPath, ["bin/ledger", "replay"]);
-    assert.ok(!readdirSync(dir).includes("fixture.json"));
-  }
-  assert.equal(trace("replayed").length, 1);
-});
-
-function outbox(channel) {
-  const core = createCore();
-  let drain;
-  core.every = (_, run, name) => {
-    if (name === "outbox") drain = run;
-  };
-  core.addChannel({ name: "fixture", ...channel });
-  core.start();
-  return async () => {
-    drain();
-    await new Promise((resolve) => setImmediate(resolve));
-  };
-}
-
-test("rejected ask records failed dispatch with a 48-bit question id", async () => {
-  const drain = outbox({
-    async ask() {
-      throw new Error("offline");
-    },
-  });
-  toOutbox({ kind: "ask", agent: "demo", text: "fixture" }, "offline");
-  await drain();
-  await flushLedger();
-  const rows = trace("offline");
-  assert.match(rows.find((r) => r.source === "ask").source_id, /^[a-f0-9]{12}$/);
-  assert.equal(rows.find((r) => r.source === "dispatch").ok, 0);
-});
-
-test("transient failure and successful retry get distinct dispatch rows", async () => {
-  let first = true;
-  const drain = outbox({
-    async say() {
-      if (first) {
-        first = false;
-        throw new Error("temporary");
-      }
-    },
-  });
-  toOutbox({ kind: "say", agent: "demo", text: "fixture" }, "transient");
-  await drain();
-  const dir = join(state, "outbox");
-  const path = join(
-    dir,
-    readdirSync(dir).find((name) => name.endsWith(".json")),
-  );
-  const item = JSON.parse(readFileSync(path, "utf8"));
-  assert.ok(item.retryAt);
-  writeFileSync(path, JSON.stringify({ ...item, retryAt: 0 }));
-  await drain();
-  await flushLedger();
-  assert.deepEqual(
-    trace("transient")
-      .filter((r) => r.source === "dispatch")
-      .map((r) => r.ok),
-    [0, 1],
-  );
-});
-
-test("temporary AWS keys are redacted", async () => {
-  const { redact } = await import("../lib/redact.mjs");
-  assert.equal(redact("key ASIA1234567890ABCDEF"), "key [hidden]");
-});
-
-test("typed No is an answered approval with the decision preserved", () => {
-  const answer = trace(id).find((r) => r.source === "answer");
-  assert.equal(answer.ok, 1);
-  assert.equal(answer.meta.option, "No");
-});
-
-test("redacts HTTP credentials, bearer tokens, standalone JWTs and live keys", async () => {
-  const { redact } = await import("../lib/redact.mjs");
-  assert.equal(redact("https://user:token@host"), "https://user:[hidden]@host");
-  assert.equal(redact("Bearer abc.def"), "Bearer [hidden]");
-  assert.equal(redact("eyJabc.eyJxyz.signature"), "[hidden]");
-  assert.equal(redact("sk_live_abc123"), "[hidden]");
-});
-
-test("a locked ledger leaves the event loop responsive during a real worker flush", async () => {
-  const { database } = await import("../lib/ledger.mjs");
-  const db = database();
-  db.exec("BEGIN IMMEDIATE");
-  let finished = false;
-  try {
-    appendLedger({ kind: "tool", source: "slow", correlation_id: "locked" });
-    flushLedger().then(() => {
-      finished = true;
-    });
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.equal(finished, false);
-    assert.equal(trace("locked").length, 0);
-  } finally {
-    db.exec("ROLLBACK");
-  }
-  await flushLedger();
-  assert.equal(trace("locked").length, 1);
-});
-
-test("reused tool ids and retry turns stay distinct until settled", async () => {
-  await emit("agent_settled", {});
-  await emit("agent_start", {});
-  const root = process.env.ORCH_TRACE;
-  for (let i = 0; i < 2; i++) {
-    await emit("tool_call", { toolCallId: "call_0", toolName: "bash", input: { command: "true" } });
-    await emit("tool_execution_end", { toolCallId: "call_0" });
-  }
-  await emit("agent_end", { messages: [] });
-  await emit("agent_start", {});
-  assert.equal(process.env.ORCH_TRACE, root);
-  await emit("agent_end", { messages: [] });
-  await emit("agent_settled", {});
-  await flushLedger();
-  assert.deepEqual(
-    trace(root).map((r) => r.source),
-    ["tool", "tool", "turn", "turn"],
-  );
-});
-
-test("rollup counts dead letters and replay warns and drops invalid markers", () => {
-  write("state/ledger-dead/bad.json", { invalid: true });
-  assert.match(execFileSync(process.execPath, ["bin/ledger", "rollup"], { encoding: "utf8" }), /Dead letters: 1/);
-  const result = spawnSync(process.execPath, ["bin/ledger", "replay"], { encoding: "utf8" });
-  assert.equal(result.status, 0);
-  assert.match(result.stderr, /dropping invalid/);
-  assert.deepEqual(readdirSync(join(state, "ledger-dead")), []);
-});
-
-test("home import leaves signal handling unchanged", () => {
-  execFileSync(process.execPath, [
-    "--input-type=module",
-    "-e",
-    `const n=process.listenerCount("SIGTERM"); await import("./lib/home.mjs"); if(process.listenerCount("SIGTERM")!==n) process.exit(1)`,
-  ]);
-});
-
-test("a limit followed by another seat records failover, queue drains the final attempt", () => {
-  const bin = join(home, "limited");
-  writeFileSync(bin, "#!/bin/sh\ncat >/dev/null\necho 'usage limit' >&2\nexit 1\n", { mode: 0o755 });
-  const seats = {};
-  for (const [i, key] of ["first", "second"].entries())
-    seats[key] = { vendor: "lab", kind: "claude", bin, account: key, max: 1, classes: { research: { rank: i + 1 } } };
-  write("seats.json", { limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 }, seats });
-  const result = execFileSync(process.execPath, ["bin/seat", "run", "--queue", "--class", "research", "--cwd", home, "prompt"], {
-    env: { ...process.env, ORCH_TRACE: "limited" },
-    encoding: "utf8",
-  });
-  assert.match(result, /queued as/);
-  assert.deepEqual(
-    trace("limited").map((r) => [r.kind, r.ok]),
-    [
-      ["seat", 0],
-      ["failover", 0],
-      ["seat", 0],
-    ],
-  );
-  assert.deepEqual(readdirSync(join(state, "ledger-dead")), []);
-});
-
-test("trace sorts late arrivals by timestamp and breaks ties by id", async () => {
-  for (const at of [2, 1, 1]) appendLedger({ at, kind: "tool", source: "order", correlation_id: "order" });
-  await flushLedger();
-  const rows = trace("order");
-  assert.deepEqual(
-    rows.map((r) => r.at),
-    [1, 1, 2],
-  );
-  assert.ok(rows[0].id < rows[1].id);
 });

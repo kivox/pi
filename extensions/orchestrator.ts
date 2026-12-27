@@ -44,8 +44,6 @@ export default function (pi: ExtensionAPI) {
   const name = orchestratorName();
   const actor = name ?? (process.env.PI_SUBAGENT_CHILD ? "subagent" : "owner");
   const tools = new Map<string, { start: number; card?: number; tool: string }>();
-  const inherited = process.env.PI_SUBAGENT_CHILD && process.env.ORCH_TRACE;
-  let toolSeq = 0;
   let turn = "",
     session = "",
     start = 0,
@@ -69,7 +67,7 @@ export default function (pi: ExtensionAPI) {
       ...context(),
       kind: "tool",
       source: "tool",
-      source_id: `${turn}:${id}:${++toolSeq}`,
+      source_id: `${turn}:${id}`,
       card: t.card,
       ok,
       ms: Date.now() - t.start,
@@ -108,9 +106,7 @@ export default function (pi: ExtensionAPI) {
       ok: !!last && last.stopReason !== "error" && last.stopReason !== "aborted",
       ms: Date.now() - start,
     });
-  });
-  pi.on("agent_settled", () => {
-    if (!inherited && process.env.ORCH_TRACE === trace) delete process.env.ORCH_TRACE;
+    if (process.env.ORCH_TRACE === trace) delete process.env.ORCH_TRACE;
   });
   if (!name) return;
   pi.events.on("intercom:session-identity", (r) => (r as { claim(id: string): void }).claim(name));

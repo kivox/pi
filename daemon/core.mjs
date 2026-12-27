@@ -3,7 +3,6 @@ import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { basename, join } from "node:path";
-import { openBoard } from "../lib/board.mjs";
 import { config, ensure, HOME, names, PACKAGE, projects, readJson, STATE, secret, sendable, toInbox, writeJson } from "../lib/home.mjs";
 import { appendLedger } from "../lib/ledger.mjs";
 import { redact } from "../lib/redact.mjs";
@@ -114,7 +113,7 @@ export function createCore() {
       .sort((a, b) => a.at - b.at);
   async function ask(o, correlation_id = randomUUID()) {
     const q = {
-      id: randomBytes(6).toString("hex"),
+      id: randomBytes(4).toString("hex"),
       correlation_id,
       agent: o.agent,
       question: o.text,
@@ -139,21 +138,13 @@ export function createCore() {
       ok: true,
       meta: { approve: q.approve },
     });
-    let delivered = false;
     for (const c of channels) {
-      let ref;
-      try {
-        ref = await c.ask(q);
-      } catch (e) {
-        log(`${c.name} ask`, e.message);
-      }
+      const ref = await c.ask(q).catch((e) => log(`${c.name} ask`, e.message));
       if (!ref) continue;
-      delivered = true;
       core.remember(c.name, ref, `q:${q.id}`);
       const now = readJson(qfile(q.id), q); // it may have been answered in the meantime
       writeJson(qfile(q.id), { ...now, refs: { ...now.refs, [c.name]: ref } });
     }
-    return delivered;
   }
   async function answer(id, a, via) {
     if (!/^[a-z0-9]+$/.test(id ?? "")) return "That is not a question id.";
@@ -172,7 +163,7 @@ export function createCore() {
       actor: "owner",
       project: q.agent,
       ok: true,
-      meta: { approve: q.approve, index: a.index, option: said },
+      meta: { approve: q.approve, index: a.index },
     });
     // Only this line, reached only by the owner's button, ever widens what is allowed without asking.
     if (q.approve && a.index === 1)
@@ -276,14 +267,6 @@ export function createCore() {
     }
     if (!sent && error) throw error;
   }
-  function withBoard(me, run) {
-    const board = openBoard({ me });
-    try {
-      return run(board);
-    } finally {
-      board.close();
-    }
-  }
   async function turn(o) {
     const round = o.loop ? readRound(o.text) : { text: o.text };
     for (const r of (o.routes ?? []).slice(o.delivered ?? 0)) {
@@ -293,7 +276,6 @@ export function createCore() {
     }
     if (!o.loop) return;
     const b = (loop.by[o.agent] ??= {});
-    withBoard(o.agent, (board) => board.roundResult(round.text, o.failed, b.running));
     b.fails = o.failed ? (b.fails ?? 0) + 1 : 0;
     const minutes = o.failed ? Math.min(360, 15 * 2 ** (b.fails - 1)) : round.minutes;
     Object.assign(b, { next: Date.now() + minutes * 60_000, running: 0 });
@@ -356,8 +338,7 @@ export function createCore() {
       return;
     }
     try {
-      let ok = true;
-      if (o.kind === "ask") ok = await ask(o, correlation_id);
+      if (o.kind === "ask") await ask(o, correlation_id);
       else if (o.kind === "say")
         await say(o.agent, o.text, {
           route: o.route,
@@ -367,7 +348,7 @@ export function createCore() {
           progress: (o.progress ??= {}),
         });
       else await turn(o);
-      record(ok);
+      record(true);
       fs.rmSync(p, { force: true });
     } catch (e) {
       log("outbox", o.kind, e.message);
@@ -378,17 +359,14 @@ export function createCore() {
       } else {
         o.retryAt = Date.now() + 5000 * 2 ** (o.tries - 1);
         writeJson(p, o);
-        record(false);
       }
     }
   }
 
   // ---------- work rounds ----------
-  const roundText = (me) => {
-    const last = withBoard(me, (board) => board.feedback());
-    const feedback = last ? `Previous VERIFY failure for #${last.card} (command output):\n${last.summary}` : "";
+  const roundText = () => {
     for (const f of [join(HOME, "round.md"), join(PACKAGE, "daemon/round.md")])
-      if (fs.existsSync(f)) return [fs.readFileSync(f, "utf8").trim(), estate(), feedback].filter(Boolean).join("\n\n");
+      if (fs.existsSync(f)) return [fs.readFileSync(f, "utf8").trim(), estate()].filter(Boolean).join("\n\n");
   };
   // What is free right now, from "estate"; left out when it has gone stale.
   const estate = () => {
@@ -459,7 +437,7 @@ export function createCore() {
     saveLoop();
     log("round", due, b.count);
     try {
-      await deliver(due, "loop", roundText(due));
+      await deliver(due, "loop", roundText());
     } catch (e) {
       log("round", due, e.message);
       Object.assign(b, { running: 0, next: now + 15 * 60_000 });
