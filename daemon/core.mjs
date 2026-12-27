@@ -433,7 +433,8 @@ export function createCore() {
     const dead = names().filter((n) => {
       if (loop.off[n] || P.orchestrators[n]?.loop === false) return false;
       const rec = readJson(join(STATE, "live", `${n}.json`), {});
-      return !isUp(n) && (rec.up === false || !rec.pid) && now - (rec.at ?? 0) > 10 * 60_000;
+      // The record still claims up:true after a kill -9; the heartbeat stops advancing, so age is the signal.
+      return !isUp(n) && now - (rec.at ?? 0) > 10 * 60_000;
     });
     if (dead.length && free >= cfg.min_free_mb) {
       for (const n of dead) {
