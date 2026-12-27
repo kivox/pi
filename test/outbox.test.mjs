@@ -61,7 +61,7 @@ test("route retries back off without replaying previous replies or blocking othe
     name: "fake",
     async say(_agent, _text, { replyTo }) {
       calls.push(replyTo);
-      if (replyTo === 2 && calls.filter((x) => x === 2).length === 1) throw Error("offline");
+      if (replyTo === 2 && calls.filter((x) => x === 2).length === 1) throw Error("offline"); // once; the retry lands
     },
   });
   const turn = (agent, ...ids) => ({ kind: "turn", agent, text: "test", routes: ids.map((id) => ({ via: "fake", id })) });
@@ -71,11 +71,14 @@ test("route retries back off without replaying previous replies or blocking othe
   toOutbox(turn("b", 3));
   await drain();
   await drain();
-  assert.deepEqual(calls.sort(), [2, 3]); // 2 is the newest in that channel, not the first
+  // 1 and 2 coalesce to the newest (2); its first send fails offline, so it stays undelivered until the
+  // retry succeeds — the failed post is not lost (the review's finding 2).
+  assert.deepEqual(calls.sort(), [2, 3]);
   const now = Date.now();
   t.mock.method(Date, "now", () => now + 60000);
   await drain();
-  assert.deepEqual(calls, [2, 3]);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(calls, [2, 3, 2]); // the retry redelivers only the failed route, once
 });
 const { create } = await import("../daemon/channels/telegram.mjs");
 function telegram() {

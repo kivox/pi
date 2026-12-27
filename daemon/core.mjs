@@ -151,11 +151,19 @@ export function createCore() {
     let typedCapped = false;
     if (a.text?.trim()) {
       const t = a.text.trim();
-      const n = Number(t);
-      // Owners count from 1: typing "2" means the second option (index 1).
-      index = Number.isInteger(n) && n >= 1 && q.options[n - 1] !== undefined ? n - 1 : q.options.findIndex((o) => o.toLowerCase() === t.toLowerCase());
-      if (index < 0) index = undefined;
-      if (index === 1) {
+      // Label first (finding 6), and only a bare number counts as a number (not "2.", "7" out of range).
+      index = q.options.findIndex((o) => o.toLowerCase() === t.toLowerCase());
+      if (index < 0 && /^\d+$/.test(t)) {
+        const n = Number(t);
+        if (n >= 1 && q.options[n - 1] !== undefined) index = n - 1;
+      }
+      // Approvals stay open unless the text names an option (finding 5); and a typed Always allow is
+      // capped to approve-once on APPROVALS ONLY (finding 1: "no" on a plain question must stay "No").
+      if (index < 0) {
+        if (q.approve) return "That is not one of the options; reply with its number or exact text.";
+        index = undefined;
+      }
+      if (q.approve && index === 1) {
         index = 0;
         typedCapped = true;
       }
@@ -278,26 +286,32 @@ export function createCore() {
   }
   async function turn(o) {
     const round = o.loop ? readRound(o.text) : { text: o.text };
-    // One reply per channel, to the newest message there (card #183: one answer was posted 29 times because
-    // every owner message added a route). Dedupe identical text per channel within 60 s.
+    // One reply per Discord channel or thread (the route id names it), to the newest message there
+    // (card #183: one answer was posted 29 times because every owner message added a route).
+    // A failed send must NOT lose the reply: only count a route delivered once its post succeeded.
     const byChannel = new Map();
     for (const r of (o.routes ?? []).slice(o.delivered ?? 0)) {
-      // Last wins: routes are appended in arrival order, so the final one is the newest owner message.
-      if (r?.via) byChannel.set(r.via, r);
-      o.delivered = (o.delivered ?? 0) + 1;
+      // Coalesce per ADAPTER (routes carry no channel id; within one adapter the newest message wins).
+      // A route without an id (a settled button answer) must not replace one with an id.
+      if (r?.via) {
+        const old = byChannel.get(r.via);
+        if (!old || (r.id && !old.id) || (r.id && old.id)) byChannel.set(r.via, r);
+      }
     }
-    // Prune the dedupe map so it does not grow for the daemon's life.
-    const cutoff = Date.now() - 60_000;
-    for (const [k, at] of recentSaid) if (at <= cutoff) recentSaid.delete(k);
+    const sent = (o.delivered ?? 0) + byChannel.size;
+    let ok = 0;
     for (const r of byChannel.values()) {
       const c = channels.find((x) => x.name === r.via);
-      if (!c) continue;
-      const key = `${r.via}:${o.agent}:${round.text}`;
-      const sent = (recentSaid.get(key) ?? 0) > cutoff;
-      if (sent) continue;
-      recentSaid.set(key, Date.now());
+      if (!c) {
+        ok++;
+        continue;
+      }
+      // Count before sending: a throw must propagate (dispatch retries with backoff), and routes after
+      // the failure stay undelivered because delivered stops advancing at the first throw.
       await c.say(o.agent, round.text, { replyTo: r.id });
+      ok++;
     }
+    o.delivered = (o.delivered ?? 0) + ok;
     if (!o.loop) return;
     const b = (loop.by[o.agent] ??= {});
     withBoard(o.agent, (board) => board.roundResult(round.text, o.failed, b.running));
@@ -315,7 +329,6 @@ export function createCore() {
       await say(o.agent, `${round.text}\n(next round in ${capped} min)`, { route: o.failed ? "PLATFORM/alerts" : "COMMAND/results" }).catch(() => {});
   }
   const sending = new Set();
-  const recentSaid = new Map(); // channel+text -> last sent ms, for the 60 s turn-reply dedupe (card #183)
   async function outbox() {
     const pending = new Map();
     const dir = join(STATE, "outbox");
@@ -431,18 +444,19 @@ export function createCore() {
     // is brought back, unless it is intentionally stopped (loop.off) or memory is short. Two failed
     // restarts escalate to the owner; one is logged only.
     const dead = names().filter((n) => {
-      if (loop.off[n] || P.orchestrators[n]?.loop === false) return false;
+      if (loop.paused || loop.off[n] || P.orchestrators[n]?.loop === false) return false;
       const rec = readJson(join(STATE, "live", `${n}.json`), {});
       // The record still claims up:true after a kill -9; the heartbeat stops advancing, so age is the signal.
-      return !isUp(n) && now - (rec.at ?? 0) > 10 * 60_000;
+      // Two tries max, then hands off to the owner (finding 14: no retry storm, no pinging every pass).
+      return !isUp(n) && now - (rec.at ?? 0) > 10 * 60_000 && (loop.restarts?.[n] ?? 0) < 2;
     });
     if (dead.length && free >= cfg.min_free_mb) {
       for (const n of dead) {
-        await sh(bin("pio"), ["up", n]).catch(() => {});
+        const started = await sh(bin("pio"), ["up", n]).catch(() => null);
         const tries = ((loop.restarts ??= {})[n] = ((loop.restarts ??= {})[n] ?? 0) + 1);
         saveLoop();
-        log("restart", n, `try ${tries}`);
-        await say(n, `${n} was down and has been restarted (try ${tries}).`, { route: "PLATFORM/daemon" }).catch(() => {});
+        log("restart", n, `try ${tries} ${started ? "issued" : "failed"}`);
+        await say(n, `${n} was down; restart ${started ? "issued" : "failed"} (try ${tries}).`, { route: "PLATFORM/daemon" }).catch(() => {});
         if (tries >= 2)
           await say(n, `${n} failed to come back after ${tries} restarts. Look at its tab in herdr.`, {
             loud: true,

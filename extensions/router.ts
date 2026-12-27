@@ -92,7 +92,10 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
     .filter((c) => c.model && ctx.modelRegistry.hasConfiguredAuth(c.model) && (c.model.contextWindow ?? 0) >= need);
   // A retry after a 400 must leave the failed model's provider family entirely (the fault may be
   // family-wide, e.g. a gateway reporting a dead model as a 400).
-  const failedFamily = failed ? failed.split("/")[0] : undefined;
+  // A retry after a 400 must leave the failed model's provider family entirely — except acumen, whose
+  // "family" is our gateway, not an upstream: different acumen models sit on different upstreams, so
+  // skipping them all for one acumen failure over-prunes (owner, #172). Only skip the exact model there.
+  const failedFamily = failed && !failed.startsWith("acumen/") ? failed.split("/")[0] : undefined;
   const fit = usable.filter((c) => c.key !== failed && (request.reason !== "retry" || split(c.key)[0] !== failedFamily));
   if (!fit.length && !usable.length) throw new Error(`no signed-in model in this route fits ${Math.round(need / 1000)}k tokens`);
   const healthy = fit.filter((c) => !parked(c.key));
