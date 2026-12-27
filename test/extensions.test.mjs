@@ -275,6 +275,9 @@ test("a streak of failed rounds tells hq a fresh session is needed", async (t) =
   assert.equal(msg.from, "stuck");
   assert.match(msg.text, /fresh session/);
   assert.match(msg.text, /consecutive failed rounds/);
+  // a fresh-session marker is dropped for the daemon to honor (one per alert)
+  const freshDir = join(home, "state/fresh");
+  assert.ok(existsSync(join(freshDir, "stuck.json")), "fresh-session marker written");
   // a further failure does not duplicate the alert until a success resets it
   await failRound();
   assert.equal(readdirSync(mq).filter((f) => f.endsWith(".json")).length, 1, "no duplicate while the alert stands");

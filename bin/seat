@@ -71,7 +71,10 @@ function locked(fn) {
 function ranked(o, skip = new Set()) {
   const L = leases();
   return Object.entries(REG.seats)
-    .filter(([id, s]) => (o.seat ? id === o.seat || s.bin === o.seat : s.classes?.[o.class]) && !skip.has(id) && !(o.not ?? []).includes(s.vendor))
+    // A seat marked reserved:/true is held for owner-gated explicit use: it is excluded from routine
+    // auto/seat routing for every class unless the caller asked for it by name (owner 27 Dec: claude4
+    // is the owner's own account, 5h window).
+    .filter(([id, s]) => (o.seat ? id === o.seat || s.bin === o.seat : s.classes?.[o.class] && !s.reserved) && !skip.has(id) && !(o.not ?? []).includes(s.vendor))
     .map(([id, s]) => {
       const cls = s.classes[o.class] ?? Object.values(s.classes)[0];
       const h = health(id, o.model ?? cls.model ?? ""); const busy = L.filter((l) => l.account === s.account).length;
