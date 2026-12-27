@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -294,7 +295,7 @@ test("a slot is reserved for exactly one call and freed by that call's message_e
   assert.equal(count(), 0, "a failure frees the slot too, and the extra release is a no-op");
 });
 
-test("a provider at its learned cap is skipped, and a dead process's slots are free", async () => {
+test("a provider at its learned cap is skipped, and a dead process's slots are free", async (t) => {
   const pi = fakePi();
   (await load("router"))(pi);
   const ctx = {
@@ -316,7 +317,20 @@ test("a provider at its learned cap is skipped, and a dead process's slots are f
     ctx,
   );
   assert.equal(JSON.parse(readFileSync(join(home, "state/caps.json"), "utf8")).a, 3);
-  // Another live process's reservations: the count must be per provider, and only live, recent entries count.
+  // Another live process's reservations: the count must be per provider, and only live, recent
+  // entries count. The holder names itself pi* (process.title sets /proc/<pid>/comm) like a real session.
+  const holder = spawn(process.execPath, ["-e", 'process.title = "pi-fake-holder"; setInterval(() => {}, 60000);']);
+  const untilReady = async () => {
+    for (let i = 0; i < 100; i++) {
+      try {
+        if (readFileSync(`/proc/${holder.pid}/comm`, "utf8").trim().startsWith("pi")) return;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error("holder never became a pi process");
+  };
+  await untilReady();
+  t.after(() => holder.kill()); // never leak the child, even on failure
   const write = (pid, n, at = Date.now()) => {
     mkdirSync(join(home, "state/inflight"), { recursive: true });
     writeFileSync(join(home, "state/inflight", `${pid}.json`), JSON.stringify({ pid, entries: Array.from({ length: n }, () => ({ key: "a/one", at })) }));
@@ -328,13 +342,17 @@ test("a provider at its learned cap is skipped, and a dead process's slots are f
     return r.model.id;
   };
   assert.equal(await pick(), "one", "with room it is chosen normally");
-  write(process.ppid, 3); // another live process holds all three
+  write(holder.pid, 3); // another live pi process holds all three
   assert.equal(await pick(), "two", "at the cap the next model takes the call");
-  write(process.ppid, 2);
+  write(holder.pid, 2);
   assert.equal(await pick(), "one", "back under the cap it is a candidate again");
+  // A live but non-pi process (the parent shell) holds nothing: a recycled pid is not the session.
+  write(process.ppid, 3);
+  assert.equal(await pick(), "one", "a live pid that is not a pi process holds nothing");
   rmSync(join(home, "state/inflight", `${process.ppid}.json`));
   write(424242, 3); // a pid that cannot exist: its slots are free
   assert.equal(await pick(), "one", "a dead process holds nothing");
-  write(process.ppid, 3, Date.now() - 20 * 60_000);
+  write(holder.pid, 3, Date.now() - 20 * 60_000);
   assert.equal(await pick(), "one", "a stale reservation is not a live request");
+  holder.kill();
 });

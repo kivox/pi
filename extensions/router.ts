@@ -247,7 +247,7 @@ export default function (pi: ExtensionAPI) {
     // The error states the cap ("3 of 3 requests running"): remember it per provider so the next
     // call anywhere is dispatched to a model with room instead of into the same wall.
     if (CONCURRENCY.test(err)) {
-      const of = /\b(\d+)\s+of\s+(\d+)\b/.exec(err);
+      const of = /\b(\d+)\s+of\s+(\d+)\b/.exec(err); // "3 of 3 requests running" states the cap itself
       if (of) learnCap(CAPFILE, parkable ? m.provider : undefined, +of[2]);
     }
     if (ctx.model?.provider !== "auto") return;
