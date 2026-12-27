@@ -178,7 +178,7 @@ export default function (pi: ExtensionAPI) {
       beat = undefined;
     }
   });
-  pi.on("agent_end", (e) => {
+  pi.on("agent_end", (e, ctx?) => {
     const m = [...e.messages].reverse().find((x) => x.role === "assistant") as
       | { content?: Text[]; stopReason?: string; errorMessage?: string; provider?: string; model?: string }
       | undefined;
@@ -193,6 +193,26 @@ export default function (pi: ExtensionAPI) {
           .map((c) => c.text)
           .join("\n")
           .trim();
+
+    // Card #301: a 413 (request body too large — the outgoing context exceeds what the provider
+    // accepts) is an oversized-request fault, not a model fault: no router class matches it, and
+    // waiting for agent_settled would sit stuck for hours (foxcorecloud, 04:30Z–12:30Z). Compact
+    // immediately so the retry carries a smaller body. Track consecutive round failures and alert
+    // hq so a session that cannot recover is never silently dead.
+    if (
+      failed &&
+      /request body|exceeds (?:the )?limit|too large|413|context too long|max(?:imum)?.{0,20}tokens|prompt is too long/i.test(m.errorMessage ?? "")
+    ) {
+      try {
+        if (ctx && typeof ctx.compact === "function") {
+          ctx.compact({
+            customInstructions:
+              "The last request was refused as too large (HTTP 413). The previous turn's body exceeded the provider's limit. Keep only what this card still needs: board state, open questions, decisions, next steps. Drop tool outputs, seat reports and verbatim research text down to one-line conclusions.",
+          });
+        }
+      } catch {}
+      return;
+    }
   });
   // agent_end can be followed by a retry or a queued message; settled means it is really finished.
   pi.on("agent_settled", (_e, ctx) => {
