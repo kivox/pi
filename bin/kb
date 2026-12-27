@@ -27,6 +27,6 @@ case ${1:-} in
   add) t=$(mktemp -p "$HOME/.cache/orchestra/tmp"); trap 'rm -f "$t"' EXIT; { printf '# %s\n\n%s, by %s\n\n' "${2:?title}" "$(date -u +%F)" "${OPENVIKING_PEER_ID:-$(whoami)}"; cat -- "${3:-/dev/stdin}"; } > "$t"; clean "$t"
        u="$B/notes/$(date -u +%Y%m%d)-$(slug "$2").md"; put "$t" "$u"; echo "$u";;
   sync) mkdir -p "$M"; cd "${ORCHESTRA_HOME:-$HOME/orchestra}"; n=0
-       for f in AGENTS.md */AGENTS.md */STATE.md */GROUNDING.md library/skills/*/SKILL.md library/RESEARCH-INDEX.md library/RESEARCH-STANDARD.md */research/*.md */reports/*.md; do h=$(sha256sum < "$f" 2>/dev/null | cut -c1-64); k="$M/$(tr / _ <<<"$f")"; [ "$(cat "$k" 2>/dev/null)" = "$h" ] && continue; clean "$f" || continue; if put "$f" "$B/$f"; then echo "$h" > "$k"; n=$((n+1)); fi; done; echo "kb: $n documents updated";;
+       for f in AGENTS.md */AGENTS.md */STATE.md */GROUNDING.md library/DECISIONS.md library/skills/*/SKILL.md library/RESEARCH-INDEX.md library/RESEARCH-STANDARD.md */research/*.md */reports/*.md; do h=$(sha256sum < "$f" 2>/dev/null | cut -c1-64); k="$M/$(tr / _ <<<"$f")"; [ "$(cat "$k" 2>/dev/null)" = "$h" ] && continue; clean "$f" || continue; if put "$f" "$B/$f"; then echo "$h" > "$k"; n=$((n+1)); fi; done; echo "kb: $n documents updated";;
   *) sed -n '2,6p' "$0" >&2; exit 2;;
 esac
