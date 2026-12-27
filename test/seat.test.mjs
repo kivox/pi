@@ -173,7 +173,10 @@ test("a limit on one seat cools every seat of the same account, but not other ac
   assert.equal(rows.find((x) => x.seat === "p1").outcome, "limited");
 });
 
-test("a model-scoped limit stays on the seat that hit it", () => {
+test("a limit naming a model family, without a pin, stays on the seat that hit it", () => {
+  // Regression (review finding 1): the LIMIT match fragment is "usage limit" and loses the
+  // word "opus". Model scope must be decided from the FULL error text, or this test parks
+  // the sibling. Fails if the family regex is deleted from coolShared.
   const t = setup({});
   const fail = join(t.dir, "opus-out");
   fs.writeFileSync(fail, `#!/usr/bin/env bash\nprintf '%s' "weekly opus usage limit used up; try again in 2 hours" >&2\nexit 1\n`, { mode: 0o755 });
@@ -189,31 +192,82 @@ test("a model-scoped limit stays on the seat that hit it", () => {
       },
     }),
   );
-  const r = runClass(t, ["--model", "opus-5.5"]);
+  const r = runClass(t); // no --model pin: the family word alone must keep the fan-out off
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /answer from s2/);
   assert.ok(fs.existsSync(join(t.state, "cool", "s1.json")), "the seat that hit the opus limit is cooled");
   assert.ok(!fs.existsSync(join(t.state, "cool", "s2.json")), "the sibling keeps running other models");
 });
 
+test("an explicit --model pin keeps an unparsed limit seat-local even without a family word", () => {
+  // A class-default model must NOT disable fan-out (review finding 2): the pin flag comes
+  // from o.model only, never from cls.model. This run pins a model explicitly.
+  const t = setup({});
+  const fail = join(t.dir, "limit-out");
+  fs.writeFileSync(fail, `#!/usr/bin/env bash\nprintf '%s' "usage limit reached; try again later" >&2\nexit 1\n`, { mode: 0o755 });
+  const ok = join(t.dir, "ok-out");
+  fs.writeFileSync(ok, `#!/usr/bin/env bash\necho answer from s2\n`, { mode: 0o755 });
+  fs.writeFileSync(
+    join(t.home, "seats.json"),
+    JSON.stringify({
+      limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 },
+      seats: {
+        s1: { vendor: "v", kind: "print", bin: fail, account: "shared", max: 1, classes: { research: { rank: 1 } } },
+        s2: { vendor: "v", kind: "print", bin: ok, account: "shared", max: 1, classes: { research: { rank: 2 } } },
+      },
+    }),
+  );
+  const r = runClass(t, ["--model", "special-model"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /answer from s2/);
+  assert.ok(fs.existsSync(join(t.state, "cool", "s1.json")), "the pinned run is cooled");
+  assert.ok(!fs.existsSync(join(t.state, "cool", "s2.json")), "a model-pinned limit is not account-wide");
+});
+
+test("a limit with a parsed reset cools the account until that reset", () => {
+  // goose/z.ai wording: "frees up again in 48m39s" must be parsed (review finding 3),
+  // so the account parks until the real reset, not the blind 30 minutes.
+  const t = setup({});
+  const fail = join(t.dir, "frees-out");
+  fs.writeFileSync(fail, `#!/usr/bin/env bash\nprintf '%s' "rate limit: your allowance frees up again in 5m30s" >&2\nexit 1\n`, { mode: 0o755 });
+  fs.writeFileSync(
+    join(t.home, "seats.json"),
+    JSON.stringify({
+      limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 },
+      seats: { f1: { vendor: "v", kind: "print", bin: fail, account: "shared", max: 1, classes: { research: { rank: 1 } } } },
+    }),
+  );
+  const r = runClass(t);
+  assert.equal(r.status, 75, r.stderr); // no sibling left to answer
+  const c = JSON.parse(fs.readFileSync(join(t.state, "cool", "f1.json"), "utf8"));
+  const delta = c.until - Date.now() / 1000;
+  assert.ok(delta > 300 && delta < 340, `parked until the parsed reset (~330s), got ${delta}s`);
+  assert.doesNotMatch(c.reason, /reset unknown/);
+});
+
 test("read-mode jail keeps zcode and goose state writable and secrets hidden", () => {
   const src = fs.readFileSync(seatBin, "utf8");
   const rw = /const RW = \[(.*)\];/.exec(src)?.[1];
   assert.ok(rw, "RW list found in bin/seat");
-  for (const dir of [".zcode", '".config/goose"', '".local/share/goose"']) {
-    const needle = dir.startsWith('"') ? dir : `"${dir}"`;
-    assert.ok(rw.includes(needle), `RW contains ${needle}`);
+  for (const dir of ['".zcode"', '".config/goose"', '".local/share/goose"']) {
+    assert.ok(rw.includes(dir), `RW contains ${dir}`);
   }
   const hide = /const HIDE = \[(.*)\];/.exec(src)?.[1];
   for (const secret of ['".ssh"', '".gnupg"', '".aws"', '"ops/secrets"']) assert.ok(hide.includes(secret), `HIDE contains ${secret}`);
   if (fs.existsSync("/usr/bin/bwrap") || fs.existsSync("/usr/local/bin/bwrap")) {
+    // Hermetic: a fake HOME, so the probe touches nothing real. The jail resolves
+    // RW and HIDE paths against this HOME.
+    const fakeHome = fs.mkdtempSync(join(tmpdir(), "seat-jail-home-"));
+    for (const d of [".zcode", ".config/goose", ".local/share/goose", ".ssh"]) fs.mkdirSync(join(fakeHome, d), { recursive: true });
+    fs.writeFileSync(join(fakeHome, ".ssh", "id_rsa"), "SECRET", { mode: 0o600 });
     const t = setup({});
-    fs.mkdirSync(join(t.dir, ".zcode"), { recursive: true });
-    const home = process.env.HOME;
-    fs.mkdirSync(join(home, ".zcode"), { recursive: true });
-    const probe = join(home, ".zcode", `seat-jail-test-${process.pid}`);
+    t.env.HOME = fakeHome;
     const bin = join(t.dir, "rw-probe");
-    fs.writeFileSync(bin, `#!/usr/bin/env bash\ntouch '${probe}'\n[ -f '${probe}' ] && echo RW_OK\n`, { mode: 0o755 });
+    fs.writeFileSync(
+      bin,
+      `#!/usr/bin/env bash\ntouch "$HOME/.zcode/p" && touch "$HOME/.config/goose/p" && touch "$HOME/.local/share/goose/p" && echo RW_OK\n[ -e "$HOME/.ssh/id_rsa" ] && echo SECRET_VISIBLE || echo SECRET_HIDDEN\n`,
+      { mode: 0o755 },
+    );
     fs.writeFileSync(
       join(t.home, "seats.json"),
       JSON.stringify({
@@ -222,7 +276,8 @@ test("read-mode jail keeps zcode and goose state writable and secrets hidden", (
       }),
     );
     const r = runSeat(t, "j1", ["--class", "research", "--mode", "read"]);
-    assert.match(r.stdout, /RW_OK/);
-    fs.rmSync(probe, { force: true });
+    assert.match(r.stdout, /RW_OK/, "zcode and goose state dirs are writable");
+    assert.match(r.stdout, /SECRET_HIDDEN/, ".ssh stays hidden in the jail");
+    fs.rmSync(fakeHome, { recursive: true, force: true });
   }
 });
