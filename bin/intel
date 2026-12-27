@@ -1,0 +1,170 @@
+#!/usr/bin/env node
+// intel - what every model is worth for each kind of work: published benchmarks, price, and its record on our own work.
+//   intel refresh         rebuild STATE/intel.json (a timer does this); the router and "seat" read it
+//   intel [ROUTE]         the order in use, with reasons
+//   intel gaps            models you are signed in to that would do better than what a route has now
+//   --json                machine readable
+// routes.json may set per route: "kind": plan|code|review|read|quick, "pin": true to keep your own order; and at the top
+// "plans": { PROVIDER: "plan" | "free" | "metered" }, "alias": { "model-name": "name-in-the-benchmarks" }, "ignore": ["regular expression"].
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { ensure, HOME, readJson, STATE, writeJson } from "../lib/home.mjs";
+import { arenaToIndex, canon, equals, quality, rank, readBenchmarks, reliability } from "../lib/intel.mjs";
+
+const OUT = join(STATE, "intel.json");
+const KIND = { smart: "plan", plan: "plan", code: "code", loop: "code", review: "review", long: "read", fast: "quick", cheap: "quick", free: "quick" };
+const args = process.argv.slice(2).filter((a) => a !== "--json");
+const json = process.argv.includes("--json");
+const file = readJson(join(HOME, "routes.json"), { routes: {} });
+const DAY = 86400_000;
+
+async function source(name, url, hours) {
+  const f = join(ensure("intel"), `${name}.json`);
+  const old = readJson(f);
+  if (old && Date.now() - old.at < hours * 3600_000) return old.data;
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(30_000), headers: { "user-agent": "model-intel/1" } });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    writeJson(f, { at: Date.now(), data });
+    return data;
+  } catch (e) {
+    console.error(`intel: ${name}: ${e.message}${old ? ", using the last copy" : ""}`);
+    return old?.data;
+  }
+}
+
+/** The models pi can call with the credentials it has. Uses the installed pi, so the list is the one the agents see. */
+async function catalogue() {
+  const near = () => dirname(createRequire(import.meta.url).resolve("@earendil-works/pi-coding-agent/package.json"));
+  const onPath = () => {
+    for (const d of (process.env.PATH ?? "").split(delimiter)) {
+      const p = join(d, "pi");
+      if (fs.existsSync(p)) for (let q = dirname(fs.realpathSync(p)); q !== "/"; q = dirname(q)) if (readJson(join(q, "package.json"))?.name === "@earendil-works/pi-coding-agent") return q;
+    }
+  };
+  let dir;
+  try {
+    dir = onPath() ?? near();
+  } catch {
+    dir = near();
+  }
+  const { ModelRuntime } = await import(join(dir, "dist/index.js"));
+  const rt = await ModelRuntime.create();
+  return (await rt.getAvailable()).map((m) => ({ key: `${m.provider}/${m.id}`, provider: m.provider, cost: m.cost, ctx: m.contextWindow, tools: m.toolCall !== false }));
+}
+
+/** Answered and failed calls per model from pi's own sessions. A call from four days ago counts half. */
+function history() {
+  const H = {};
+  const since = Date.now() - 14 * DAY;
+  const dir = join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi/agent"), "sessions");
+  for (const f of fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }) : []) {
+    const p = join(dir, String(f));
+    if (!p.endsWith(".jsonl") || fs.statSync(p).mtimeMs < since) continue;
+    let prev;
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      let e;
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const at = Date.parse(e.timestamp);
+      const m = e.type === "message" && e.message?.role === "assistant" && e.message;
+      if (m && at > since && !/abort|context|too long|maximum.{0,20}tokens/i.test(m.errorMessage ?? "")) {
+        const h = (H[`${m.provider}/${m.model}`] ??= { ok: 0, bad: 0, times: [] });
+        h[m.stopReason === "error" ? "bad" : "ok"] += 0.5 ** ((Date.now() - at) / (4 * DAY));
+        if (m.stopReason !== "error" && prev && at - prev < 900_000) h.times.push((at - prev) / 1000);
+      }
+      if (at) prev = at;
+    }
+  }
+  for (const h of Object.values(H)) {
+    h.secs = h.times.length ? h.times.sort((a, b) => a - b)[h.times.length >> 1] : undefined;
+    delete h.times;
+  }
+  return H;
+}
+
+/** Seats by kind of work, from runs.jsonl. Running into a limit is not the seat's fault, so it does not count. */
+function seats() {
+  const S = {};
+  const since = Date.now() / 1000 - 30 * 86400;
+  let text = "";
+  try {
+    text = fs.readFileSync(join(STATE, "runs.jsonl"), "utf8");
+  } catch {}
+  for (const l of text.split("\n")) {
+    let r;
+    try {
+      r = JSON.parse(l);
+    } catch {
+      continue;
+    }
+    if (r.at < since || !r.seat || ["limited", "auth", "none"].includes(r.outcome)) continue;
+    const s = ((S[r.seat] ??= {})[r.class] ??= { ok: 0, bad: 0 });
+    s[r.outcome === "ok" ? "ok" : "bad"]++;
+  }
+  return Object.fromEntries(Object.entries(S).map(([id, c]) => [id, Object.fromEntries(Object.entries(c).map(([k, h]) => [k, { ...h, chance: +reliability(h).toFixed(3) }]))]));
+}
+
+async function refresh() {
+  const list = await source("openrouter", "https://openrouter.ai/api/v1/models", 12);
+  const alias = file.alias ?? {};
+  const bench = readBenchmarks(list?.data ?? [], alias);
+  const all = await catalogue();
+  const by = new Map(all.map((m) => [m.key, m]));
+  const plans = file.plans ?? {};
+  const paid = (m) => (plans[m.provider] ?? (m.cost?.input || m.cost?.output ? "metered" : "free")) === "metered";
+  const hist = history();
+  const o = { bench, history: hist, alias };
+  const routes = {};
+  const gaps = {};
+  const used = new Set(Object.values(file.routes).flatMap((r) => r.models.map((k) => k.slice(0, k.indexOf("/")))));
+  const ignore = (file.ignore ?? []).map((x) => new RegExp(x));
+  for (const [id, r] of Object.entries(file.routes)) {
+    const kind = r.kind ?? KIND[id] ?? "code";
+    const here = r.models.filter((k) => by.has(k)).map((k) => ({ key: k, cost: by.get(k).cost, paid: paid(by.get(k)) }));
+    const ranked = rank(here, kind, o);
+    const scored = new Map(ranked.map((m) => [m.key, m]));
+    const models = r.pin ? here.map((m) => scored.get(m.key)) : ranked;
+    routes[id] = { kind, pin: !!r.pin, equals: r.pin ? Math.min(1, models.length) : equals(ranked), models, missing: r.models.filter((k) => k !== "@free" && !by.has(k)) };
+    const third = ranked[Math.min(2, ranked.length - 1)]?.score ?? 0;
+    const have = new Set(r.models.map((k) => canon(k, alias)));
+    const more = all.filter((m) => used.has(m.provider) && !r.models.includes(m.key) && !ignore.some((x) => x.test(m.key)) && (m.ctx ?? 0) >= Math.min(r.contextWindow ?? 128_000, 1_000_000));
+    gaps[id] = rank(more.map((m) => ({ key: m.key, cost: m.cost, paid: paid(m) })), kind, o)
+      .filter((m) => m.score > third && m.basis !== "unknown")
+      .map((m) => ({ ...m, other: have.has(canon(m.key, alias)) || undefined }))
+      .slice(0, 8);
+  }
+  const fromArena = arenaToIndex(bench);
+  const quality1 = Object.fromEntries(Object.keys(bench).map((k) => [k, Object.fromEntries(["plan", "code", "review", "read", "quick"].map((x) => [x, Math.round(quality(bench[k], x, fromArena).q)]))]));
+  const snapshot = { at: Date.now(), routes, gaps, seats: seats(), quality: quality1 };
+  writeJson(OUT, snapshot);
+  if (json) return JSON.stringify(snapshot);
+  return `${Object.keys(bench).length} models with benchmarks, ${all.length} you can call, ${Object.keys(hist).length} with a record here`;
+}
+
+const row = (m, i) =>
+  `${String(i + 1).padStart(2)}  ${m.key.padEnd(50)} ${String(m.score).padStart(5)}  quality ${String(m.q).padStart(2)} ${m.basis.padEnd(8)}  answers ${(m.ok * 100).toFixed(0).padStart(3)}%  ${String(m.secs).padStart(5)} s  ${m.usd ? `$${m.usd.toFixed(2)}` : "paid for"}`;
+
+if (args[0] === "refresh") console.log(await refresh());
+else {
+  const d = readJson(OUT);
+  if (!d) {
+    console.error('intel: nothing gathered yet, run "intel refresh"');
+    process.exit(1);
+  }
+  const part = args[0] === "gaps" ? d.gaps : args[0] ? { [args[0]]: d.routes[args[0]] } : d.routes;
+  if (json) console.log(JSON.stringify(part));
+  else
+    for (const [id, r] of Object.entries(part)) {
+      if (!r) continue;
+      const list = r.models ?? r;
+      console.log(`\n${id}${r.kind ? ` (${r.kind}${r.pin ? ", your own order" : `, first ${r.equals} share the work`})` : ""}${r.missing?.length ? `   not signed in or gone: ${r.missing.join(", ")}` : ""}`);
+      console.log(list.map(row).join("\n") || "   nothing better");
+    }
+}
