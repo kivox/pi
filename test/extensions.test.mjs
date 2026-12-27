@@ -198,6 +198,111 @@ test("a project's workflows may add names but never shadow a first-party one, an
   assert.ok(!r.text.includes("extra.js")); // a repo's own scripts are not offered to the model
 });
 
+test("a 413 (request body too large) compacts so the retry carries a smaller body", async (t) => {
+  process.env.ORCH_NAME = "overrun";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "overrun" });
+  (await load("orchestrator"))(pi);
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  let compacted = 0;
+  ctx.compact = ({ customInstructions }) => {
+    compacted++;
+    assert.match(customInstructions, /413/);
+  };
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "request body exceeds the limit (HTTP 413)" }] }, ctx);
+  assert.equal(compacted, 1, "a 413 compacts the session immediately");
+});
+
+test("a 413 does not compact when there is no ctx.compact", async (t) => {
+  process.env.ORCH_NAME = "overrun2";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "overrun2" });
+  (await load("orchestrator"))(pi);
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  let compacted = 0;
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "request body exceeds the limit (HTTP 413)" }] }, ctx);
+  assert.equal(compacted, 0, "no crash when compact is unavailable");
+});
+
+test("a non-413 error does not compact", async (t) => {
+  process.env.ORCH_NAME = "overrun3";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "overrun3" });
+  (await load("orchestrator"))(pi);
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  let compacted = 0;
+  ctx.compact = () => {
+    compacted++;
+  };
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "provider unavailable" }] }, ctx);
+  assert.equal(compacted, 0, "only 413/too-large errors compact");
+});
+
+test("a streak of failed rounds tells hq a fresh session is needed", async (t) => {
+  process.env.ORCH_NAME = "stuck";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "stuck", sendUserMessage: () => {} });
+  (await load("orchestrator"))(pi);
+  let poll;
+  t.mock.method(globalThis, "setInterval", (fn, ms) => {
+    if (ms === 1500) poll = fn;
+    return {};
+  });
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  rmSync(join(home, "state/inbox/hq"), { recursive: true, force: true });
+  await pi.emit("session_start", {}, ctx);
+  const round = async () => {
+    // a work round arrives from the loop inbox, setting the loop flag
+    writeFileSync(join(home, "state/inbox/stuck/round.json"), JSON.stringify({ from: "loop", text: "a work round" }));
+    poll();
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  const failRound = async () => {
+    await round();
+    await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "boom" }] }, ctx);
+    await pi.emit("agent_settled", {}, ctx);
+  };
+  // the first two failed rounds do not alert yet
+  await failRound();
+  await failRound();
+  let mq = join(home, "state/inbox/hq");
+  assert.equal(existsSync(mq), false, "below threshold: no alert");
+  // the third failed round crosses the threshold
+  await failRound();
+  let files = readdirSync(mq).filter((f) => f.endsWith(".json"));
+  assert.equal(files.length, 1, "hq gets exactly one alert after the threshold");
+  let msg = JSON.parse(readFileSync(join(mq, files[0]), "utf8"));
+  assert.equal(msg.from, "stuck");
+  assert.match(msg.text, /fresh session/);
+  assert.match(msg.text, /consecutive failed rounds/);
+  // a fresh-session marker is dropped for the daemon to honor (one per alert)
+  const freshDir = join(home, "state/fresh");
+  assert.ok(existsSync(join(freshDir, "stuck.json")), "fresh-session marker written");
+  // a further failure does not duplicate the alert until a success resets it
+  await failRound();
+  assert.equal(readdirSync(mq).filter((f) => f.endsWith(".json")).length, 1, "no duplicate while the alert stands");
+  // a success ends the streak, so the next alert needs a fresh threshold
+  await round();
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ROUND: done" }] }] }, ctx);
+  await pi.emit("agent_settled", {}, ctx);
+  await failRound();
+  await failRound();
+  assert.equal(readdirSync(mq).filter((f) => f.endsWith(".json")).length, 1, "two failures after a reset stay below the threshold");
+  // an owner message that fails is NOT a work round: it must not advance the streak.
+  // Without the loop gate this third failure would cross the threshold and alert.
+  writeFileSync(join(home, "state/inbox/stuck/owner.json"), JSON.stringify({ from: "owner", text: "hello", route: { id: 1 } }));
+  poll();
+  await new Promise((resolve) => setImmediate(resolve));
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "boom" }] }, ctx);
+  await pi.emit("agent_settled", {}, ctx);
+  assert.equal(readdirSync(mq).filter((f) => f.endsWith(".json")).length, 1, "a non-round failure does not count toward the streak");
+  // three real round failures after that reset alert again
+  await failRound();
+  await failRound();
+  await failRound();
+  assert.equal(readdirSync(mq).filter((f) => f.endsWith(".json")).length, 2, "three real round failures alert again");
+});
+
 test("a turn that fails to reach the outbox is kept and delivered later", async (t) => {
   process.env.ORCH_NAME = "lostandfound";
   process.env.TMPDIR = home;

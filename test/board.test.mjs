@@ -43,6 +43,41 @@ test("a card waits for the cards it depends on, and is announced when they finis
   assert.equal(fleet.take().id, second.id);
 });
 
+test("health reports columns, oldest doing, stale leases and repeats", () => {
+  const f = file();
+  const now = Math.floor(Date.now() / 1000);
+  const b = board("app", f);
+  const d = b.add({ title: "Dep", ready: true }).card;
+  const c = b.add({ title: "Card", after: [d.id], ready: true }).card;
+  // d is doing with a stale lease; c is ready.
+  b.take(d.id, "openai");
+  const db = new DatabaseSync(f);
+  // d created 1000s before c, so d is deterministically the oldest doing card.
+  db.prepare("UPDATE card SET updated=?, lease=1 WHERE id=?").run(now - 1000, d.id);
+  db.prepare("UPDATE card SET lease=1, col='doing', updated=? WHERE id=?").run(now, c.id);
+  db.close();
+  const h = b.health();
+  assert.equal(h.byCol.doing, 2);
+  assert.equal(h.staleDoing, 2);
+  assert.ok(h.oldestDoing && h.oldestDoing.id === d.id);
+  assert.equal(h.byCol.ready, 0);
+});
+
+test("health counts repeated failures as holds", () => {
+  const F = file();
+  const b = board("app", F);
+  const d = b.add({ title: "Dep", ready: true }).card;
+  b.take(d.id, "openai");
+  for (let i = 0; i < 3; i++) {
+    const cur = b.get(d.id);
+    b.receipt(d.id, { attempt: cur.attempt, command: "run", exit: 1, output: "boom 0x1" });
+  }
+  const h = b.health();
+  assert.equal(h.repeatFails, 1);
+  assert.equal(h.holdsNoDep, 1);
+  assert.equal(h.byCol.blocked, 1);
+});
+
 test("only one of many processes gets a card", async () => {
   const f = file();
   board("app", f).add({ title: "Once", ready: true });

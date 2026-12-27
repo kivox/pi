@@ -494,6 +494,32 @@ export function createCore() {
         return void (await sh(bin("pio"), ["down", rest[0]]));
       }
     }
+    // Card #301: a fresh-session marker (written by the orchestrator extension after several failed
+    // rounds) means the session must be restarted brand-new (pio new), which reloads STATE.md instead
+    // of resuming a stuck session. Review (codex4): delete the marker only after a SUCCESSFUL restart,
+    // respect pause/off (leave the marker so a later resume acts), and cool down so a persistently
+    // failing session cannot trigger a restart storm every 20 s.
+    const freshDir = join(STATE, "fresh");
+    if (fs.existsSync(freshDir)) {
+      for (const f of fs.readdirSync(freshDir).filter((x) => x.endsWith(".json"))) {
+        const n = f.slice(0, -5);
+        const marker = readJson(join(freshDir, f), undefined);
+        if (!names().includes(n) || loop.paused || loop.off[n]) continue; // leave the marker
+        const lastFresh = (loop.fresh?.[n] ?? 0);
+        if (now - lastFresh < 30 * 60_000) continue; // cooldown: at most one fresh restart per 30 min
+        log("fresh", n, marker?.due ? `after ${marker.due} failed rounds` : "");
+        if (isUp(n)) await sh(bin("pio"), ["down", n]).catch(() => {});
+        const started = await sh(bin("pio"), ["new", n]).catch(() => ({}));
+        if (started?.ok || started?.status === 0) {
+          (loop.fresh ??= {})[n] = now;
+          saveLoop();
+          fs.rmSync(join(freshDir, f), { force: true }); // only clear on success; retry next pass otherwise
+          await say(n, `${n} was restarted fresh after repeated failed rounds. Its session reloaded from STATE.md.`, { route: "PLATFORM/daemon" }).catch(
+            () => {},
+          );
+        }
+      }
+    }
     for (const [n, b] of Object.entries(loop.by)) {
       if (b.running && now - b.running > 3 * 3600_000) b.running = 0; // its answer was lost
       if (b.running && now - b.running > 120_000 && !isUp(n)) {
