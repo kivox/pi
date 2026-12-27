@@ -3,6 +3,7 @@
 
 import { basename } from "node:path";
 import { attachment } from "../../lib/home.mjs";
+import { asReminder } from "../../lib/reminders.mjs";
 
 export function create(core, o) {
   const token = core.secret(o.token_file);
@@ -86,6 +87,8 @@ export function create(core, o) {
     if (!text) return send("", "I can read text, photos, files and voice notes.");
     const from = core.origin(NAME, m.reply_to_message?.message_id);
     if (from?.startsWith("q:")) return send("", await core.answer(from.slice(2), { text }, NAME));
+    const reminder = asReminder(text);
+    if (reminder) return send("", await core.command(...reminder));
     let to = from || core.chat.target;
     const c = /^[/@]([a-z0-9_]+)(?:@\w+)?[:,]?\s*([\s\S]*)$/i.exec(text);
     if (c) {

@@ -5,6 +5,9 @@ A [pi](https://github.com/badlogic/pi-mono) package that runs several project or
 - **Orchestrators:** one long-lived pi session per project, each with its own charter and state, talking to the others.
 - **Board:** a shared SQLite kanban with claims and dependencies (`board` tool, `/board`).
 - **Owner line:** say, ask, approve and send files to Telegram or Discord without blocking (`owner`).
+- **Reminders:** `remind 14 Jan 09:00 text`, `remind tomorrow 08:00 text`, `remind in 2h text`, `reminders`, `forget N`, in chat or
+  as `pio remind ...`. Times are the machine's. Scripts hand in dated items in `ORCH_STATE/reminders-import.json`:
+  `{"some-id": {"at": "2027-01-14 09:00", "text": "..."}}`. The same id never repeats; a new date replaces the old one.
 - **Routing:** `auto/*` virtual models that fail over between providers and remember who is out of quota.
 - **Seats:** jobs for other coding CLIs, scheduled against their quota windows (`seat`, `avail`).
 - **Offload:** tests, vet, lint and type checks run on idle build machines (`offload`, `shims/`).

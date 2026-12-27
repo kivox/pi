@@ -17,6 +17,7 @@ Code is in the package; everything personal is in `ORCHESTRA_HOME` (default `~/o
 | A CLI account                            | `seats.json`; a quota reading in `lib/probes.py`                                                                                                                                       |
 | A chat app                               | a module with `create(core, options)`, named by path in `config.json` `channels`                                                                                                       |
 | A daemon job or chat command             | a module with `default(core)` in `plugins`: `core.addCommand(name, about, run)`, `core.every(ms, run)`                                                                                 |
+| A reminder for the owner                 | `pio remind tomorrow 08:00 TEXT`; a script writes `reminders-import.json` in the state folder: `{"id": {"at": "YYYY-MM-DD HH:MM", "text": "..."}}`                                     |
 
 Channel modules return `name`, `quiet`, `start()`, `say(agent, text, {replyTo})`, `ask(question)`, and optionally `settle(question, ref, answer)` and `stop()`. They must check the sender against the owner's ids before calling `core.deliver` or `core.answer`: whoever passes that check controls every agent.
 

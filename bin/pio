@@ -3,6 +3,7 @@
 #   pio [NAME]            open an orchestrator here (default hq), continuing its last session
 #   pio up [NAME...]      start orchestrators in the herdr workspace "orchestra" (default: hq)
 #   pio send NAME TEXT    message an orchestrator, starting it first if needed
+#   pio remind WHEN TEXT | reminders | forget N    reminders sent to your chat apps when due
 #   pio ask NAME TEXT     the same, and wait up to 5 minutes for the answer
 #   pio status | down NAME... | read NAME | new NAME (fresh session) | heal (recycle idle orchestrators older than the pi binary)
 set -euo pipefail
@@ -43,6 +44,7 @@ start() { # NAME: starts it in a herdr tab and waits until it can be messaged
 }
 case "${1:-hq}" in
   run) shift; launch "$@";;
+  remind|reminders|forget) exec "${PIO%/*}/remind" "$@";;
   new) shift; n=${1:?name}; known "$n"; launch "$n" --name "$n";;
   up) shift; [ $# -gt 0 ] || set -- hq; if [ "$1" = all ]; then mapfile -t all < <(names); set -- "${all[@]}"; fi; rc=0; for n in "$@"; do start "$n" || rc=1; done; exit $rc;;
   send) n=${2:?name}; t=${3:?text}; start "$n" >&2; exec "${IC[@]}" send --name "${PIO_FROM:-$(whoami)}" --to "$n" --text "$t";;
@@ -61,6 +63,6 @@ case "${1:-hq}" in
       echo "recycle $n"; "$PIO" down "$n" && "$PIO" up "$n" || rc=1
     done
     exit $rc;;
-  -h|--help|help) sed -n '2,9p' "$0";;
+  -h|--help|help) sed -n '2,10p' "$0";;
   *) launch "$1";;
 esac

@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 // options: token_file, guild, owners (user ids) or owners_file (JSON with owner_ids), category (default "ORCHESTRA")
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, GatewayIntentBits } from "discord.js";
 import { attachment, STATE, writeJson } from "../../lib/home.mjs";
+import { asReminder } from "../../lib/reminders.mjs";
 import { commands, slash } from "../discord-commands.mjs";
 import { mention, pingOnSay, projectNames, reconcile, refresh } from "../discord-layout.mjs";
 
@@ -92,6 +93,8 @@ export function create(core, o) {
     if (!text) return;
 
     if (from?.startsWith("q:")) return m.reply(await core.answer(from.slice(2), { text }, NAME));
+    const reminder = asReminder(text);
+    if (reminder) return m.reply(await core.command(...reminder));
     const c = /^!(\w+)\s*([\s\S]*)$/.exec(text);
     if (c) return m.reply(`\`\`\`\n${(await core.command(c[1].toLowerCase(), c[2])).slice(0, 1850)}\n\`\`\``);
     m.channel.sendTyping().catch(() => {});
@@ -175,7 +178,7 @@ export function create(core, o) {
     quiet: o.quiet ?? false,
     async say(agent, text, { replyTo, files, loud, route, mention: pingOwner = false } = {}) {
       const target = rooms[route ?? (loud ? "COMMAND/alerts" : "")];
-      if (target) text = `**${agent}** · ${text}`;
+      if (target && agent) text = `**${agent}** · ${text}`;
       // Only what needs the owner's action or answer pings them (ask/approve, or an explicit mention):
       // round reports, progress and plain says must not. pingOnSay holds the rule; the tests pin it.
       const needsOwner = pingOnSay({ mention: pingOwner, loud, route, replyTo });

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { openBoard } from "../lib/board.mjs";
 import { config, ensure, HOME, names, PACKAGE, projects, readJson, STATE, secret, sendable, toInbox, writeJson } from "../lib/home.mjs";
 import { redact } from "../lib/redact.mjs";
+import * as reminders from "../lib/reminders.mjs";
 
 export const log = (...a) => console.log(...a);
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -233,6 +234,9 @@ export function createCore() {
         return answer(id, { text: t.join(" ") });
       },
     ],
+    remind: ["Set a reminder: remind tomorrow 08:00 TEXT", (_n, arg) => reminders.run("remind", arg).text],
+    reminders: ["List your reminders", () => reminders.run("reminders").text],
+    forget: ["Drop a reminder: forget N", (n) => reminders.run("forget", n).text],
     seats: ["Accounts and quota", async () => (await sh(bin("seat"), ["status"], 20_000)).text],
     pause: ["Pause work rounds: all, or one name", (n) => pause(n, true)],
     resume: ["Resume work rounds: all, or one name", (n) => pause(n, false)],
@@ -387,6 +391,34 @@ export function createCore() {
         o.retryAt = Date.now() + 5000 * 2 ** (o.tries - 1);
         writeJson(p, o);
       }
+    }
+  }
+
+  // ---------- reminders ----------
+  // Every channel gets each one once: those that took it are noted on disk, the rest are tried again.
+  const told = new Set(); // so a state file that cannot be written does not repeat a message every pass
+  let importProblem = "";
+  async function remind() {
+    const { items, problem } = reminders.due();
+    if (problem && problem !== importProblem) log("reminders", problem);
+    importProblem = problem;
+    for (const r of items) {
+      const text = redact(reminders.message(r));
+      let failed = !channels.length;
+      for (const c of channels) {
+        if (r.sentVia.includes(c.name)) continue;
+        const tag = `${r.key} ${r.at} ${c.name}`;
+        try {
+          if (!told.has(tag)) await c.say("", text, { loud: true, mention: true });
+          told.add(tag);
+          reminders.sent(r.key, r.at, c.name);
+        } catch (e) {
+          failed = true;
+          log(`${c.name} reminder`, e.message);
+        }
+      }
+      if (failed) reminders.retry(r.key, r.at);
+      else reminders.finish(r.key, r.at);
     }
   }
 
@@ -601,6 +633,7 @@ export function createCore() {
         },
         "outbox",
       );
+      void core.every(10_000, remind, "reminders");
       void core.every(20_000, rounds, "rounds");
       void core.every(60_000, silence, "silence");
     },

@@ -1,0 +1,12 @@
+#!/usr/bin/env node
+// remind - reminders from the shell (pio remind ...). The daemon sends each to your chat apps when it is due.
+//   remind 14 Jan 09:00 TEXT | remind tomorrow 08:00 TEXT | remind in 2h TEXT
+//   reminders      the list
+//   forget N       drop one
+import { run } from "../lib/reminders.mjs";
+
+const argv = process.argv.slice(2);
+const word = ["remind", "reminders", "forget"].includes(argv[0]) ? argv.shift() : "remind";
+const r = run(word, argv.join(" "));
+console[r.ok ? "log" : "error"](r.text);
+process.exitCode = r.ok ? 0 : 2;
