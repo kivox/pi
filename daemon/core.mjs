@@ -305,10 +305,14 @@ export function createCore() {
     // A stopped round retries on the next model within a minute (the router moves families); only repeated
     // failures back off. 15/30/60/120 min of idle after every stop was a stall multiplier (card #172).
     const minutes = o.failed ? Math.min(120, 2 ** (b.fails - 1)) : round.minutes;
-    Object.assign(b, { next: Date.now() + minutes * 60_000, running: 0 });
+    // Floor (card #170): an orchestrator with ready cards or a doing card is never parked more than an hour
+    // out — a 505-minute wait with work waiting was how two sessions stayed dead for hours unnoticed.
+    const waiting = withBoard(o.agent, (board) => board.cards({ project: o.agent }).some((c) => c.col === "ready" || c.col === "doing"));
+    const capped = waiting ? Math.min(minutes ?? 60, 60) : minutes;
+    Object.assign(b, { next: Date.now() + capped * 60_000, running: 0 });
     saveLoop();
     if (!o.routes?.length && (round.text || o.failed))
-      await say(o.agent, `${round.text}\n(next round in ${minutes} min)`, { route: o.failed ? "PLATFORM/alerts" : "COMMAND/results" }).catch(() => {});
+      await say(o.agent, `${round.text}\n(next round in ${capped} min)`, { route: o.failed ? "PLATFORM/alerts" : "COMMAND/results" }).catch(() => {});
   }
   const sending = new Set();
   const recentSaid = new Map(); // channel+text -> last sent ms, for the 60 s turn-reply dedupe (card #183)
@@ -423,6 +427,30 @@ export function createCore() {
       if ((b.next ?? 0) > now && !b.running && !b.fails && !isUp(n) && fs.existsSync(join(STATE, "inbox", n)) && fs.readdirSync(join(STATE, "inbox", n)).length)
         b.next = now;
     }
+    // Liveness (card #170): a session whose pid is gone or whose live record says down for over ten minutes
+    // is brought back, unless it is intentionally stopped (loop.off) or memory is short. Two failed
+    // restarts escalate to the owner; one is logged only.
+    const dead = names().filter((n) => {
+      if (loop.off[n] || P.orchestrators[n]?.loop === false) return false;
+      const rec = readJson(join(STATE, "live", `${n}.json`), {});
+      return !isUp(n) && (rec.up === false || !rec.pid) && now - (rec.at ?? 0) > 10 * 60_000;
+    });
+    if (dead.length && free >= cfg.min_free_mb) {
+      for (const n of dead) {
+        await sh(bin("pio"), ["up", n]).catch(() => {});
+        const tries = ((loop.restarts ??= {})[n] = ((loop.restarts ??= {})[n] ?? 0) + 1);
+        saveLoop();
+        log("restart", n, `try ${tries}`);
+        await say(n, `${n} was down and has been restarted (try ${tries}).`, { route: "PLATFORM/daemon" }).catch(() => {});
+        if (tries >= 2)
+          await say(n, `${n} failed to come back after ${tries} restarts. Look at its tab in herdr.`, {
+            loud: true,
+            route: "PLATFORM/daemon",
+            mention: true,
+          }).catch(() => {});
+      }
+    }
+    for (const n of names()) if (isUp(n) && loop.restarts?.[n]) delete loop.restarts[n];
     if (loop.paused || free < cfg.min_free_mb) return;
     const busy = new Set([
       ...up.filter(([, l]) => l.busy).map(([n]) => n),
