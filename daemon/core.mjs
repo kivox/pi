@@ -298,20 +298,22 @@ export function createCore() {
         if (!old || (r.id && !old.id) || (r.id && old.id)) byChannel.set(r.via, r);
       }
     }
-    const sent = (o.delivered ?? 0) + byChannel.size;
     let ok = 0;
-    for (const r of byChannel.values()) {
-      const c = channels.find((x) => x.name === r.via);
-      if (!c) {
+    try {
+      for (const r of byChannel.values()) {
+        const c = channels.find((x) => x.name === r.via);
+        if (!c) {
+          ok++;
+          continue;
+        }
+        // A throw must propagate (dispatch retries with backoff); delivered still counts the routes
+        // that already succeeded, so the retry resumes after them instead of replaying.
+        await c.say(o.agent, round.text, { replyTo: r.id });
         ok++;
-        continue;
       }
-      // Count before sending: a throw must propagate (dispatch retries with backoff), and routes after
-      // the failure stay undelivered because delivered stops advancing at the first throw.
-      await c.say(o.agent, round.text, { replyTo: r.id });
-      ok++;
+    } finally {
+      o.delivered = (o.delivered ?? 0) + ok;
     }
-    o.delivered = (o.delivered ?? 0) + ok;
     if (!o.loop) return;
     const b = (loop.by[o.agent] ??= {});
     withBoard(o.agent, (board) => board.roundResult(round.text, o.failed, b.running));
@@ -452,11 +454,11 @@ export function createCore() {
     });
     if (dead.length && free >= cfg.min_free_mb) {
       for (const n of dead) {
-        const started = await sh(bin("pio"), ["up", n]).catch(() => null);
+        const started = await sh(bin("pio"), ["up", n]);
         const tries = ((loop.restarts ??= {})[n] = ((loop.restarts ??= {})[n] ?? 0) + 1);
         saveLoop();
-        log("restart", n, `try ${tries} ${started ? "issued" : "failed"}`);
-        await say(n, `${n} was down; restart ${started ? "issued" : "failed"} (try ${tries}).`, { route: "PLATFORM/daemon" }).catch(() => {});
+        log("restart", n, `try ${tries} ${started.ok ? "issued" : "failed"}`);
+        await say(n, `${n} was down; restart ${started.ok ? "issued" : "failed"} (try ${tries}).`, { route: "PLATFORM/daemon" }).catch(() => {});
         if (tries >= 2)
           await say(n, `${n} failed to come back after ${tries} restarts. Look at its tab in herdr.`, {
             loud: true,

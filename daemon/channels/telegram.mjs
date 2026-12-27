@@ -111,8 +111,8 @@ export function create(core, o) {
       // Only this addressee's questions, capped at five (review finding 8: no cross-project leak).
       const open = core
         .open()
-        .filter((q) => !n || q.agent === n)
-        .slice(0, 5)
+        .filter((q) => !to || q.agent === to)
+        .slice(-5)
         .map((q) => `${q.id}: ${String(q.question).replace(/\s+/g, " ").slice(0, 120)}`);
       header += open.length
         ? `\nNo reply target. Open questions:\n${open.join("\n")}\nDo not guess which one it answers; ask with option buttons.`
