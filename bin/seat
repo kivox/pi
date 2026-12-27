@@ -114,11 +114,20 @@ function resetFrom(text) {
   if ((m = /retryAfterMs"?\s*[:=]\s*(\d+)/.exec(t))) return now() + Math.floor(+m[1] / 1000);
   if ((m = /retry_after"?\s*[:=]\s*(\d+)/i.exec(t))) return now() + +m[1];
 }
-function classify(id, r) {
+// A quota or wallet limit is hit per ACCOUNT, not per tool: cool every seat sharing the
+// account, so zcode/zai/cline-style siblings do not each re-discover the same wall.
+// A run pinned to one model, or a reason naming a model family, may be model-scoped
+// (a spent sonnet window says nothing about other models) and stays seat-local.
+function coolShared(id, until, reason, model) {
+  const s = REG.seats[id];
+  if (!s?.account || model || /\b(opus|sonnet|haiku)\b/i.test(reason)) return cool(id, until, reason);
+  for (const [oid, os] of Object.entries(REG.seats)) if (os.account === s.account) cool(oid, until, reason);
+}
+function classify(id, r, model) {
   if (r.ok) return "ok";
   const t = `${r.error ?? ""}\n${(r.err ?? "").slice(-3000)}`;
   if (r.timedOut) return "timeout";
-  if (LIMIT.test(t)) { const u = resetFrom(t); cool(id, u && u > now() ? u : now() + 1800, (t.match(LIMIT)?.[0] ?? "limit") + (u ? "" : " (reset unknown, retry in 30 min)")); return "limited"; }
+  if (LIMIT.test(t)) { const u = resetFrom(t); coolShared(id, u && u > now() ? u : now() + 1800, (t.match(LIMIT)?.[0] ?? "limit") + (u ? "" : " (reset unknown, retry in 30 min)"), model); return "limited"; }
   if (AUTH.test(t)) { cool(id, now() + 6 * 3600, "signed out"); return "auth"; }
   return "error";
 }
@@ -133,7 +142,7 @@ async function killTree(p) {
 }
 // Read mode is enforced by the kernel, not by each agent's settings: the whole disk is read-only except the folders the CLIs
 // keep their own state in, and SSH keys and stored secrets are hidden.
-const RW = [".cache", ".local/state", ".local/share/opencode", ".local/share/pnpm", ".config/opencode", ".codex", ".codex-1", ".codex-2", ".codex-3", ".codex-4", ".claude", ".claude.json", ".claude-account-0", ".claude-account-1", ".claude-account-2", ".claude-account-3", ".agy-accounts", ".gemini", ".commandcode", ".command-code", ".dsh", ".pi", ".grok", ".opencode", ".npm", ".kiro", ".vibe", ".vibe-accounts", ".local/share/kiro-cli"];
+const RW = [".cache", ".local/state", ".local/share/opencode", ".local/share/pnpm", ".local/share/goose", ".config/opencode", ".config/goose", ".codex", ".codex-1", ".codex-2", ".codex-3", ".codex-4", ".claude", ".claude.json", ".claude-account-0", ".claude-account-1", ".claude-account-2", ".claude-account-3", ".agy-accounts", ".gemini", ".commandcode", ".command-code", ".dsh", ".pi", ".grok", ".opencode", ".npm", ".kiro", ".vibe", ".vibe-accounts", ".zcode", ".local/share/kiro-cli"];
 const HIDE = [".ssh", ".gnupg", ".aws", "ops/secrets"];
 const TMP = process.env.TMPDIR?.startsWith(H) ? process.env.TMPDIR : join(H, ".cache/orchestra/tmp");
 fs.mkdirSync(TMP, { recursive: true, mode: 0o700 });
@@ -257,7 +266,7 @@ async function run(o, prompt) {
     if (x.none || x.timeout) return { code: failed ? 1 : 75, none: !failed, text: x.timeout ? "seat: every matching seat is busy or memory is short" : `seat: nothing available for ${o.seat ?? o.class}. ${tried.join("; ")}` };
     const t0 = Date.now(); let r;
     try { r = await RUN[x.s.kind](x, task, { ...o, started: x.started }); } catch (e) { r = { ok: false, error: String(e) }; } finally { x.release(); }
-    const outcome = classify(x.id, r); const secs = Math.round((Date.now() - t0) / 1000);
+    const outcome = classify(x.id, r, x.model); const secs = Math.round((Date.now() - t0) / 1000);
     ledger({ id: o.id, seat: x.id, vendor: x.s.vendor, class: o.class, mode: o.mode, cwd: o.cwd, model: r.model ?? x.model, session: r.session, usage: r.usage, secs, outcome, error: outcome === "ok" ? undefined : String(r.error).slice(0, 300) });
     if (outcome === "ok") return { code: 0, text: `${r.text}\n\n[seat ${x.id} | vendor ${x.s.vendor} | ${r.model ?? x.model ?? "default model"} | ${secs}s${r.note ? ` | ${r.note}` : ""}${tried.length ? ` | after ${tried.join("; ")}` : ""}]` };
     tried.push(`${x.id} ${outcome}`); skip.add(x.id); failed ||= outcome === "error";
