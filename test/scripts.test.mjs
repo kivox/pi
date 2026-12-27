@@ -99,3 +99,41 @@ test("an orchestrator is up only when its own live record says so", (t) => {
   const out = execFileSync("bash", ["-c", script, "_", join(root, "bin/pio")], { env: { ...process.env, S: join(home, "state") }, encoding: "utf8" });
   assert.equal(out, "");
 });
+
+test("pio passes an orchestrator's fixed args on every start, also when it continues a session", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "pio-args-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const put = (path, body, mode) => {
+    mkdirSync(join(home, path, ".."), { recursive: true });
+    writeFileSync(join(home, path), body, { mode });
+  };
+  put("orch/projects.json", '{"orchestrators":{"safe":{"args":["--tools","owner,mcp__a__*"]},"free":{}}}');
+  put("orch/safe/AGENTS.md", "x");
+  put("orch/free/AGENTS.md", "x");
+  put("bin/pi", "#!/bin/bash\nprintf '%s|' \"$@\"\n", 0o755);
+  const env = {
+    ...process.env,
+    HOME: home,
+    ORCHESTRA_HOME: join(home, "orch"),
+    ORCH_STATE: join(home, "state"),
+    PATH: `${join(home, "bin")}:${process.env.PATH}`,
+  };
+  // pio puts its shims folder first in PATH; the fake pi has to win for this test.
+  const run = (...args) =>
+    execFileSync("bash", ["-c", 'pi() { "$HOME/bin/pi" "$@"; }; export -f pi; exec "$0" "$@"', join(root, "bin/pio"), ...args], { env, encoding: "utf8" });
+  assert.equal(run("run", "safe", "--name", "safe"), "--tools|owner,mcp__a__*|--name|safe|");
+  assert.equal(run("run", "free", "--name", "free"), "--name|free|");
+  put(`.pi/agent/sessions/--${join(home, "orch/safe").slice(1).replaceAll("/", "-")}--/1.jsonl`, "{}");
+  assert.equal(run("run", "safe"), "--tools|owner,mcp__a__*|--continue|");
+
+  put("secret/file", "x");
+  put("orch/hid/AGENTS.md", "x");
+  put("orch/projects.json", '{"orchestrators":{"hid":{"hide":["~/secret","~/missing"],"args":["--x"]}}}');
+  put("bin/bwrap", "#!/bin/bash\nprintf '%s|' bwrap \"$@\"\n", 0o755);
+  const boxed = execFileSync(
+    "bash",
+    ["-c", 'bwrap() { "$HOME/bin/bwrap" "$@"; }; export -f bwrap; exec "$0" "$@"', join(root, "bin/pio"), "run", "hid", "--name", "hid"],
+    { env, encoding: "utf8" },
+  );
+  assert.equal(boxed, `bwrap|--dev-bind|/|/|--tmpfs|${join(home, "secret")}|pi|--x|--name|hid|`);
+});

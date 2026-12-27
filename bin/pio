@@ -19,8 +19,11 @@ launch() { # NAME [pi args]: runs pi in the foreground as that orchestrator
   local n=$1; shift; known "$n"; cd "$R/$n"
   while IFS='=' read -r k v; do [ -n "$k" ] && export "$k=$v"; done < <(jq -r --arg n "$n" '.orchestrators[$n].env // {} | to_entries[] | "\(.key)=\(.value)"' "$R/projects.json")
   export ORCH_NAME=$n ORCH_AGENT=$n OPENVIKING_PEER_ID=$n TMPDIR="$HOME/.cache/orchestra/tmp"; mkdir -p "$TMPDIR" "$S/up"; export PATH="${PIO%/bin/pio}/shims:$PATH"; echo $$ > "$S/up/$n"  # pi replaces this shell, so the pid stays right
-  if [ $# -eq 0 ] && compgen -G "$HOME/.pi/agent/sessions/$(printf -- '--%s--' "$(pwd | sed 's#^/##; s#/#-#g')")/*.jsonl" >/dev/null; then exec pi --continue; fi
-  exec pi "$@"
+  local fixed=(); mapfile -t fixed < <(jq -r --arg n "$n" '.orchestrators[$n].args // [] | .[]' "$R/projects.json")  # limits such as --tools apply to every start
+  local box=() dir; while read -r dir; do [ -d "$dir" ] && box+=(--tmpfs "$dir"); done < <(jq -r --arg n "$n" --arg h "$HOME" '.orchestrators[$n].hide // [] | .[] | sub("^~"; $h)' "$R/projects.json")
+  if [ ${#box[@]} -gt 0 ]; then box=(bwrap --dev-bind / / "${box[@]}"); fi  # hidden folders are empty for pi and everything it starts; without bwrap it does not start
+  if [ $# -eq 0 ] && compgen -G "$HOME/.pi/agent/sessions/$(printf -- '--%s--' "$(pwd | sed 's#^/##; s#/#-#g')")/*.jsonl" >/dev/null; then exec "${box[@]}" pi "${fixed[@]}" --continue; fi
+  exec "${box[@]}" pi "${fixed[@]}" "$@"
 }
 start() { # NAME: starts it in a herdr tab and waits until it can be messaged
   local n=$1 ws out pane; known "$n"; is_up "$n" && return 0
@@ -45,7 +48,7 @@ case "${1:-hq}" in
   send) n=${2:?name}; t=${3:?text}; start "$n" >&2; exec "${IC[@]}" send --name "${PIO_FROM:-$(whoami)}" --to "$n" --text "$t";;
   ask) n=${2:?name}; t=${3:?text}; start "$n" >&2; exec "${IC[@]}" ask --name "${PIO_FROM:-$(whoami)}" --to "$n" --text "$t" --timeout-ms 300000;;
   read) herdr pane read "$(herdr pane list | jq -r --arg n "${2:?name}" --arg d "$R/${2}" '.result.panes[]|select(.label==$n or .name==$n or .cwd==$d)|.pane_id' | head -1)" --source recent-unwrapped --lines "${3:-60}";;
-  down) shift; for n in "$@"; do known "$n"; f="$S/up/$n"; p=$(cat "$f" 2>/dev/null || true); if [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = pi ]; then kill "$p"; echo "$n stopped"; else echo "$n is not running"; fi; done;;
+  down) shift; for n in "$@"; do known "$n"; if is_up "$n"; then kill "$(jq -r .pid "$S/live/$n.json")"; echo "$n stopped"; else echo "$n is not running"; fi; done;;
   status) for n in $(names); do is_up "$n" && echo "up    $n" || echo "      $n"; done; "${PIO%/*}/avail" | head -1; "${PIO%/*}/seat" status | tail -1;;
   heal) # Recycle only an idle orchestrator whose process started before the current pi binary. Busy ones keep running.
     bin=$(command -v pi); bin_m=$(stat -c %Y "$bin"); rc=0
