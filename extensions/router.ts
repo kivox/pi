@@ -35,6 +35,9 @@ const REPLAY_400 = /thought_signature|schema_invalid|currently unavailable|missi
 // frees up in seconds: a tiny park so the next call tries the next model, and not the hour a generic
 // "limit" word would otherwise earn.
 const CONCURRENCY = /concurrency (?:limit|cap)|too many concurrent|already .{0,20}running/i;
+// Pi maps finish_reason content_filter to a hard error and does not retry it. The same prompt
+// often succeeds on the next model, so park briefly and fail over instead of stopping the turn.
+const FILTER = /content_filter|content filter/i;
 // Seconds to leave a model alone after an error; the gateway's own hint wins.
 function pause(err: string): number {
   const ms = /retryAfterMs"?\s*[:=]\s*(\d+)/.exec(err);
@@ -243,6 +246,7 @@ export default function (pi: ExtensionAPI) {
       !GONE.test(err) &&
       !CONCURRENCY.test(err) &&
       !REPLAY_400.test(err) &&
+      !FILTER.test(err) &&
       !/\b(408|429|5\d\d)\b|timeout|timed out|overloaded|ECONNRESET|fetch failed|rate limit/i.test(err)
     )
       return;
@@ -263,7 +267,9 @@ export default function (pi: ExtensionAPI) {
           ? "rejects replayed calls (thought signature)"
           : CONCURRENCY.test(err)
             ? "is at its concurrency cap"
-            : "is failing";
+            : FILTER.test(err)
+              ? "filtered the request"
+              : "is failing";
     return { message: { ...m, errorMessage: `provider returned error: ${key} ${why}` } };
   });
   // The gateway keeps a conversation on one seat, and so on one prompt cache, by this header.
