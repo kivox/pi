@@ -23,6 +23,10 @@ function parked(key: string): number {
 }
 const QUOTA = /insufficient|budget|balance|credit|weekly|monthly|usage.?limit|quota|allowance|key limit|limit exceeded \(total|out of .{0,12}funds|1308/i;
 const GONE = /\b(401|403|404|410)\b|model .{0,50}(?:not found|no longer available|not available)|not entitled|reached its end|DEGRADED|unauthori/i;
+// Google's thought-signature validator rejects replayed functionCall parts that lost their signature
+// (pi-ai drops signatures unless provider+model match, so any replay after a switch or failover 400s).
+// A protocol 400 like this is the provider's fault: park the model and let the next one take the turn.
+const REPLAY_400 = /thought_signature|missing a thought|functionCall parts/i;
 // A provider's own per-account concurrency cap ('Concurrency limit reached: 3 of 3 requests running')
 // frees up in seconds: a tiny park so the next call tries the next model, and not the hour a generic
 // "limit" word would otherwise earn.
@@ -166,11 +170,12 @@ export default function (pi: ExtensionAPI) {
     if (/abort/i.test(m.errorMessage)) return;
     const key = `${m.provider}/${m.model}`,
       err = m.errorMessage;
-    if (/\b400\b/.test(err) && !QUOTA.test(err)) return;
+    if (/\b400\b/.test(err) && !QUOTA.test(err) && !REPLAY_400.test(err)) return;
     if (
       !QUOTA.test(err) &&
       !GONE.test(err) &&
       !CONCURRENCY.test(err) &&
+      !REPLAY_400.test(err) &&
       !/\b(408|429|5\d\d)\b|timeout|timed out|overloaded|ECONNRESET|fetch failed|rate limit/i.test(err)
     )
       return;
@@ -181,9 +186,11 @@ export default function (pi: ExtensionAPI) {
       ? "is out of allowance"
       : GONE.test(err)
         ? "is unavailable"
-        : CONCURRENCY.test(err)
-          ? "is at its concurrency cap"
-          : "is failing";
+        : REPLAY_400.test(err)
+          ? "rejects replayed calls (thought signature)"
+          : CONCURRENCY.test(err)
+            ? "is at its concurrency cap"
+            : "is failing";
     return { message: { ...m, errorMessage: `provider returned error: ${key} ${why}` } };
   });
   // The gateway keeps a conversation on one seat, and so on one prompt cache, by this header.
