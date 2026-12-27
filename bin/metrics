@@ -74,7 +74,8 @@ function lines() {
       add("orchestra_card_transitions_total", { orchestrator: r.project }, r.n);
     // Cycle time is created -> the transition INTO done; card.updated is touched by later notes.
     const week = Date.now() / 1000 - 7 * 86400;
-    for (const r of db.prepare(`SELECT c.project project, AVG(l.at - c.created) s FROM log l JOIN card c ON c.id = l.card WHERE l.text LIKE '% -> done%' AND l.at > ? GROUP BY c.project`).all(week))
+    const done = cols.map((c) => `l.text LIKE '${c} -> done%'`).join(" OR ");
+    for (const r of db.prepare(`SELECT c.project project, AVG(l.at - c.created) s FROM log l JOIN card c ON c.id = l.card WHERE (${done}) AND l.at > ? GROUP BY c.project`).all(week))
       add("orchestra_card_cycle_seconds", { orchestrator: r.project }, Math.round(r.s ?? 0));
   } catch {
     out.push("# board.db unreadable: card metrics skipped");

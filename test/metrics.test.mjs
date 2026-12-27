@@ -76,7 +76,7 @@ test("a live board.db yields card state, transition and cycle series", () => {
   db.prepare("INSERT INTO card (id, title, project, col, created, updated) VALUES (1, 't', 'a', 'done', ?, ?)").run(t0 - 3600, t0 + 1);
   db.prepare("INSERT INTO card (id, title, project, col, created, updated) VALUES (2, 'old', 'a', 'done', ?, ?)").run(t0 - 30 * 86400, t0 - 8 * 86400); // done 8 days ago: outside the window
   db.prepare("INSERT INTO log (card, at, text) VALUES (1, ?, 'ready -> done: proven')").run(t0 - 3599);
-  db.prepare("INSERT INTO log (card, at, text) VALUES (1, ?, 'note: see foo -> bar')").run(t0 - 3000); // note, not a transition
+  db.prepare("INSERT INTO log (card, at, text) VALUES (1, ?, 'note: see ready -> done in the log')").run(t0 - 3000); // a note containing " -> done" must not distort the cycle
   db.close();
   const out = scrape();
   assert.match(out, /orchestra_card_state\{orchestrator="a",state="done"\} 2/);
