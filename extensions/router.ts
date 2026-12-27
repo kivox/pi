@@ -73,6 +73,19 @@ const sizeOf = (messages: readonly unknown[]) => {
   }
 };
 
+// JSON text overstates a session (tool details, signatures): 1,096k estimated against 473k counted by the provider stopped
+// harness for good, because only a spent 4M model still "fitted". The provider's own count of the last answer is better.
+// Old counts stay in messages kept by a compaction, so the smaller of the two wins.
+export function needOf(messages: readonly unknown[]): number {
+  const estimate = sizeOf(messages) * 1.1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i] as { role?: string; stopReason?: string; usage?: { totalTokens?: number } };
+    if (m?.role !== "assistant" || m.stopReason === "error" || !m.usage?.totalTokens) continue;
+    return Math.min(estimate, (m.usage.totalTokens + sizeOf(messages.slice(i + 1))) * 1.1) + 12000;
+  }
+  return estimate + 12000;
+}
+
 // The first `k` models of a route are equals from different vendors. Each session starts at its own one, so parallel agents
 // use many models and rate limits at once instead of queueing for the same one.
 function spread(chain: string[], k = 0, id: string) {
@@ -86,7 +99,7 @@ function spread(chain: string[], k = 0, id: string) {
 
 async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: ExtensionContext) {
   const failed = request.failed && `${request.failed.model.provider}/${request.failed.model.id}`;
-  const need = sizeOf(request.messages) * 1.1 + 12000;
+  const need = needOf(request.messages);
   const usable = chain
     .map((key, rank) => ({ key, rank, model: ctx.modelRegistry.find(...split(key)) }))
     .filter((c) => c.model && ctx.modelRegistry.hasConfiguredAuth(c.model) && (c.model.contextWindow ?? 0) >= need);

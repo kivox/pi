@@ -241,3 +241,14 @@ test("request errors pass through and a lone cooling model waits interruptibly",
   controller.abort();
   await assert.rejects(pending, { name: "AbortError" });
 });
+
+test("the router sizes a session by the provider's count, not by its JSON text", async () => {
+  const { needOf } = await createJiti(import.meta.url).import("../extensions/router.ts");
+  const tool = { role: "toolResult", content: [], details: "x".repeat(3_600_000) };
+  const answer = { role: "assistant", stopReason: "stop", usage: { totalTokens: 473_000 }, content: [] };
+  assert.ok(needOf([tool]) > 1_048_576, "without a count the text estimate stands");
+  assert.ok(needOf([tool, answer]) < 600_000, "a counted session still fits a 1M model");
+  assert.ok(needOf([answer, tool]) > 1_048_576, "text after the last count is added");
+  assert.ok(needOf([answer]) < 13_000, "an old count kept by a compaction does not inflate a small session");
+  assert.ok(needOf([tool, answer, { role: "assistant", stopReason: "error", usage: { totalTokens: 0 } }]) < 600_000, "failed answers are skipped");
+});
