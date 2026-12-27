@@ -231,8 +231,9 @@ test("request errors pass through and a lone cooling model waits interruptibly",
   const ctx = { model: { provider: "auto", id: "free" }, modelRegistry: { find: () => model, hasConfiguredAuth: () => true } };
   const fail = (errorMessage) =>
     pi.emit("message_end", { message: { role: "assistant", stopReason: "error", provider: "c", model: "free", errorMessage } }, ctx);
-  assert.equal(await fail("400 parameter not supported"), undefined);
-  assert.equal(await fail("invalid input"), undefined);
+  // An unexplained 400 is retried on another model (a gateway may report a dead model as a 400).
+  assert.match((await fail("400 parameter not supported")).message.errorMessage, /retrying on another model/);
+  assert.equal(await fail("invalid input"), undefined); // a non-400 client error still passes through
   assert.equal((await pi.models.free.route({ messages: [] }, ctx)).model.id, "free");
   await fail("503 overloaded");
   const controller = new AbortController();

@@ -103,3 +103,19 @@ test("questions, approvals and routing through channels", async () => {
   assert.match(await core.command("nonsense"), /Orchestrators: hq, app/);
   setTimeout(() => process.exit(), 200).unref(); // the timers in core keep running
 });
+
+test("a pipe-joined options string splits into real options, and a button click answers with exactly one", async () => {
+  const seen = [];
+  const channel = { name: "desk", quiet: false, say: async (a, t) => seen.push(t), ask: async (q) => (seen.push(q), `m-${q.id}`) };
+  const core = createCore();
+  core.addChannel(channel);
+  core.start();
+  // The garbled-answer bug: a caller passing one pipe-joined string made one giant button.
+  toOutbox({ kind: "ask", agent: "app", text: "Which?", options: "Paper-test only|Skip it|Mine it" });
+  await until(() => core.open().some((x) => x.question === "Which?"));
+  const q = core.open().find((x) => x.question === "Which?");
+  assert.deepEqual(q.options, ["Paper-test only", "Skip it", "Mine it"]);
+  assert.match(await core.answer(q.id, { index: 2 }, "desk"), /Mine it/);
+  const settled = JSON.parse(readFileSync(join(process.env.ORCH_STATE, "questions", `${q.id}.json`), "utf8"));
+  assert.equal(settled.answer, "Mine it"); // the settled answer is the one option, not the list
+});

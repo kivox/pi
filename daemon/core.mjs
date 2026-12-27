@@ -112,15 +112,20 @@ export function createCore() {
       .filter((q) => q && !q.answer)
       .sort((a, b) => a.at - b.at);
   async function ask(o) {
+    // Callers pass options as an array or as one pipe-joined string (bin/owner splits, other callers
+    // forget); a joined string as a single option makes every button click answer with all of them at
+    // once — normalize before anything else.
+    const raw = Array.isArray(o.options) ? o.options : String(o.options ?? "").split("|");
+    const options = [...new Set(raw.map((x) => String(x).trim()).filter(Boolean))];
     const q = {
-      id: randomBytes(4).toString("hex"),
+      id: randomBytes(6).toString("hex"),
       agent: o.agent,
       question: o.text,
       // The owner answers from buttons: never a question without them, even when the caller passed none.
       options: o.approve
         ? ["Approve once", "Always allow", "No"]
-        : (o.options ?? []).length
-          ? o.options.slice(0, 25)
+        : options.length
+          ? options.slice(0, 25)
           : (log("ask", `${o.agent}: no options given, injecting defaults`), ["Yes", "No", "Other (I'll reply)"]),
       approve: !!o.approve,
       at: Date.now(),

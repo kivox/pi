@@ -26,7 +26,7 @@ const GONE = /\b(401|403|404|410)\b|model .{0,50}(?:not found|no longer availabl
 // Google's thought-signature validator rejects replayed functionCall parts that lost their signature
 // (pi-ai drops signatures unless provider+model match, so any replay after a switch or failover 400s).
 // A protocol 400 like this is the provider's fault: park the model and let the next one take the turn.
-const REPLAY_400 = /thought_signature|missing a thought|functionCall parts/i;
+const REPLAY_400 = /thought_signature|schema_invalid|currently unavailable|missing a thought|functionCall parts/i;
 // A provider's own per-account concurrency cap ('Concurrency limit reached: 3 of 3 requests running')
 // frees up in seconds: a tiny park so the next call tries the next model, and not the hour a generic
 // "limit" word would otherwise earn.
@@ -90,7 +90,10 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
   const usable = chain
     .map((key, rank) => ({ key, rank, model: ctx.modelRegistry.find(...split(key)) }))
     .filter((c) => c.model && ctx.modelRegistry.hasConfiguredAuth(c.model) && (c.model.contextWindow ?? 0) >= need);
-  const fit = usable.filter((c) => c.key !== failed);
+  // A retry after a 400 must leave the failed model's provider family entirely (the fault may be
+  // family-wide, e.g. a gateway reporting a dead model as a 400).
+  const failedFamily = failed ? failed.split("/")[0] : undefined;
+  const fit = usable.filter((c) => c.key !== failed && (request.reason !== "retry" || split(c.key)[0] !== failedFamily));
   if (!fit.length && !usable.length) throw new Error(`no signed-in model in this route fits ${Math.round(need / 1000)}k tokens`);
   const healthy = fit.filter((c) => !parked(c.key));
   // Nothing healthy: wait for a model that is back within two minutes, otherwise say when, instead of hammering a spent account.
@@ -158,6 +161,7 @@ export default function (pi: ExtensionAPI) {
     });
   }
   // Record failures for everyone, and let Pi retry quota errors it would treat as final: the retry goes to the next model.
+  let last400: { key: string; fingerprint: string } | undefined;
   pi.on("message_end", (event, ctx) => {
     const m = event.message;
     if (
@@ -170,7 +174,19 @@ export default function (pi: ExtensionAPI) {
     if (/abort/i.test(m.errorMessage)) return;
     const key = `${m.provider}/${m.model}`,
       err = m.errorMessage;
-    if (/\b400\b/.test(err) && !QUOTA.test(err) && !REPLAY_400.test(err)) return;
+    if (/\b400\b/.test(err) && !QUOTA.test(err) && !REPLAY_400.test(err)) {
+      // An unexplained 400 on one model says nothing about the request: the gateway may be reporting a
+      // model-specific fault as a 400. Rewrite it neutral so pi retries on the NEXT provider family
+      // (the route's spread keeps siblings apart). Only a second 400 from a different family on the same
+      // request is evidence the request itself is bad — then stop with the real text, naming both.
+      const fingerprint = `${ctx.sessionManager?.getSessionId?.() ?? ""}:${sizeOf([m])}`;
+      if (!last400 || last400.fingerprint !== fingerprint || last400.key === key) {
+        last400 = { key, fingerprint };
+        return { message: { ...m, errorMessage: `provider returned error: ${key} rejected the request; retrying on another model` } };
+      }
+      park(key, err);
+      return { message: { ...m, errorMessage: `400 from two models (${last400.key}, ${key}): ${err}` } };
+    }
     if (
       !QUOTA.test(err) &&
       !GONE.test(err) &&
