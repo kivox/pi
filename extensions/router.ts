@@ -5,10 +5,14 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import { HOME, STATE } from "../lib/home.mjs";
+import { busy, caps, learnCap, mine } from "../lib/inflight.mjs";
 
 type State = { key: string; rank: number };
 const ROUTES = join(HOME, "routes.json");
 const COOL = join(STATE, "cool");
+// Requests in flight per process (see lib/inflight.mjs) and the provider caps we have learned.
+const INFLIGHT = join(STATE, "inflight");
+const CAPFILE = join(STATE, "caps.json");
 const file = (key: string) => join(COOL, `model__${key.replace(/[^\w.-]/g, "_")}.json`);
 const now = () => Math.floor(Date.now() / 1000);
 const split = (key: string): [string, string] => [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)];
@@ -108,7 +112,10 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
   // A retry after a 400 must leave the failed model's provider family entirely — except acumen, whose
   // "family" is our gateway, not an upstream: different acumen models sit on different upstreams, so
   // skipping them all for one acumen failure over-prunes (owner, #172). Only skip the exact model there.
-  const failedFamily = failed && !failed.startsWith("acumen/") ? failed.split("/")[0] : undefined;
+  const failedProv = failed?.split("/")[0];
+  // acumen-claude/… sits on the same gateway, not on Claude: both spellings are "our gateway".
+  const gateway = !!failedProv && (failedProv === "acumen" || failedProv.startsWith("acumen-"));
+  const failedFamily = failed && !gateway ? failedProv : undefined;
   const fit = usable.filter((c) => c.key !== failed && (request.reason !== "retry" || split(c.key)[0] !== failedFamily));
   if (!fit.length && !usable.length) throw new Error(`no signed-in model in this route fits ${Math.round(need / 1000)}k tokens`);
   const healthy = fit.filter((c) => !parked(c.key));
@@ -126,9 +133,18 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
     }
     return next;
   }
-  const best = healthy[0];
+  // A provider whose cap we have learned, and whose live requests already fill it, is not a candidate:
+  // the call would fail with "N of N requests running" and cost a whole round-trip. Order is otherwise
+  // untouched — the strongest healthy model still wins, and spread still breaks ties.
+  const known = caps(CAPFILE);
+  const room = healthy.filter((c) => {
+    const cap = known[split(c.key)[0]];
+    return !cap || busy(INFLIGHT, c.key) < cap;
+  });
+  const pool = room.length ? room : healthy; // every candidate at cap: try rather than refuse
+  const best = pool[0];
   const prev = request.previous && `${request.previous.model.provider}/${request.previous.model.id}`;
-  const sticky = healthy.find((c) => c.key === (request.state?.key ?? prev));
+  const sticky = pool.find((c) => c.key === (request.state?.key ?? prev));
   // Stay on the model that has the prompt cache — but never forever: at a new user turn a clearly stronger
   // model that is healthy again wins, whatever the context size. Otherwise a session that fell to a small
   // model during an outage would stay there for good.
@@ -146,6 +162,7 @@ export default function (pi: ExtensionAPI) {
   } // no routes.json: pi works as usual
   // "@free" in a chain stands for the whole tested free list.
   for (const r of Object.values(cfg.routes)) r.models = [...new Set(r.models.flatMap((m) => (m === "@free" ? (cfg.routes.free?.models ?? []) : [m])))];
+  const inflight = mine(INFLIGHT);
   for (const [id, r] of Object.entries(cfg.routes)) {
     pi.registerVirtualModel<State>({
       provider: "auto",
@@ -167,6 +184,10 @@ export default function (pi: ExtensionAPI) {
           request,
           ctx,
         );
+        // Hold a slot for this call so the next process sees the account as busy. A "direct" call is
+        // Pi's own out-of-loop work (compaction, summaries): it never emits this loop's message_end,
+        // so it must not reserve either.
+        if (request.reason !== "direct") inflight.reserve(ctx.sessionManager?.getSessionId?.() ?? "", c.key);
         const same = request.state?.key === c.key;
         return {
           model: c.model!,
@@ -178,6 +199,14 @@ export default function (pi: ExtensionAPI) {
   }
   // Record failures for everyone, and let Pi retry quota errors it would treat as final: the retry goes to the next model.
   let last400: { key: string; fingerprint: string } | undefined;
+  // Free exactly the slot this session reserved in route(). The message may name the VIRTUAL model
+  // (a failure before the stream starts) or a model we never routed (a direct call): neither may
+  // touch any other session's count, so this only ever pops our own reservation.
+  pi.on("message_end", (event, ctx) => {
+    const m = event.message;
+    if (m.role !== "assistant" || !m.stopReason || m.stopReason === "pending") return;
+    inflight.release(ctx.sessionManager?.getSessionId?.() ?? "");
+  });
   pi.on("message_end", (event, ctx) => {
     const m = event.message;
     if (
@@ -215,6 +244,12 @@ export default function (pi: ExtensionAPI) {
     )
       return;
     if (parkable) park(key, err);
+    // The error states the cap ("3 of 3 requests running"): remember it per provider so the next
+    // call anywhere is dispatched to a model with room instead of into the same wall.
+    if (CONCURRENCY.test(err)) {
+      const of = /\b(\d+)\s+of\s+(\d+)\b/.exec(err);
+      if (of) learnCap(CAPFILE, parkable ? m.provider : undefined, +of[2]);
+    }
     if (ctx.model?.provider !== "auto") return;
     // Pi treats some quota wording as final. Send a neutral text so it retries, which goes to the next model. The original is in the cooldown file.
     const why = QUOTA.test(err)

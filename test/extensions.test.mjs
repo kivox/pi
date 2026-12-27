@@ -12,7 +12,13 @@ mkdirSync(join(home, "modes"));
 writeFileSync(join(home, "modes/shipit.md"), "---\nabout: mine\nthinking: low\n---\nShip it.");
 writeFileSync(
   join(home, "routes.json"),
-  JSON.stringify({ routes: { smart: { name: "s", spread: 2, models: ["a/one", "b/two", "@free"] }, free: { name: "f", models: ["c/free"] } } }),
+  JSON.stringify({
+    routes: {
+      smart: { name: "s", spread: 2, models: ["a/one", "b/two", "@free"] },
+      free: { name: "f", models: ["c/free"] },
+      norotation: { name: "n", models: ["a/one", "b/two"] }, // no spread: chain order is the pick order
+    },
+  }),
 );
 const load = (f) => createJiti(import.meta.url).import(`../extensions/${f}.ts`, { default: true });
 
@@ -251,4 +257,84 @@ test("the router sizes a session by the provider's count, not by its JSON text",
   assert.ok(needOf([answer, tool]) > 1_048_576, "text after the last count is added");
   assert.ok(needOf([answer]) < 13_000, "an old count kept by a compaction does not inflate a small session");
   assert.ok(needOf([tool, answer, { role: "assistant", stopReason: "error", usage: { totalTokens: 0 } }]) < 600_000, "failed answers are skipped");
+});
+
+test("a slot is reserved for exactly one call and freed by that call's message_end", async () => {
+  const pi = fakePi();
+  (await load("router"))(pi);
+  const sid = "sess-1";
+  const ctx = {
+    sessionManager: { getSessionId: () => sid },
+    modelRegistry: { find: (p, i) => ({ provider: p, id: i, contextWindow: 200000 }), hasConfiguredAuth: () => true },
+  };
+  const inflightFile = join(home, "state/inflight", `${process.pid}.json`);
+  const count = () => {
+    try {
+      return JSON.parse(readFileSync(inflightFile, "utf8")).entries.length;
+    } catch {
+      return 0;
+    }
+  };
+  const msgs = [{ role: "user", content: "hi" }];
+  const r = await pi.models.norotation.route({ messages: msgs, reason: "user" }, ctx);
+  assert.equal(r.model.id, "one");
+  assert.equal(count(), 1, "route reserves one slot");
+  // The finished message names the VIRTUAL model, as a pre-stream failure does: the reservation is still ours to free.
+  await pi.emit("message_end", { message: { role: "assistant", stopReason: "stop", provider: "auto", model: "norotation" } }, ctx);
+  assert.equal(count(), 0, "message_end frees the reserved slot even when the message names the virtual model");
+  // An unpaired message_end (a direct call, another session) frees nothing and steals nothing.
+  await pi.emit("message_end", { message: { role: "assistant", stopReason: "stop", provider: "hyper", model: "x" } }, ctx);
+  assert.equal(count(), 0);
+  // Two calls in a row must not leak, and a 'direct' call never reserves.
+  await pi.models.norotation.route({ messages: msgs, reason: "user" }, ctx);
+  await pi.models.norotation.route({ messages: msgs, reason: "direct" }, ctx);
+  assert.equal(count(), 1, "direct never reserves");
+  await pi.emit("message_end", { message: { role: "assistant", stopReason: "error", provider: "a", model: "one" } }, ctx);
+  await pi.emit("message_end", { message: { role: "assistant", stopReason: "stop", provider: "a", model: "one" } }, ctx);
+  assert.equal(count(), 0, "a failure frees the slot too, and the extra release is a no-op");
+});
+
+test("a provider at its learned cap is skipped, and a dead process's slots are free", async () => {
+  const pi = fakePi();
+  (await load("router"))(pi);
+  const ctx = {
+    model: { provider: "auto", id: "norotation" },
+    modelRegistry: { find: (p, i) => ({ provider: p, id: i, contextWindow: 200000 }), hasConfiguredAuth: () => true },
+  };
+  // Learn provider a's cap from its own words, reported by a sibling so the model under test stays healthy.
+  await pi.emit(
+    "message_end",
+    {
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        provider: "a",
+        model: "sibling",
+        errorMessage: "Concurrency limit reached: 3 of 3 requests running",
+      },
+    },
+    ctx,
+  );
+  assert.equal(JSON.parse(readFileSync(join(home, "state/caps.json"), "utf8")).a, 3);
+  // Another live process's reservations: the count must be per provider, and only live, recent entries count.
+  const write = (pid, n, at = Date.now()) => {
+    mkdirSync(join(home, "state/inflight"), { recursive: true });
+    writeFileSync(join(home, "state/inflight", `${pid}.json`), JSON.stringify({ pid, entries: Array.from({ length: n }, () => ({ key: "a/one", at })) }));
+  };
+  // Each pick releases its own slot, so only the other process's file moves the count.
+  const pick = async () => {
+    const r = await pi.models.norotation.route({ messages: [{ role: "user", content: "hi" }], reason: "user" }, ctx);
+    await pi.emit("message_end", { message: { role: "assistant", stopReason: "stop", provider: "auto", model: "norotation" } }, ctx);
+    return r.model.id;
+  };
+  assert.equal(await pick(), "one", "with room it is chosen normally");
+  write(process.ppid, 3); // another live process holds all three
+  assert.equal(await pick(), "two", "at the cap the next model takes the call");
+  write(process.ppid, 2);
+  assert.equal(await pick(), "one", "back under the cap it is a candidate again");
+  rmSync(join(home, "state/inflight", `${process.ppid}.json`));
+  write(424242, 3); // a pid that cannot exist: its slots are free
+  assert.equal(await pick(), "one", "a dead process holds nothing");
+  write(process.ppid, 3, Date.now() - 20 * 60_000);
+  assert.equal(await pick(), "one", "a stale reservation is not a live request");
 });
