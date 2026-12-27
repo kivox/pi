@@ -231,17 +231,21 @@ export default function (pi: ExtensionAPI) {
     flush();
 
     // Card #301: repeated failed rounds must not leave an orchestrator silently dead. Once a streak
-    // of consecutive failures crosses the threshold, tell hq that this session needs a fresh start
-    // from STATE.md (the daemon's liveness loop restarts it; STATE.md carries what matters).
-    if (failed) {
+    // of consecutive failed WORK rounds crosses the threshold, tell hq that this session needs a fresh
+    // start from STATE.md (the daemon's liveness loop restarts it; STATE.md carries what matters).
+    // Only count real rounds (loop) — an owner message or a tool-error turn is not a failed round, and
+    // must not advance the streak (review: codex4).
+    if (failed && loop) {
       failStreak++;
       if (failStreak >= FAIL_ALERT_AFTER && !failAlerted) {
-        failAlerted = true;
         try {
           toInbox("hq", {
             from: name,
             text: `${name}: ${failStreak} consecutive failed rounds (last: ${last}). The session is stuck. Needs a fresh session from STATE.md.`,
           });
+          // Only mark as delivered once the write succeeded; otherwise a transient failure suppresses
+          // every later alert until a successful turn (review: codex4).
+          failAlerted = true;
         } catch {}
       }
     } else {

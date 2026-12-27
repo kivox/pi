@@ -241,31 +241,63 @@ test("a non-413 error does not compact", async (t) => {
 test("a streak of failed rounds tells hq a fresh session is needed", async (t) => {
   process.env.ORCH_NAME = "stuck";
   process.env.TMPDIR = home;
-  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "stuck" });
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "stuck", sendUserMessage: () => {} });
   (await load("orchestrator"))(pi);
+  let poll;
+  t.mock.method(globalThis, "setInterval", (fn, ms) => {
+    if (ms === 1500) poll = fn;
+    return {};
+  });
   const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
   rmSync(join(home, "state/inbox/hq"), { recursive: true, force: true });
-  // three consecutive failed rounds
-  for (let i = 0; i < 3; i++) {
+  await pi.emit("session_start", {}, ctx);
+  const round = async () => {
+    // a work round arrives from the loop inbox, setting the loop flag
+    writeFileSync(join(home, "state/inbox/stuck/round.json"), JSON.stringify({ from: "loop", text: "a work round" }));
+    poll();
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  const failRound = async () => {
+    await round();
     await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "boom" }] }, ctx);
     await pi.emit("agent_settled", {}, ctx);
-  }
-  const mq = join(home, "state/inbox/hq");
-  const files = readdirSync(mq).filter((f) => f.endsWith(".json"));
+  };
+  // the first two failed rounds do not alert yet
+  await failRound();
+  await failRound();
+  let mq = join(home, "state/inbox/hq");
+  assert.equal(existsSync(mq), false, "below threshold: no alert");
+  // the third failed round crosses the threshold
+  await failRound();
+  let files = readdirSync(mq).filter((f) => f.endsWith(".json"));
   assert.equal(files.length, 1, "hq gets exactly one alert after the threshold");
-  const msg = JSON.parse(readFileSync(join(mq, files[0]), "utf8"));
+  let msg = JSON.parse(readFileSync(join(mq, files[0]), "utf8"));
   assert.equal(msg.from, "stuck");
   assert.match(msg.text, /fresh session/);
   assert.match(msg.text, /consecutive failed rounds/);
-  // a success resets the streak: three more failures alert again
+  // a further failure does not duplicate the alert until a success resets it
+  await failRound();
+  assert.equal(readdirSync(mq).filter((f) => f.endsWith(".json")).length, 1, "no duplicate while the alert stands");
+  // a success ends the streak, so the next alert needs a fresh threshold
+  await round();
   await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ROUND: done" }] }] }, ctx);
   await pi.emit("agent_settled", {}, ctx);
-  for (let i = 0; i < 3; i++) {
-    await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "boom" }] }, ctx);
-    await pi.emit("agent_settled", {}, ctx);
-  }
-  const files2 = readdirSync(mq).filter((f) => f.endsWith(".json"));
-  assert.equal(files2.length, 2, "a success ends the streak, so three more failures alert again");
+  await failRound();
+  await failRound();
+  assert.equal(readdirSync(mq).filter((f) => f.endsWith(".json")).length, 1, "two failures after a reset stay below the threshold");
+  // an owner message that fails is NOT a work round: it must not advance the streak.
+  // Without the loop gate this third failure would cross the threshold and alert.
+  writeFileSync(join(home, "state/inbox/stuck/owner.json"), JSON.stringify({ from: "owner", text: "hello", route: { id: 1 } }));
+  poll();
+  await new Promise((resolve) => setImmediate(resolve));
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "boom" }] }, ctx);
+  await pi.emit("agent_settled", {}, ctx);
+  assert.equal(readdirSync(mq).filter((f) => f.endsWith(".json")).length, 1, "a non-round failure does not count toward the streak");
+  // three real round failures after that reset alert again
+  await failRound();
+  await failRound();
+  await failRound();
+  assert.equal(readdirSync(mq).filter((f) => f.endsWith(".json")).length, 2, "three real round failures alert again");
 });
 
 test("a turn that fails to reach the outbox is kept and delivered later", async (t) => {
