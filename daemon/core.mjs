@@ -28,6 +28,13 @@ const bin = (name) => join(PACKAGE, "bin", name);
 
 export { redact };
 
+/** The promise's outcome, or an error when it has none after ms. */
+function within(promise, ms) {
+  const late = Promise.withResolvers();
+  const timer = setTimeout(() => late.reject(new Error(`no answer in ${ms / 1000} s`)), ms);
+  return Promise.race([promise, late.promise]).finally(() => clearTimeout(timer));
+}
+
 /** "ROUND: more | wait N | done" on the last line of a work round. Returns the text without it and the minutes to wait. */
 export function readRound(text) {
   const m = /(?:^|\n)\W*ROUND:\s*(more|wait|done)\b[^\w\n]*(\d+)?[^\n]*\s*$/i.exec(text);
@@ -395,31 +402,53 @@ export function createCore() {
   }
 
   // ---------- reminders ----------
-  // Every channel gets each one once: those that took it are noted on disk, the rest are tried again.
+  // Every channel gets each one once, in a queue of its own: one that hangs or fails holds up no other.
+  const SEND_LIMIT = 4 * 60_000; // longer than a chat app's own retries
   const told = new Set(); // so a state file that cannot be written does not repeat a message every pass
-  let importProblem = "";
+  const sendingTo = new Set();
+  let reminderProblem = "";
+  async function remindOn(c, items) {
+    for (const { key, at } of items) {
+      // Read again right before sending: it may have been forgotten or moved since this pass began.
+      const r = reminders.current(key, at);
+      if (!r || r.sentVia?.includes(c.name) || r.retry?.[c.name]?.at > Date.now()) continue;
+      const tag = `${key} ${at} ${c.name}`;
+      // Noted whenever it succeeds, also after the time limit.
+      const send = (async () => {
+        if (!told.has(tag)) await c.say("", redact(reminders.message(r)), { loud: true, mention: true });
+        told.add(tag);
+        reminders.sent(
+          key,
+          at,
+          c.name,
+          channels.map((x) => x.name),
+        );
+      })();
+      try {
+        await within(send, SEND_LIMIT);
+      } catch (e) {
+        log(`${c.name} reminder`, e.message);
+        reminders.retry(key, at, c.name);
+      }
+    }
+  }
   async function remind() {
     const { items, problem } = reminders.due();
-    if (problem && problem !== importProblem) log("reminders", problem);
-    importProblem = problem;
-    for (const r of items) {
-      const text = redact(reminders.message(r));
-      let failed = !channels.length;
-      for (const c of channels) {
-        if (r.sentVia.includes(c.name)) continue;
-        const tag = `${r.key} ${r.at} ${c.name}`;
+    if (problem && problem !== reminderProblem) log("reminders", problem);
+    reminderProblem = problem;
+    // All channels noted but not finished: one was taken out of the config since.
+    for (const r of items) if (channels.length && channels.every((c) => r.sentVia?.includes(c.name))) reminders.finish(r.key, r.at);
+    await Promise.all(
+      channels.map(async (c) => {
+        if (sendingTo.has(c.name)) return;
+        sendingTo.add(c.name);
         try {
-          if (!told.has(tag)) await c.say("", text, { loud: true, mention: true });
-          told.add(tag);
-          reminders.sent(r.key, r.at, c.name);
-        } catch (e) {
-          failed = true;
-          log(`${c.name} reminder`, e.message);
+          await remindOn(c, items);
+        } finally {
+          sendingTo.delete(c.name);
         }
-      }
-      if (failed) reminders.retry(r.key, r.at);
-      else reminders.finish(r.key, r.at);
-    }
+      }),
+    );
   }
 
   // ---------- work rounds ----------
@@ -633,7 +662,13 @@ export function createCore() {
         },
         "outbox",
       );
-      void core.every(10_000, remind, "reminders");
+      void core.every(
+        10_000,
+        () => {
+          void remind().catch((e) => log("reminders", e.message));
+        },
+        "reminders",
+      );
       void core.every(20_000, rounds, "rounds");
       void core.every(60_000, silence, "silence");
     },

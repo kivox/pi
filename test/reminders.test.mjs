@@ -13,6 +13,7 @@ process.env.TZ = "Europe/London"; // a zone with daylight saving
 process.env.ORCHESTRA_HOME = join(root, "home");
 process.env.ORCH_STATE = join(root, "state");
 mkdirSync(process.env.ORCHESTRA_HOME);
+mkdirSync(process.env.ORCH_STATE);
 writeFileSync(join(root, "home/projects.json"), JSON.stringify({ orchestrators: { hq: {} } }));
 const { asReminder, run, stamp } = await import("../lib/reminders.mjs");
 const { createCore } = await import("../daemon/core.mjs");
@@ -42,8 +43,14 @@ function daemon(...channels) {
     if (name === "reminders") pass = job;
   };
   core.start();
-  return pass;
+  // The job does not wait for the sends, so let those that can finish do so.
+  return async () => {
+    pass();
+    await settle();
+  };
 }
+const settle = () => new Promise(setImmediate);
+const lines = (seen) => seen.map((x) => x.text.split("\n")[0]);
 const channel = (name, seen, down = () => false) => ({
   name,
   quiet: true,
@@ -228,7 +235,7 @@ test("a broken import file loses nothing and says so; bad entries and old histor
     seen.map((x) => x.text.split("\n")[0]),
     ["Reminder: late"],
   );
-  assert.match(run("reminders").text, /skipped nodate, empty/);
+  assert.match(run("reminders").text, /skipped:\nnodate: needs "at".*\nempty: needs "at"/);
 });
 
 test("pio runs the same three from the shell, and writers at the same time lose nothing", async () => {
@@ -248,10 +255,23 @@ test("pio runs the same three from the shell, and writers at the same time lose 
 
 test("only the three commands are taken from chat", () => {
   assert.deepEqual(asReminder("Remind in 2h call"), ["remind", "in 2h call"]);
-  assert.deepEqual(asReminder("remind"), ["remind", ""]);
   assert.deepEqual(asReminder("Reminders."), ["reminders", ""]);
   assert.deepEqual(asReminder("forget #3"), ["forget", "3"]);
-  for (const text of ["forget it", "forget 3 of those", "reminders are broken", "reminded them", "remind me what we decided", "@hq remind in 1h x"])
+  for (const text of ["remind me tomorrow 08:00 x", "remind 31 Feb 09:00 x", "remind 14 Jan 09:00", "remind 2027-01-14 at 9:00 x"])
+    assert.equal(asReminder(text)?.[0], "remind", text);
+  for (const text of [
+    "forget it",
+    "forget 3 of those",
+    "reminders are broken",
+    "reminded them",
+    "remind",
+    "Remind me again how this works",
+    "remind me what we decided",
+    "remind me tomorrow about the release",
+    "remind me in 2 words what it does",
+    "remind the team that 3 builds failed at 10:00",
+    "@hq remind in 1h x",
+  ])
     assert.equal(asReminder(text), null, text);
 });
 
@@ -265,7 +285,7 @@ test("Telegram answers the commands itself and passes other messages on", async 
     if (method === "getUpdates") {
       if (served) return new Promise(() => {});
       served = true;
-      const texts = ["remind in 2h call the bank", "/reminders", "forget 1", "remind me what we decided"];
+      const texts = ["remind in 2h call the bank", "/reminders", "forget 1", "Remind me again how this works"];
       const result = texts.map((text, i) => ({ update_id: i, message: { chat: { type: "private" }, from: { id: 1 }, message_id: i, text } }));
       return { json: async () => ({ ok: true, result }) };
     }
@@ -332,4 +352,129 @@ test("Discord answers the commands itself, and a due one pings in the alerts roo
   posted.length = 0;
   await daemon(discord)();
   assert.deepEqual(posted, [{ room: alerts, content: "<@1> Reminder: call the bank", allowedMentions: { parse: [], users: ["1"] } }]);
+});
+
+test("a send that hangs holds up no other channel, and is tried again after the time limit", async (t) => {
+  const c = clock(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const seen = [];
+  let hung = 0;
+  const stuck = {
+    name: "desk",
+    say() {
+      hung++;
+      return new Promise(() => {});
+    },
+  };
+  const pass = daemon(stuck, channel("phone", seen));
+  run("remind", "in 1m first");
+  c.now += 60_000;
+  await pass();
+  run("remind", "in 1m second");
+  c.now += 60_000;
+  await pass();
+  assert.deepEqual(lines(seen), ["Reminder: first", "Reminder: second"]);
+  assert.equal(hung, 1);
+  t.mock.timers.tick(4 * 60_000);
+  await settle();
+  c.now += 4 * 60_000;
+  await pass();
+  assert.equal(hung, 2);
+  assert.equal(seen.length, 2);
+  assert.match(run("reminders").text, /first \(due, not sent yet\)\n.*second \(due, not sent yet\)/);
+});
+
+test("a send that succeeds after the time limit is noted and not repeated", async (t) => {
+  const c = clock(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const slow = Promise.withResolvers();
+  let calls = 0;
+  const pass = daemon({
+    name: "desk",
+    say() {
+      calls++;
+      return slow.promise;
+    },
+  });
+  run("remind", "in 1m x");
+  c.now += 60_000;
+  await pass();
+  t.mock.timers.tick(4 * 60_000);
+  await settle();
+  slow.resolve();
+  await settle();
+  c.now += HOUR;
+  await pass();
+  assert.equal(calls, 1);
+  assert.equal(run("reminders").text, "No reminders.");
+});
+
+test("an empty or damaged state file is kept aside and the owner is told; only a missing one starts empty", async (t) => {
+  clock(t);
+  for (const bad of ["", '{"next": 4, "items": ', "[]", '{"next": 2, "items": {"1": null}}']) {
+    writeFileSync(FILE, bad);
+    const reply = run("reminders").text;
+    const aside = /is kept as (\S+)\. Reminders/.exec(reply)?.[1];
+    assert.ok(aside, reply);
+    assert.equal(readFileSync(aside, "utf8"), bad);
+    rmSync(FILE);
+  }
+  const seen = [];
+  const pass = daemon(channel("desk", seen));
+  await pass(); // no file at all: nothing to say
+  assert.equal(seen.length, 0);
+  writeFileSync(FILE, ""); // found by the daemon itself
+  await pass();
+  await pass();
+  assert.equal(seen.length, 1);
+  assert.match(seen[0].text, /reminder file was unreadable and is kept as/);
+});
+
+test("forgotten or moved while an earlier one is being sent: it does not fire", async (t) => {
+  const c = clock(t);
+  hand({ a: { at: "2026-12-27 12:03", text: "moved" } });
+  run("remind", "in 1m first");
+  run("remind", "in 2m forgotten");
+  const seen = [];
+  const pass = daemon({
+    name: "desk",
+    async say(_agent, text) {
+      if (!seen.length) {
+        run("forget", "3");
+        hand({ a: { at: "2027-01-14 09:00", text: "moved" } });
+      }
+      seen.push({ text });
+    },
+  });
+  c.now += 5 * 60_000;
+  await pass();
+  assert.deepEqual(lines(seen), ["Reminder: first"]);
+  assert.match(run("reminders").text, /^1\. Thu 14 Jan 2027 09:00 GMT: moved$/);
+});
+
+test("the repeated autumn hour: the second 01:30 comes before next year's", () => {
+  const now = Date.UTC(2026, 9, 25, 1, 10); // 01:10 GMT, ten minutes after the clocks went back
+  for (const arg of ["25 Oct 01:30 x", "today 01:30 x", "2026-10-25 01:30 x"])
+    assert.match(run("remind", arg, now).text, /set for Sun 25 Oct 2026 01:30 GMT/, arg);
+  assert.match(run("remind", "25 Oct 01:30 x", Date.UTC(2026, 9, 24, 12)).text, /Sun 25 Oct 2026 01:30 BST/);
+});
+
+test("an import entry of the wrong type is skipped and named, and the rest still go out", async (t) => {
+  const c = clock(t);
+  const due = "2026-12-27 12:01";
+  hand({
+    object: { at: { toString: 1 }, text: "x" },
+    good: { at: due, text: "good" },
+    list: { at: [due], text: "x" },
+    number: { at: 5, text: "x" },
+    word: "x",
+    untexted: { at: due, text: { toString: 1 } },
+  });
+  const listed = run("reminders").text;
+  assert.match(listed, /good/);
+  for (const id of ["object", "list", "number", "word", "untexted"]) assert.match(listed, new RegExp(`\n${id}: needs`));
+  const seen = [];
+  c.now += 60_000;
+  await daemon(channel("desk", seen))();
+  assert.deepEqual(lines(seen), ["Reminder: good"]);
 });
