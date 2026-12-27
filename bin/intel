@@ -11,7 +11,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { ensure, HOME, readJson, STATE, writeJson } from "../lib/home.mjs";
-import { canon, equals, quality, rank, readBenchmarks, reliability } from "../lib/intel.mjs";
+import { arenaToIndex, canon, equals, quality, rank, readBenchmarks, reliability } from "../lib/intel.mjs";
 
 const OUT = join(STATE, "intel.json");
 const KIND = { smart: "plan", plan: "plan", code: "code", loop: "code", review: "review", long: "read", fast: "quick", cheap: "quick", free: "quick" };
@@ -140,7 +140,8 @@ async function refresh() {
       .map((m) => ({ ...m, other: have.has(canon(m.key, alias)) || undefined }))
       .slice(0, 8);
   }
-  const quality1 = Object.fromEntries(Object.keys(bench).map((k) => [k, Object.fromEntries(["plan", "code", "review", "read", "quick"].map((x) => [x, Math.round(quality(bench[k], x).q)]))]));
+  const fromArena = arenaToIndex(bench);
+  const quality1 = Object.fromEntries(Object.keys(bench).map((k) => [k, Object.fromEntries(["plan", "code", "review", "read", "quick"].map((x) => [x, Math.round(quality(bench[k], x, fromArena).q)]))]));
   const snapshot = { at: Date.now(), routes, gaps, seats: seats(), quality: quality1 };
   writeJson(OUT, snapshot);
   if (json) return JSON.stringify(snapshot);
@@ -167,4 +168,3 @@ else {
       console.log(list.map(row).join("\n") || "   nothing better");
     }
 }
-process.exit(0);
