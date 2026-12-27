@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -235,6 +235,7 @@ test("failed insert leaves one sanitized sidecar and one fixed diagnostic", asyn
   const files = readdirSync(dir);
   assert.equal(files.length, 1);
   const data = readFileSync(join(dir, files[0]), "utf8");
+  rmSync(join(dir, files[0]));
   assert.ok(!data.includes(secret));
   assert.match(data, /hidden/);
   assert.deepEqual(
@@ -280,4 +281,99 @@ test("dedupe preserves distinct secrets and long ids across replay", async () =>
   }
   await flushLedger();
   assert.equal(trace("ids").length, 4);
+});
+
+test("explicit exit saves an unflushed append", () => {
+  const dir = join(home, "exit");
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+    import { appendLedger } from "./lib/ledger.mjs";
+    appendLedger({kind:"tool",source:"exit",source_id:"one",correlation_id:"exit"});
+    process.exit(1);
+  `,
+    ],
+    { env: { ...process.env, ORCH_STATE: dir } },
+  );
+  assert.equal(child.status, 1);
+  const dead = join(dir, "ledger-dead");
+  assert.equal(JSON.parse(readFileSync(join(dead, readdirSync(dead)[0]), "utf8")).source_id, "one");
+});
+
+test("replaying the same dead letter twice inserts one row", () => {
+  const dir = join(state, "ledger-dead");
+  mkdirSync(dir, { recursive: true });
+  const row = { at: 1, seq: 1, kind: "tool", source: "fixture", source_id: "one", correlation_id: "replayed", meta: "{}" };
+  for (let i = 0; i < 2; i++) {
+    writeFileSync(join(dir, "fixture.json"), JSON.stringify(row));
+    execFileSync(process.execPath, ["bin/ledger", "replay"]);
+    assert.ok(!readdirSync(dir).includes("fixture.json"));
+  }
+  assert.equal(trace("replayed").length, 1);
+});
+
+function outbox(channel) {
+  const core = createCore();
+  let drain;
+  core.every = (_, run, name) => {
+    if (name === "outbox") drain = run;
+  };
+  core.addChannel({ name: "fixture", ...channel });
+  core.start();
+  return async () => {
+    drain();
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+}
+
+test("rejected ask records failed dispatch with a 48-bit question id", async () => {
+  const drain = outbox({
+    async ask() {
+      throw new Error("offline");
+    },
+  });
+  toOutbox({ kind: "ask", agent: "demo", text: "fixture" }, "offline");
+  await drain();
+  await flushLedger();
+  const rows = trace("offline");
+  assert.match(rows.find((r) => r.source === "ask").source_id, /^[a-f0-9]{12}$/);
+  assert.equal(rows.find((r) => r.source === "dispatch").ok, 0);
+});
+
+test("transient failure and successful retry get distinct dispatch rows", async () => {
+  let first = true;
+  const drain = outbox({
+    async say() {
+      if (first) {
+        first = false;
+        throw new Error("temporary");
+      }
+    },
+  });
+  toOutbox({ kind: "say", agent: "demo", text: "fixture" }, "transient");
+  await drain();
+  const dir = join(state, "outbox");
+  const path = join(
+    dir,
+    readdirSync(dir).find((name) => name.endsWith(".json")),
+  );
+  const item = JSON.parse(readFileSync(path, "utf8"));
+  assert.ok(item.retryAt);
+  writeFileSync(path, JSON.stringify({ ...item, retryAt: 0 }));
+  await drain();
+  await flushLedger();
+  assert.deepEqual(
+    trace("transient")
+      .filter((r) => r.source === "dispatch")
+      .map((r) => r.ok),
+    [0, 1],
+  );
+});
+
+test("temporary AWS keys are redacted", async () => {
+  const { redact } = await import("../lib/redact.mjs");
+  assert.equal(redact("key ASIA1234567890ABCDEF"), "key [hidden]");
 });

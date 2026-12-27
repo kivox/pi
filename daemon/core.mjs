@@ -113,7 +113,7 @@ export function createCore() {
       .sort((a, b) => a.at - b.at);
   async function ask(o, correlation_id = randomUUID()) {
     const q = {
-      id: randomBytes(4).toString("hex"),
+      id: randomBytes(6).toString("hex"),
       correlation_id,
       agent: o.agent,
       question: o.text,
@@ -138,13 +138,21 @@ export function createCore() {
       ok: true,
       meta: { approve: q.approve },
     });
+    let delivered = false;
     for (const c of channels) {
-      const ref = await c.ask(q).catch((e) => log(`${c.name} ask`, e.message));
+      let ref;
+      try {
+        ref = await c.ask(q);
+      } catch (e) {
+        log(`${c.name} ask`, e.message);
+      }
       if (!ref) continue;
+      delivered = true;
       core.remember(c.name, ref, `q:${q.id}`);
       const now = readJson(qfile(q.id), q); // it may have been answered in the meantime
       writeJson(qfile(q.id), { ...now, refs: { ...now.refs, [c.name]: ref } });
     }
+    return delivered;
   }
   async function answer(id, a, via) {
     if (!/^[a-z0-9]+$/.test(id ?? "")) return "That is not a question id.";
@@ -338,7 +346,8 @@ export function createCore() {
       return;
     }
     try {
-      if (o.kind === "ask") await ask(o, correlation_id);
+      let ok = true;
+      if (o.kind === "ask") ok = await ask(o, correlation_id);
       else if (o.kind === "say")
         await say(o.agent, o.text, {
           route: o.route,
@@ -348,7 +357,7 @@ export function createCore() {
           progress: (o.progress ??= {}),
         });
       else await turn(o);
-      record(true);
+      record(ok);
       fs.rmSync(p, { force: true });
     } catch (e) {
       log("outbox", o.kind, e.message);
@@ -359,6 +368,7 @@ export function createCore() {
       } else {
         o.retryAt = Date.now() + 5000 * 2 ** (o.tries - 1);
         writeJson(p, o);
+        record(false);
       }
     }
   }

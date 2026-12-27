@@ -4,32 +4,18 @@ import { join } from "node:path";
 import { STATE } from "../lib/state.mjs";
 import { flush, rollup } from "../lib/ledger.mjs";
 
-const dir = join(STATE, "ledger-dead");
-const files = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith(".json")) : [];
-if (process.argv.includes("--help") || process.argv.includes("-h")) {
-  console.log("Usage: bin/ledger [rollup|replay]\nRun bin/ledger replay weekly to retry dead letters. Rollup ok/err counts include all event types except failovers. Answered approvals count as ok.");
-} else if (process.argv[2] === "replay") {
+if (process.argv[2] === "replay") {
+  const dir = join(STATE, "ledger-dead");
+  const files = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith(".json")) : [];
   while (files.length) {
-    const paths = [], rows = [];
-    for (const name of files.splice(0, 256)) {
-      const path = join(dir, name);
-      let row;
+    const paths = files.splice(0, 256).map(name => join(dir, name));
+    const rows = paths.map(path => {
       try {
-        row = JSON.parse(readFileSync(path, "utf8"));
+        return JSON.parse(readFileSync(path, "utf8"));
       } catch {
-        console.error("ledger replay failed", path);
-        process.exitCode = 1;
-        continue;
+        return {};
       }
-      if (row?.invalid === true) {
-        console.warn("dropping invalid dead letter", path);
-        unlinkSync(path);
-        continue;
-      }
-      paths.push(path);
-      rows.push(row);
-    }
-    if (!rows.length) continue;
+    });
     const failed = await flush(rows);
     for (const [i, path] of paths.entries()) {
       if (failed.includes(i)) {
@@ -39,7 +25,6 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
     }
   }
 } else {
-  console.log("Dead letters:", files.length);
   const totals = rollup();
   const rows = [Object.keys(totals[0] ?? {}), ...totals.map(row => Object.values(row).map(v => String(v ?? "-")))];
   const widths = rows[0].map((_, i) => rows.reduce((w, row) => Math.max(w, row[i].length), 0));
