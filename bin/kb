@@ -11,7 +11,9 @@ clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1
     # gitleaks 8.x has no NVIDIA rule; additionally reject known NVIDIA key shapes
     # (pattern check only; never echo the value). nvapi- keys are case-insensitive
     # base64-ish tokens that may contain '-' and '_'.
-    if grep -qiE "nvapi-[a-z0-9_-]{10,}|NVIDIA_API_KEY[=:[:space:]]|\bsk-nv[a-z0-9_-]{10,}" "$1"; then
+    # A bare name in prose ("the NVIDIA_API_KEY= pattern") is not a key: the name must be
+    # followed by a secret-shaped value. nvapi- and sk-nv- keys are case-insensitive tokens.
+    if grep -qiE "nvapi-[a-z0-9_-]{10,}|NVIDIA_API_KEY[[:blank:]]*[=:][[:blank:]]*[\"']?[a-z0-9_-]{20,}|\\bsk-nv[a-z0-9_-]{10,}" "$1"; then
       echo "kb: this looks like it contains an NVIDIA API key; not saved" >&2; return 1
     fi
     return 0
