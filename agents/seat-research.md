@@ -1,7 +1,7 @@
 ---
 
 name: seat-research
-description: Web and documentation research on a CLI subscription, Antigravity first. Read-only.
+description: "Web and documentation research on a CLI subscription, Antigravity first. Read-only."
 runner:
 type: external-cli
 command: {{PACKAGE}}/bin/seat

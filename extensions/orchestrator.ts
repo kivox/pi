@@ -182,6 +182,17 @@ export default function (pi: ExtensionAPI) {
     footer(ctx);
     if (routes.length || loop) pending.push({ text: last, failed, loop, routes: [...routes] });
     flush();
+    // Compaction is measured against the physical model's window (1M here), so the auto/* virtual
+    // limit never applies and background sessions grew past 400k tokens (card #191: 270 USD/day).
+    // Compact at the end of a round instead, keeping the work state that matters.
+    try {
+      const usage = ctx.getContextUsage?.();
+      if (usage?.tokens && usage.tokens > 120_000 && !ctx.hasPendingMessages?.())
+        ctx.compact({
+          customInstructions:
+            "Keep the board state: open card numbers and what each still needs, decisions made this session, open owner questions, and the next steps. Drop tool outputs, seat reports already summarised, and research verbatim text; keep one-line conclusions.",
+        });
+    } catch {}
     routes = [];
     loop = false;
     last = "";

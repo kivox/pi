@@ -1,7 +1,7 @@
 ---
 
 name: seat-plan
-description: Hard planning or judgement by a strong model on a CLI subscription. Read-only.
+description: "Hard planning or judgement by a strong model on a CLI subscription. Read-only."
 runner:
 type: external-cli
 command: {{PACKAGE}}/bin/seat

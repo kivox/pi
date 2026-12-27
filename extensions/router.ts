@@ -190,6 +190,9 @@ export default function (pi: ExtensionAPI) {
     if (/abort/i.test(m.errorMessage)) return;
     const key = `${m.provider}/${m.model}`,
       err = m.errorMessage;
+    // A virtual model (auto/loop) is a route, not a model: parking it parks the alias for every
+    // session while the physical model that failed goes unpunished. Never park the virtual key.
+    const parkable = m.provider !== "auto";
     if (/\b400\b/.test(err) && !QUOTA.test(err) && !REPLAY_400.test(err)) {
       // An unexplained 400 on one model says nothing about the request: the gateway may be reporting a
       // model-specific fault as a 400. Rewrite it neutral so pi retries on the NEXT provider family
@@ -200,7 +203,7 @@ export default function (pi: ExtensionAPI) {
         last400 = { key, fingerprint };
         return { message: { ...m, errorMessage: `provider returned error: ${key} rejected the request; retrying on another model` } };
       }
-      park(key, err);
+      if (parkable) park(key, err);
       return { message: { ...m, errorMessage: `400 from two models (${last400.key}, ${key}): ${err}` } };
     }
     if (
@@ -211,7 +214,7 @@ export default function (pi: ExtensionAPI) {
       !/\b(408|429|5\d\d)\b|timeout|timed out|overloaded|ECONNRESET|fetch failed|rate limit/i.test(err)
     )
       return;
-    park(key, err);
+    if (parkable) park(key, err);
     if (ctx.model?.provider !== "auto") return;
     // Pi treats some quota wording as final. Send a neutral text so it retries, which goes to the next model. The original is in the cooldown file.
     const why = QUOTA.test(err)

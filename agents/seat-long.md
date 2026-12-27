@@ -1,7 +1,7 @@
 ---
 
 name: seat-long
-description: Read very large inputs with SubQ (4M tokens): whole repositories, several repositories, long logs. One at a time.
+description: "Read very large inputs with SubQ (4M tokens): whole repositories, several repositories, long logs. One at a time."
 runner:
 type: external-cli
 command: {{PACKAGE}}/bin/seat

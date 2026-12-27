@@ -1,7 +1,7 @@
 ---
 
 name: seat-review
-description: Independent read-only review by a CLI subscription. Exclude the author vendor with a first line such as "@seat --not openai".
+description: "Independent read-only review by a CLI subscription. Exclude the author vendor with a first line such as "@seat --not openai"."
 runner:
 type: external-cli
 command: {{PACKAGE}}/bin/seat

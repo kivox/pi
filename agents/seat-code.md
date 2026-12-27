@@ -1,7 +1,7 @@
 ---
 
 name: seat-code
-description: Implement a change on the best CLI subscription with quota (codex, Claude Code, Antigravity, OpenCode, Command Code). Writes in cwd. Use for real coding tasks.
+description: "Implement a change on the best CLI subscription with quota (codex, Claude Code, Antigravity, OpenCode, Command Code). Writes in cwd. Use for real coding tasks."
 runner:
 type: external-cli
 command: {{PACKAGE}}/bin/seat
