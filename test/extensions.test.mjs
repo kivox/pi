@@ -376,3 +376,31 @@ test("park() refuses a virtual model outright", async () => {
   );
   assert.ok(!existsSync(join(home, "state/cool/model__auto_smart.json")), "the virtual alias is never parked");
 });
+
+test("a tool call stuck for half an hour is reported once", async () => {
+  process.env.ORCH_NAME = "harness"; // the extension only arms its live state when it IS an orchestrator
+  process.env.PI_STUCK_MS = "40";
+  process.env.PI_BEAT_MS = "20"; // shrink the window so the test does not wait 30 minutes
+  const pi = Object.assign(fakePi(), { events: { on() {} } });
+  (await load("orchestrator"))(pi);
+  const outboxDir = join(home, "state", "outbox");
+  const count = () => {
+    if (!existsSync(outboxDir)) return 0;
+    return readdirSync(outboxDir)
+      .map((f) => readFileSync(join(outboxDir, f), "utf8"))
+      .filter((t) => t.includes("running for over")).length;
+  };
+  await pi.emit("tool_call", {}, {});
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(count(), 1, "one stuck-tool alert, not a stream");
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(count(), 1, "still one per burst");
+  await pi.emit("tool_execution_end", {}, {});
+  await pi.emit("tool_call", {}, {}); // a new burst warns again
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(count(), 2, "a fresh burst warns again");
+  delete process.env.PI_STUCK_MS;
+  delete process.env.PI_BEAT_MS;
+  delete process.env.ORCH_NAME;
+  delete globalThis.__orchName;
+});

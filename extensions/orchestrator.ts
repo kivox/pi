@@ -138,12 +138,35 @@ export default function (pi: ExtensionAPI) {
   // A tool that runs for minutes (a seat wait, a CI sleep) is work, not silence. Refresh the stamp while it runs.
   let toolDepth = 0;
   let beat: ReturnType<typeof setInterval> | undefined;
-  const touch = () => live({ lastToolAt: Date.now(), toolRunning: toolDepth > 0 });
+  // A tool call stuck for half an hour is a hung child, not work (a bash without a ceiling once
+  // blocked a session for 4h20m). Say so to the owner once per burst; the tool itself still runs.
+  let burstStart = 0;
+  let stuckWarned = false;
+  const STUCK_MS = Number(process.env.PI_STUCK_MS ?? 30 * 60_000);
+  const touch = () => {
+    if (toolDepth > 0 && !stuckWarned && burstStart && Date.now() - burstStart > STUCK_MS) {
+      stuckWarned = true;
+      toOutbox({
+        kind: "say",
+        route: "PLATFORM/watch",
+        agent: name,
+        text: `${name}: a tool call has been running for over ${Math.round(STUCK_MS / 60_000)} minutes. Likely a hung child process; check the session.`,
+        loud: true,
+        mention: false,
+        options: [],
+      });
+    }
+    live({ lastToolAt: Date.now(), toolRunning: toolDepth > 0 });
+  };
   pi.on("tool_call", () => {
+    if (toolDepth === 0) {
+      burstStart = Date.now();
+      stuckWarned = false;
+    }
     toolDepth++;
     touch();
     if (!beat) {
-      beat = setInterval(touch, 30_000);
+      beat = setInterval(touch, Number(process.env.PI_BEAT_MS ?? 30_000));
       beat.unref?.();
     }
   });
