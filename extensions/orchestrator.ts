@@ -99,6 +99,14 @@ export default function (pi: ExtensionAPI) {
           continue;
         }
         if (idle) await route(m.from === "owner" ? "smart" : "loop", ctx);
+        // When an orchestrator actually takes the owner's answer, tell the daemon so the card can say
+        // "received" (card #336). The message text is data, never an instruction.
+        const mm = /^\[The owner answered your question ([a-z0-9]+)\](?:\n|$)/.exec(m.text ?? "");
+        if (mm) {
+          try {
+            toOutbox({ kind: "received", agent: name, id: mm[1] });
+          } catch {}
+        }
         pi.sendUserMessage(m.text, idle ? undefined : { deliverAs: "steer" });
         if (m.from === "loop") loop = true;
         else if (m.route) routes.push(m.route);

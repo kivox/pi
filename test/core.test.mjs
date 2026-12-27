@@ -153,3 +153,27 @@ test("a typed answer by number or exact label settles like the button, but never
   await core.answer(q2.id, { text: "green" }, "desk");
   assert.equal(JSON.parse(readFileSync(join(process.env.ORCH_STATE, "questions", `${q2.id}.json`), "utf8")).answer, "green");
 });
+
+test("received outbox confirms on each channel that saw the card", async () => {
+  const received = [];
+  const channel = (name) => ({
+    name,
+    quiet: false,
+    say: async () => {},
+    ask: async () => `m-${name}`,
+    onReceived: async (q, ref, said) => received.push([name, ref, said]),
+  });
+  const core = createCore();
+  core.addChannel(channel("desk"));
+  core.addChannel(channel("phone"));
+  core.start();
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v7?" });
+  await until(() => core.open()[0]?.refs?.desk);
+  const q = core.open()[0];
+  assert.equal(await core.answer(q.id, { index: 0 }, "desk"), "Sent to app: Yes");
+  toOutbox({ kind: "received", agent: "app", id: q.id });
+  await until(() => received.length === 2);
+  assert.deepEqual(received.map(([n]) => n).sort(), ["desk", "phone"]);
+  assert.equal(received[0][1], `m-desk`);
+  assert.equal(received[0][2], "Yes");
+});

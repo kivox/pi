@@ -1,6 +1,6 @@
 import { ContainerBuilder, FileBuilder, MessageFlags, SeparatorBuilder, TextDisplayBuilder } from "discord.js";
 
-const colors = { done: 0x36b37e, working: 0x5865f2, "needs you": 0xf5a623, failed: 0xed4245 };
+const colors = { done: 0x36b37e, working: 0x5865f2, "needs you": 0xf5a623, failed: 0xed4245, answered: 0x2f9e44, received: 0x1d7a33 };
 export const timestamp = (ms) => `<t:${Math.floor(ms / 1000)}:R>`;
 
 function inline(line, now) {

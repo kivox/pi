@@ -236,7 +236,16 @@ export function create(core, o, deps = {}) {
     }),
   );
   client.on("interactionCreate", async (i) => {
-    if (i.guildId !== o.guild || !owners.has(i.user.id)) return;
+    if (i.guildId !== o.guild) return;
+    if (!owners.has(i.user.id)) {
+      // A non-owner click is ignored, but not silently: tell them privately (card #336).
+      try {
+        await i.reply?.({ content: "Owner only.", ephemeral: true, allowedMentions: { parse: [] } });
+      } catch (e) {
+        core.log("discord non-owner", e.code ?? e.name);
+      }
+      return;
+    }
     try {
       if (i.isButton() && i.customId === "report") {
         await i.deferReply({ flags: MessageFlags.Ephemeral });
@@ -286,13 +295,21 @@ export function create(core, o, deps = {}) {
     const m = i.isButton() && /^q:([a-z0-9]+):(\d+)$/.exec(i.customId);
     const menu = i.isStringSelectMenu() && /^q:([a-z0-9]+)$/.exec(i.customId);
     if (!m && !menu) return;
+    const id = m ? m[1] : menu[1];
+    const index = m ? Number(m[2]) : Number(i.values[0]);
+    let said;
     try {
-      const id = m ? m[1] : menu[1];
-      const index = m ? Number(m[2]) : Number(i.values[0]);
-      await core.answer(id, { index }, NAME);
+      said = await core.answer(id, { index }, NAME);
     } catch (e) {
-      core.log("discord button", redact(e.message));
+      const msg = redact(e.message);
+      core.log("discord button", msg);
+      said = `That failed: ${msg}. Use /approve or reply in words.`;
     }
+    // The owner must see the recorded answer right away, even when delivery to a busy
+    // orchestrator waits behind its queue (card #336).
+    await i
+      .followUp({ content: preview(said, 2000), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } })
+      .catch((e) => core.log("discord click reply", e.code ?? e.name));
   });
 
   return {
@@ -353,15 +370,39 @@ export function create(core, o, deps = {}) {
       try {
         m = await rooms["COMMAND/approvals"]?.messages.fetch(ref);
       } catch (e) {
-        if (e.code !== 10008) throw e;
+        if (e.code !== 10008) {
+          core.log("discord settle fetch", e.code ?? e.name);
+          throw e;
+        }
       }
-      if (!m) m = await channels[q.agent]?.messages.fetch(ref);
-      if (!m) return;
+      if (!m) m = await channels[q.agent]?.messages.fetch(ref).catch((e) => core.log("discord settle", e.code ?? e.name));
+      if (!m) {
+        core.log("discord settle missing", q.id, q.agent);
+        return;
+      }
       const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
       if (m.flags?.has(MessageFlags.IsComponentsV2)) {
         const question = preview(format(redact(q.question), Date.now()), 2100);
         // Edits cannot add SuppressNotifications to a message originally sent with a ping.
-        const update = card({ agent: q.agent, status: "done", body: `${question}\n\n${answer}`, footer: `Answered · ${q.id}` });
+        const update = card({ agent: q.agent, status: "answered", body: `${question}\n\n${answer}`, footer: `Answered, sent to ${q.agent} · ${q.id}` });
+        await m.edit({ components: update.components, allowedMentions: { parse: [] } });
+      } else await m.edit({ content: `${preview(redact(m.content), 1998 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
+    },
+    async onReceived(q, ref, said) {
+      let m;
+      try {
+        m = await rooms["COMMAND/approvals"]?.messages.fetch(ref);
+      } catch (e) {
+        if (e.code !== 10008) {
+          core.log("discord received fetch", e.code ?? e.name);
+          throw e;
+        }
+      }
+      if (!m) return;
+      const question = preview(format(redact(q.question), Date.now()), 2100);
+      const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
+      if (m.flags?.has(MessageFlags.IsComponentsV2)) {
+        const update = card({ agent: q.agent, status: "received", body: `${question}\n\n${answer}`, footer: `${q.agent} received it · ${q.id}` });
         await m.edit({ components: update.components, allowedMentions: { parse: [] } });
       } else await m.edit({ content: `${preview(redact(m.content), 1998 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
     },

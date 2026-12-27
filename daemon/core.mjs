@@ -184,10 +184,20 @@ export function createCore() {
     // A typed "Always allow" is capped to approve-once above, so it cannot reach this write.
     if (q.approve && a.index === 1)
       fs.appendFileSync(join(HOME, "MANDATES.md"), `- ${new Date().toISOString().slice(0, 10)} ${q.agent}: ${q.question.replace(/\s+/g, " ").slice(0, 400)}\n`);
-    for (const c of channels) if (q.refs?.[c.name]) c.settle?.(q, q.refs[c.name], said).catch(() => {});
+    for (const c of channels) if (q.refs?.[c.name]) c.settle?.(q, q.refs[c.name], said).catch((e) => log(`discord settle ${c.name}`, e.message));
     await deliver(q.agent, "owner", `[The owner answered your question ${id}]\nQuestion: ${q.question}\nAnswer: ${said}`, { via: via ?? channels[0]?.name });
     if (typedCapped) return `Sent to ${q.agent}: ${said} — a standing approval can only be recorded from the button, so this was treated as ${q.options[0]}.`;
     return `Sent to ${q.agent}: ${said}`;
+  }
+
+  // The orchestrator confirms it actually took the answer; only then does the card say "received"
+  // (card #336). Called from the outbox, so the reply cannot be lost to a busy session.
+  async function received(id) {
+    if (!/^[a-z0-9]+$/.test(id ?? "")) return;
+    const q = readJson(qfile(id));
+    if (!q || !q.answer) return;
+    for (const c of channels)
+      if (q.refs?.[c.name]) await c.onReceived?.(q, q.refs[c.name], q.answer).catch((e) => log(`discord received ${c.name}`, e.message));
   }
 
   // ---------- commands, the same in every channel ----------
@@ -388,6 +398,7 @@ export function createCore() {
     }
     try {
       if (o.kind === "ask") await ask(o);
+      else if (o.kind === "received") await received(o.id);
       else if (o.kind === "say")
         await say(o.agent, o.text, {
           route: o.route,
@@ -505,7 +516,7 @@ export function createCore() {
         const n = f.slice(0, -5);
         const marker = readJson(join(freshDir, f), undefined);
         if (!names().includes(n) || loop.paused || loop.off[n]) continue; // leave the marker
-        const lastFresh = (loop.fresh?.[n] ?? 0);
+        const lastFresh = loop.fresh?.[n] ?? 0;
         if (now - lastFresh < 30 * 60_000) continue; // cooldown: at most one fresh restart per 30 min
         log("fresh", n, marker?.due ? `after ${marker.due} failed rounds` : "");
         if (isUp(n)) await sh(bin("pio"), ["down", n]).catch(() => {});
@@ -638,6 +649,7 @@ export function createCore() {
     say,
     open,
     answer,
+    received,
     remember: (channel, ref, what) => {
       chat.sent[`${channel}:${ref}`] = what;
       saveChat();

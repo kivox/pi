@@ -397,18 +397,25 @@ test("Discord approval, typed answer and settlement retain owner checks and lega
     customId: "q:abc:1",
     showModal: (m) => events.push(m.toJSON()),
     deferUpdate: () => events.push("ack"),
+    followUp: async (x) => events.push(x),
+    reply: async (x) => events.push(x),
     isAutocomplete: () => false,
     isChatInputCommand: () => false,
     isStringSelectMenu: () => false,
   };
   await handlers.interactionCreate(click);
   assert.equal(answers.length, 0);
+  assert.ok(events.some((e) => e?.content === "Owner only.")); // private reply, no ack
+  assert.ok(!events.includes("ack"));
   click.user.id = "owner";
+  click.customId = "q:abc:1";
   await handlers.interactionCreate(click);
   assert.deepEqual(answers[0], ["abc", { index: 1 }, "discord"]);
+  assert.ok(events.includes("ack"));
+  assert.ok(events.some((e) => typeof e === "object" && e?.content === "ok")); // click reply shown
   click.customId = "words:abc";
   await handlers.interactionCreate(click);
-  assert.equal(events[1].custom_id, click.customId);
+  assert.ok(events.some((e) => e?.custom_id === click.customId)); // modal shown
   const submit = {
     ...click,
     isButton: () => false,
