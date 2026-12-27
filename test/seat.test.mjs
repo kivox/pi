@@ -27,6 +27,13 @@ function runSeat(t, seat, args = ["--class", "research", "--mode", "read"]) {
     timeout: 60000,
   });
 }
+function runClass(t, args = []) {
+  return spawnSync(process.execPath, [seatBin, "run", "--cwd", t.cwd, "--class", "research", "--mode", "read", ...args, "echo hi"], {
+    env: t.env,
+    encoding: "utf8",
+    timeout: 60000,
+  });
+}
 
 const ledger = (t) => fs.readFileSync(join(t.state, "runs.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
 
@@ -131,4 +138,91 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   assert.equal(row.outcome, "ok");
   assert.equal(row.session, "acp-sess-1");
   assert.deepEqual(row.usage, { contextUsed: 1234, contextSize: 200000, cost: { amount: 0.02, currency: "USD" } });
+});
+
+test("a limit on one seat cools every seat of the same account, but not other accounts", () => {
+  const t = setup({});
+  const fail = join(t.dir, "limit-out");
+  fs.writeFileSync(fail, `#!/usr/bin/env bash\nprintf '%s' "You've reached your plan's included-usage limit; try again in 2 hours" >&2\nexit 1\n`, {
+    mode: 0o755,
+  });
+  const ok = join(t.dir, "ok-out");
+  fs.writeFileSync(ok, `#!/usr/bin/env bash\necho answer from q1\n`, { mode: 0o755 });
+  fs.writeFileSync(
+    join(t.home, "seats.json"),
+    JSON.stringify({
+      limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 },
+      seats: {
+        p1: { vendor: "v", kind: "print", bin: fail, account: "shared-plan", max: 1, classes: { research: { rank: 1 } } },
+        p2: { vendor: "v", kind: "print", bin: ok, account: "shared-plan", max: 1, classes: { research: { rank: 2 } } },
+        q1: { vendor: "w", kind: "print", bin: ok, account: "other-plan", max: 1, classes: { research: { rank: 3 } } },
+      },
+    }),
+  );
+  const r = runClass(t);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /answer from q1/);
+  const cool = (id) => JSON.parse(fs.readFileSync(join(t.state, "cool", `${id}.json`), "utf8"));
+  for (const id of ["p1", "p2"]) {
+    const c = cool(id);
+    assert.ok(c.until > Date.now() / 1000, `${id} cooled until the future`);
+    assert.match(c.reason, /limit/);
+  }
+  assert.ok(!fs.existsSync(join(t.state, "cool", "q1.json")), "a different account is untouched");
+  const rows = ledger(t);
+  assert.equal(rows.find((x) => x.seat === "p1").outcome, "limited");
+});
+
+test("a model-scoped limit stays on the seat that hit it", () => {
+  const t = setup({});
+  const fail = join(t.dir, "opus-out");
+  fs.writeFileSync(fail, `#!/usr/bin/env bash\nprintf '%s' "weekly opus usage limit used up; try again in 2 hours" >&2\nexit 1\n`, { mode: 0o755 });
+  const ok = join(t.dir, "ok-out");
+  fs.writeFileSync(ok, `#!/usr/bin/env bash\necho answer from s2\n`, { mode: 0o755 });
+  fs.writeFileSync(
+    join(t.home, "seats.json"),
+    JSON.stringify({
+      limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 },
+      seats: {
+        s1: { vendor: "anthropic", kind: "print", bin: fail, account: "claude-a", max: 1, classes: { research: { rank: 1 } } },
+        s2: { vendor: "anthropic", kind: "print", bin: ok, account: "claude-a", max: 1, classes: { research: { rank: 2 } } },
+      },
+    }),
+  );
+  const r = runClass(t, ["--model", "opus-5.5"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /answer from s2/);
+  assert.ok(fs.existsSync(join(t.state, "cool", "s1.json")), "the seat that hit the opus limit is cooled");
+  assert.ok(!fs.existsSync(join(t.state, "cool", "s2.json")), "the sibling keeps running other models");
+});
+
+test("read-mode jail keeps zcode and goose state writable and secrets hidden", () => {
+  const src = fs.readFileSync(seatBin, "utf8");
+  const rw = /const RW = \[(.*)\];/.exec(src)?.[1];
+  assert.ok(rw, "RW list found in bin/seat");
+  for (const dir of [".zcode", '".config/goose"', '".local/share/goose"']) {
+    const needle = dir.startsWith('"') ? dir : `"${dir}"`;
+    assert.ok(rw.includes(needle), `RW contains ${needle}`);
+  }
+  const hide = /const HIDE = \[(.*)\];/.exec(src)?.[1];
+  for (const secret of ['".ssh"', '".gnupg"', '".aws"', '"ops/secrets"']) assert.ok(hide.includes(secret), `HIDE contains ${secret}`);
+  if (fs.existsSync("/usr/bin/bwrap") || fs.existsSync("/usr/local/bin/bwrap")) {
+    const t = setup({});
+    fs.mkdirSync(join(t.dir, ".zcode"), { recursive: true });
+    const home = process.env.HOME;
+    fs.mkdirSync(join(home, ".zcode"), { recursive: true });
+    const probe = join(home, ".zcode", `seat-jail-test-${process.pid}`);
+    const bin = join(t.dir, "rw-probe");
+    fs.writeFileSync(bin, `#!/usr/bin/env bash\ntouch '${probe}'\n[ -f '${probe}' ] && echo RW_OK\n`, { mode: 0o755 });
+    fs.writeFileSync(
+      join(t.home, "seats.json"),
+      JSON.stringify({
+        limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 },
+        seats: { j1: { vendor: "test", kind: "print", bin, account: "j1", max: 1, classes: { research: { rank: 1 } } } },
+      }),
+    );
+    const r = runSeat(t, "j1", ["--class", "research", "--mode", "read"]);
+    assert.match(r.stdout, /RW_OK/);
+    fs.rmSync(probe, { force: true });
+  }
 });
