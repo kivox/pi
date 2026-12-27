@@ -99,15 +99,16 @@ export default function (pi: ExtensionAPI) {
           continue;
         }
         if (idle) await route(m.from === "owner" ? "smart" : "loop", ctx);
+        pi.sendUserMessage(m.text, idle ? undefined : { deliverAs: "steer" });
         // When an orchestrator actually takes the owner's answer, tell the daemon so the card can say
-        // "received" (card #336). The message text is data, never an instruction.
-        const mm = /^\[The owner answered your question ([a-z0-9]+)\](?:\n|$)/.exec(m.text ?? "");
+        // "received" (card #336). Only the owner's own answer can confirm; the text is data, never an
+        // instruction, and we emit only after sendUserMessage accepted the turn.
+        const mm = m.from === "owner" ? /^\[The owner answered your question ([a-z0-9]+)\](?:\n|$)/.exec(m.text ?? "") : null;
         if (mm) {
           try {
             toOutbox({ kind: "received", agent: name, id: mm[1] });
           } catch {}
         }
-        pi.sendUserMessage(m.text, idle ? undefined : { deliverAs: "steer" });
         if (m.from === "loop") loop = true;
         else if (m.route) routes.push(m.route);
         fs.rmSync(file, { force: true });

@@ -192,12 +192,13 @@ export function createCore() {
 
   // The orchestrator confirms it actually took the answer; only then does the card say "received"
   // (card #336). Called from the outbox, so the reply cannot be lost to a busy session.
-  async function received(id) {
+  async function received(id, agent) {
     if (!/^[a-z0-9]+$/.test(id ?? "")) return;
     const q = readJson(qfile(id));
-    if (!q || !q.answer) return;
-    for (const c of channels)
-      if (q.refs?.[c.name]) await c.onReceived?.(q, q.refs[c.name], q.answer).catch((e) => log(`discord received ${c.name}`, e.message));
+    // Only the orchestrator the question was put to can confirm it, and only once.
+    if (!q?.answer || q.agent !== agent || q.received) return;
+    writeJson(qfile(id), { ...q, received: Date.now() });
+    for (const c of channels) if (q.refs?.[c.name]) await c.onReceived?.(q, q.refs[c.name], q.answer).catch((e) => log(`${c.name} received`, e.message));
   }
 
   // ---------- commands, the same in every channel ----------
@@ -398,7 +399,7 @@ export function createCore() {
     }
     try {
       if (o.kind === "ask") await ask(o);
-      else if (o.kind === "received") await received(o.id);
+      else if (o.kind === "received") await received(o.id, o.agent);
       else if (o.kind === "say")
         await say(o.agent, o.text, {
           route: o.route,
@@ -648,6 +649,7 @@ export function createCore() {
     deliver,
     say,
     open,
+    question: (id) => (/^[a-z0-9]+$/.test(id ?? "") ? readJson(qfile(id)) : undefined),
     answer,
     received,
     remember: (channel, ref, what) => {

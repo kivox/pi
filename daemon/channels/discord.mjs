@@ -308,7 +308,7 @@ export function create(core, o, deps = {}) {
     // The owner must see the recorded answer right away, even when delivery to a busy
     // orchestrator waits behind its queue (card #336).
     await i
-      .followUp({ content: preview(said, 2000), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } })
+      .followUp({ content: preview(redact(said), 2000), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } })
       .catch((e) => core.log("discord click reply", e.code ?? e.name));
   });
 
@@ -366,6 +366,8 @@ export function create(core, o, deps = {}) {
       });
     },
     async settle(q, ref, said) {
+      // A slow settle must not overwrite the later "received" state.
+      if (core.question?.(q.id)?.received) return;
       let m;
       try {
         m = await rooms["COMMAND/approvals"]?.messages.fetch(ref);
@@ -398,7 +400,11 @@ export function create(core, o, deps = {}) {
           throw e;
         }
       }
-      if (!m) return;
+      if (!m) m = await channels[q.agent]?.messages.fetch(ref).catch(() => undefined);
+      if (!m) {
+        core.log("discord received missing", q.id, q.agent);
+        return;
+      }
       const question = preview(format(redact(q.question), Date.now()), 2100);
       const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
       if (m.flags?.has(MessageFlags.IsComponentsV2)) {

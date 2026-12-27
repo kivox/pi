@@ -176,4 +176,14 @@ test("received outbox confirms on each channel that saw the card", async () => {
   assert.deepEqual(received.map(([n]) => n).sort(), ["desk", "phone"]);
   assert.equal(received[0][1], `m-desk`);
   assert.equal(received[0][2], "Yes");
+  // A different agent cannot confirm it, and a second confirm is ignored.
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v8?" });
+  await until(() => core.open().some((x) => x.question === "Deploy v8?"));
+  const q2 = core.open().find((x) => x.question === "Deploy v8?");
+  await core.answer(q2.id, { index: 0 }, "desk");
+  await core.received(q2.id, "hq");
+  assert.equal(received.length, 2);
+  await core.received(q2.id, "app");
+  await core.received(q2.id, "app");
+  assert.equal(received.length, 4);
 });
