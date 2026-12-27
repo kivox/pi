@@ -198,6 +198,46 @@ test("a project's workflows may add names but never shadow a first-party one, an
   assert.ok(!r.text.includes("extra.js")); // a repo's own scripts are not offered to the model
 });
 
+test("a 413 (request body too large) compacts so the retry carries a smaller body", async (t) => {
+  process.env.ORCH_NAME = "overrun";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "overrun" });
+  (await load("orchestrator"))(pi);
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  let compacted = 0;
+  ctx.compact = ({ customInstructions }) => {
+    compacted++;
+    assert.match(customInstructions, /413/);
+  };
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "request body exceeds the limit (HTTP 413)" }] }, ctx);
+  assert.equal(compacted, 1, "a 413 compacts the session immediately");
+});
+
+test("a 413 does not compact when there is no ctx.compact", async (t) => {
+  process.env.ORCH_NAME = "overrun2";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "overrun2" });
+  (await load("orchestrator"))(pi);
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  let compacted = 0;
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "request body exceeds the limit (HTTP 413)" }] }, ctx);
+  assert.equal(compacted, 0, "no crash when compact is unavailable");
+});
+
+test("a non-413 error does not compact", async (t) => {
+  process.env.ORCH_NAME = "overrun3";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "overrun3" });
+  (await load("orchestrator"))(pi);
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  let compacted = 0;
+  ctx.compact = () => {
+    compacted++;
+  };
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "provider unavailable" }] }, ctx);
+  assert.equal(compacted, 0, "only 413/too-large errors compact");
+});
+
 test("a turn that fails to reach the outbox is kept and delivered later", async (t) => {
   process.env.ORCH_NAME = "lostandfound";
   process.env.TMPDIR = home;
