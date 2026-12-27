@@ -16,7 +16,7 @@ function lines() {
   const out = ["# orchestra harness gauges"];
   const add = (name, labels, value) => {
     const lab = Object.entries(labels)
-      .map(([k, v]) => `${k}="${String(v).replace(/["\\]/g, "")}"`)
+      .map(([k, v]) => `${k}="${String(v).replace(/["\\\n\r]/g, " ")}"`)
       .join(",");
     out.push(`${name}{${lab}} ${value}`);
   };
@@ -29,7 +29,6 @@ function lines() {
     busy += isBusy;
     const toolAge = live.lastToolAt ? Math.max(0, Math.round((now - live.lastToolAt) / 1000)) : -1;
     if (isBusy && toolAge > 300 && !live.toolRunning) staleTool++;
-    add("orchestra_up", { orchestrator: n }, up);
     add("orchestra_busy", { orchestrator: n }, isBusy);
     add("orchestra_tool_running", { orchestrator: n }, live.toolRunning ? 1 : 0);
     add("orchestra_tool_age_seconds", { orchestrator: n }, toolAge);
@@ -43,39 +42,50 @@ function lines() {
 
   // Process-checked up and expected-up (#202): the live file can claim up:true for a dead pid, so the
   // pid is checked; a session that is off (loop.off) or memory-rested is expected to be down.
-  const loop = readJson(join(STATE, "loop.json"), { by: {}, rested: {} });
+  const loop = readJson(join(STATE, "loop.json"), {});
   for (const n of names()) {
     const live = readJson(join(STATE, "live", `${n}.json`), {});
-    const alive = live.pid ? fs.existsSync(`/proc/${live.pid}`) : false;
+    // The live file can claim up:true for a dead pid, and a recycled pid would too: the process
+    // must exist AND be a pi process (comm == "pi"), like bin/pio.
+    let alive = false;
+    try {
+      alive = !!live.pid && fs.readFileSync(`/proc/${live.pid}/comm`, "utf8").trim() === "pi";
+    } catch {}
     if (alive !== !!live.up) out.push(`# ${n}: live file says up=${live.up} but the pid is ${alive ? "alive" : "gone"}`);
     add("orchestra_up", { orchestrator: n }, alive ? 1 : 0);
-    const expected = loop.off?.[n] || loop.rested?.[n] ? 0 : 1;
-    add("orchestra_up_expected", { orchestrator: n }, expected);
-    add("orchestra_round_total", { orchestrator: n, outcome: "ok" }, Math.max(0, (loop.by[n]?.count ?? 0) - (loop.by[n]?.fails ?? 0)));
-    add("orchestra_round_total", { orchestrator: n, outcome: "fail" }, loop.by[n]?.fails ?? 0);
-    add("orchestra_session_restart_total", { orchestrator: n }, loop.restarts?.[n] ?? 0);
+    add("orchestra_up_expected", { orchestrator: n }, loop.off?.[n] || loop.rested?.[n] ? 0 : 1);
+    // The daemon's fields are day-scoped counters, not cumulative totals: keep the names honest.
+    add("orchestra_rounds_started_today", { orchestrator: n }, loop.by?.[n]?.count ?? 0);
+    add("orchestra_round_fail_streak", { orchestrator: n }, loop.by?.[n]?.fails ?? 0);
+    add("orchestra_session_restarts", { orchestrator: n }, loop.restarts?.[n] ?? 0);
   }
 
   // Board metrics from the shared sqlite db (#202): state counts, transitions, and the cycle time of
   // cards finished in the last week. Labels are bounded (13 projects, 6 columns).
+  let db;
   try {
-    const db = new Database(join(STATE, "board.db"), { readonly: true });
+    db = new Database(join(STATE, "board.db"), { readOnly: true }); // node:sqlite spells it readOnly
     for (const r of db.prepare("SELECT project, col, COUNT(*) n FROM card GROUP BY project, col").all())
       add("orchestra_card_state", { orchestrator: r.project, state: r.col }, r.n);
-    for (const r of db.prepare("SELECT c.project project, COUNT(*) n FROM log l JOIN card c ON c.id = l.card WHERE l.text LIKE '%->%' GROUP BY c.project").all())
+    // Only transition rows count ("<col> -> <col>…"), not notes that happen to contain "->".
+    const cols = ["inbox", "ready", "doing", "review", "blocked", "done"];
+    const trans = cols.map((c) => `l.text LIKE '${c} -> %'`).join(" OR ");
+    for (const r of db.prepare(`SELECT c.project project, COUNT(*) n FROM log l JOIN card c ON c.id = l.card WHERE ${trans} GROUP BY c.project`).all())
       add("orchestra_card_transitions_total", { orchestrator: r.project }, r.n);
+    // Cycle time is created -> the transition INTO done; card.updated is touched by later notes.
     const week = Date.now() / 1000 - 7 * 86400;
-    for (const r of db.prepare("SELECT project, AVG(updated - created) s FROM card WHERE col = 'done' AND updated > ? GROUP BY project").all(week))
+    for (const r of db.prepare(`SELECT c.project project, AVG(l.at - c.created) s FROM log l JOIN card c ON c.id = l.card WHERE l.text LIKE '% -> done%' AND l.at > ? GROUP BY c.project`).all(week))
       add("orchestra_card_cycle_seconds", { orchestrator: r.project }, Math.round(r.s ?? 0));
-    db.close();
   } catch {
     out.push("# board.db unreadable: card metrics skipped");
+  } finally {
+    try { db?.close(); } catch {}
   }
 
   // Owner questions (#202): totals by state and how long the newest answered one took. The answer
   // time is the file mtime (questions are written once, answers rewrite the file).
   const state = { open: 0, answered: 0, withdrawn: 0 };
-  let newestAnswer = 0;
+  let newest = null; // the most recently answered question, by its recorded answer time
   const qdir = join(STATE, "questions");
   if (fs.existsSync(qdir))
     for (const f of fs.readdirSync(qdir).filter((f) => f.endsWith(".json"))) {
@@ -84,17 +94,20 @@ function lines() {
       if (withdrawn) state.withdrawn++;
       else if (q.answer) {
         state.answered++;
-        newestAnswer = Math.max(newestAnswer, (fs.statSync(join(qdir, f)).mtimeMs - q.at) / 1000);
+        // ask() rewrites the file after refs land, so mtime can postdate the answer: prefer the
+        // recorded answered timestamp; fall back to mtime for older files.
+        const at = q.answered ?? fs.statSync(join(qdir, f)).mtimeMs;
+        if (!newest || at > newest.at) newest = { at, dur: (at - q.at) / 1000 };
       } else state.open++;
     }
   for (const [k, v] of Object.entries(state)) add("orchestra_owner_question_total", { state: k }, v);
-  if (newestAnswer) out.push(`orchestra_owner_answer_seconds ${Math.round(newestAnswer)}`);
+  if (newest) out.push(`orchestra_owner_answer_seconds ${Math.max(0, Math.round(newest.dur))}`);
 
   // Seat windows (#202): quota is per account, so the series is use per {seat,window}, not per project.
   const avail = readJson(join(STATE, "availability.json"), {});
   for (const [seat, a] of Object.entries(avail.seats ?? {}))
     for (const w of a.windows ?? [])
-      if (w.used_pct != null) add("orchestra_seat_window_used_pct", { seat, window: w.name }, w.used_pct);
+      if (Number.isFinite(w.used_pct)) add("orchestra_seat_window_used_pct", { seat, window: w.name }, w.used_pct);
   return `${out.join("\n")}\n`;
 }
 
