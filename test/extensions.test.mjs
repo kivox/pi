@@ -238,6 +238,36 @@ test("a non-413 error does not compact", async (t) => {
   assert.equal(compacted, 0, "only 413/too-large errors compact");
 });
 
+test("a streak of failed rounds tells hq a fresh session is needed", async (t) => {
+  process.env.ORCH_NAME = "stuck";
+  process.env.TMPDIR = home;
+  const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "stuck" });
+  (await load("orchestrator"))(pi);
+  const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
+  rmSync(join(home, "state/inbox/hq"), { recursive: true, force: true });
+  // three consecutive failed rounds
+  for (let i = 0; i < 3; i++) {
+    await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "boom" }] }, ctx);
+    await pi.emit("agent_settled", {}, ctx);
+  }
+  const mq = join(home, "state/inbox/hq");
+  const files = readdirSync(mq).filter((f) => f.endsWith(".json"));
+  assert.equal(files.length, 1, "hq gets exactly one alert after the threshold");
+  const msg = JSON.parse(readFileSync(join(mq, files[0]), "utf8"));
+  assert.equal(msg.from, "stuck");
+  assert.match(msg.text, /fresh session/);
+  assert.match(msg.text, /consecutive failed rounds/);
+  // a success resets the streak: three more failures alert again
+  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ROUND: done" }] }] }, ctx);
+  await pi.emit("agent_settled", {}, ctx);
+  for (let i = 0; i < 3; i++) {
+    await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "boom" }] }, ctx);
+    await pi.emit("agent_settled", {}, ctx);
+  }
+  const files2 = readdirSync(mq).filter((f) => f.endsWith(".json"));
+  assert.equal(files2.length, 2, "a success ends the streak, so three more failures alert again");
+});
+
 test("a turn that fails to reach the outbox is kept and delivered later", async (t) => {
   process.env.ORCH_NAME = "lostandfound";
   process.env.TMPDIR = home;
