@@ -4,8 +4,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { openBoard } from "../lib/board.mjs";
-import { ensure, readJson, STATE, toOutbox, writeJson } from "../lib/home.mjs";
+import { ensure, readJson, STATE, toInbox, toOutbox, writeJson } from "../lib/home.mjs";
 import { orchestratorName } from "../lib/session.mjs";
+
+const FAIL_ALERT_AFTER = 3; // consecutive failed rounds before we tell hq a fresh session is needed
 
 type Message = { from: string; text: string; route?: unknown };
 type Text = { type: string; text?: string };
@@ -58,6 +60,8 @@ export default function (pi: ExtensionAPI) {
   let last = "";
   let failed = false;
   let reading = false;
+  let failStreak = 0;
+  let failAlerted = false;
   // A turn leaves through the outbox. When writing it fails (a full disk, for instance), it is kept here and
   // retried: the text, the reply routes and the ROUND decision are all in it, and a drop loses them for good.
   let pending: { text: string; failed: boolean; loop: boolean; routes: unknown[] }[] = [];
@@ -225,6 +229,25 @@ export default function (pi: ExtensionAPI) {
     footer(ctx);
     if (routes.length || loop) pending.push({ text: last, failed, loop, routes: [...routes] });
     flush();
+
+    // Card #301: repeated failed rounds must not leave an orchestrator silently dead. Once a streak
+    // of consecutive failures crosses the threshold, tell hq that this session needs a fresh start
+    // from STATE.md (the daemon's liveness loop restarts it; STATE.md carries what matters).
+    if (failed) {
+      failStreak++;
+      if (failStreak >= FAIL_ALERT_AFTER && !failAlerted) {
+        failAlerted = true;
+        try {
+          toInbox("hq", {
+            from: name,
+            text: `${name}: ${failStreak} consecutive failed rounds (last: ${last}). The session is stuck. Needs a fresh session from STATE.md.`,
+          });
+        } catch {}
+      }
+    } else {
+      failStreak = 0;
+      failAlerted = false;
+    }
     // Compaction is measured against the physical model's window (1M here), so the auto/* virtual
     // limit never applies and background sessions grew past 400k tokens (card #191: 270 USD/day).
     // Compact at the end of a round instead, keeping the work state that matters.
