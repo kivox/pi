@@ -26,9 +26,9 @@ launch() { # NAME [pi args]: runs pi in the foreground as that orchestrator
   if [ $# -eq 0 ] && compgen -G "$HOME/.pi/agent/sessions/$(printf -- '--%s--' "$(pwd | sed 's#^/##; s#/#-#g')")/*.jsonl" >/dev/null; then exec "${box[@]}" pi "${fixed[@]}" --continue; fi
   exec "${box[@]}" pi "${fixed[@]}" "$@"
 }
-start() { # NAME: starts it in a herdr tab and waits until it can be messaged
-  local n=$1 ws out pane; known "$n"; is_up "$n" && return 0
-  exec 9>"$S/.pio.lock"; flock -w 60 9 || { echo "pio: another start is still running" >&2; exec 9>&-; return 1; }; is_up "$n" && { exec 9>&-; return 0; }  # one start at a time
+start() { # NAME [fresh]: starts it in a herdr tab and waits until it can be messaged; fresh launches without --continue
+  local n=$1 fresh=${2-} ws out pane pane_cmd; known "$n"; if [ -n "$fresh" ]; then is_up "$n" && { echo "pio: $n is still running; no fresh start" >&2; return 1; }; elif is_up "$n"; then return 0; fi
+  exec 9>"$S/.pio.lock"; flock -w 60 9 || { echo "pio: another start is still running" >&2; exec 9>&-; return 1; }; is_up "$n" && { if [ -n "$fresh" ]; then exec 9>&-; echo "pio: $n is still running; no fresh start" >&2; return 1; else exec 9>&-; return 0; fi; }  # one start at a time
   local free; free=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
   [ "$free" -ge 1500 ] || { echo "pio: only ${free} MB of memory free, not starting $n" >&2; return 1; }
   ws=$(herdr workspace list | jq -r --arg l "$WS" '.result.workspaces[]|select(.label==$l)|.workspace_id' | head -1)
@@ -38,7 +38,12 @@ start() { # NAME: starts it in a herdr tab and waits until it can be messaged
     out=$(herdr workspace create --label "$WS" --cwd "$R/$n" --no-focus); herdr tab rename "$(jq -r .result.tab.tab_id <<<"$out")" "$n" >/dev/null
   else out=$(herdr tab create --workspace "$ws" --label "$n" --cwd "$R/$n" --no-focus); fi
   pane=$(jq -r .result.root_pane.pane_id <<<"$out"); herdr pane rename "$pane" "$n" >/dev/null 2>&1 || true
-  herdr pane run "$pane" "exec $(printf %q "$PIO") run $n" >/dev/null; touch "$S/.pio.lock"
+  if [ -n "$fresh" ]; then
+    pane_cmd="exec $(printf %q "$PIO") run $(printf %q "$n") --name $(printf %q "$n")"
+  else
+    pane_cmd="exec $(printf %q "$PIO") run $n"
+  fi
+  herdr pane run "$pane" "$pane_cmd" >/dev/null; touch "$S/.pio.lock"
   local end=$((SECONDS+40)); while [ $SECONDS -lt $end ]; do is_up "$n" && { echo "$n is up"; exec 9>&-; return 0; }; sleep 0.5; done; exec 9>&-
   echo "pio: $n did not come online in 40 s; look at the '$WS' workspace in herdr" >&2; return 1
 }
@@ -47,6 +52,7 @@ case "${1:-hq}" in
   run) shift; launch "$@";;
   remind|reminders|forget) exec "${PIO%/*}/remind" "$@";;
   new) shift; n=${1:?name}; known "$n"; launch "$n" --name "$n";;
+  fresh) shift; n=${1:?name}; known "$n"; w=0; while [ "$w" -lt 20 ] && is_up "$n"; do sleep 0.5; w=$((w+1)); done; start "$n" 1;;
   up) shift; [ $# -gt 0 ] || set -- hq; if [ "$1" = all ]; then mapfile -t all < <(names); set -- "${all[@]}"; fi; rc=0; for n in "$@"; do start "$n" || rc=1; done; exit $rc;;
   send) n=${2:?name}; t=${3:?text}; start "$n" >&2; exec "${IC[@]}" send --name "${PIO_FROM:-$(whoami)}" --to "$n" --text "$t";;
   ask) n=${2:?name}; t=${3:?text}; start "$n" >&2; exec "${IC[@]}" ask --name "${PIO_FROM:-$(whoami)}" --to "$n" --text "$t" --timeout-ms 300000;;
