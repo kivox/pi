@@ -289,31 +289,30 @@ export function createCore() {
     // One reply per Discord channel or thread (the route id names it), to the newest message there
     // (card #183: one answer was posted 29 times because every owner message added a route).
     // A failed send must NOT lose the reply: only count a route delivered once its post succeeded.
+    // Delivered adapters are tracked by name, not by a raw-route count: coalescing means one send
+    // covers several routes, so a count cannot say which raw routes are done. `delivered` only flips
+    // to "all" once every adapter has been posted; a partial failure retries the un-sent adapters.
+    const sentVia = (o.sentVia ??= []);
     const byChannel = new Map();
-    for (const r of (o.routes ?? []).slice(o.delivered ?? 0)) {
+    for (const r of o.routes ?? []) {
+      if (!r?.via || sentVia.includes(r.via)) continue;
       // Coalesce per ADAPTER (routes carry no channel id; within one adapter the newest message wins).
       // A route without an id (a settled button answer) must not replace one with an id.
-      if (r?.via) {
-        const old = byChannel.get(r.via);
-        if (!old || (r.id && !old.id) || (r.id && old.id)) byChannel.set(r.via, r);
-      }
+      const old = byChannel.get(r.via);
+      if (!old || (r.id && !old.id) || (r.id && old.id)) byChannel.set(r.via, r);
     }
-    let ok = 0;
-    try {
-      for (const r of byChannel.values()) {
-        const c = channels.find((x) => x.name === r.via);
-        if (!c) {
-          ok++;
-          continue;
-        }
-        // A throw must propagate (dispatch retries with backoff); delivered still counts the routes
-        // that already succeeded, so the retry resumes after them instead of replaying.
-        await c.say(o.agent, round.text, { replyTo: r.id });
-        ok++;
+    for (const r of byChannel.values()) {
+      const c = channels.find((x) => x.name === r.via);
+      if (!c) {
+        sentVia.push(r.via);
+        continue;
       }
-    } finally {
-      o.delivered = (o.delivered ?? 0) + ok;
+      // A throw must propagate (dispatch retries with backoff); the vias before it are recorded,
+      // so the retry resumes after them instead of replaying.
+      await c.say(o.agent, round.text, { replyTo: r.id });
+      sentVia.push(r.via);
     }
+    o.delivered = o.routes?.length ?? 0;
     if (!o.loop) return;
     const b = (loop.by[o.agent] ??= {});
     withBoard(o.agent, (board) => board.roundResult(round.text, o.failed, b.running));
@@ -421,6 +420,8 @@ export function createCore() {
       const rest = up.find(([n, l]) => n !== "hq" && !l.busy && now - l.at > 20 * 60_000 && (loop.by[n]?.next ?? 0) > now + 15 * 60_000);
       if (rest) {
         log("resting", rest[0]);
+        (loop.rested ??= {})[rest[0]] = now; // liveness must not undo this within the hour
+        saveLoop();
         return void (await sh(bin("pio"), ["down", rest[0]]));
       }
     }
@@ -450,7 +451,12 @@ export function createCore() {
       const rec = readJson(join(STATE, "live", `${n}.json`), {});
       // The record still claims up:true after a kill -9; the heartbeat stops advancing, so age is the signal.
       // Two tries max, then hands off to the owner (finding 14: no retry storm, no pinging every pass).
-      return !isUp(n) && now - (rec.at ?? 0) > 10 * 60_000 && (loop.restarts?.[n] ?? 0) < 2;
+      if (isUp(n)) {
+        if (loop.rested?.[n]) delete loop.rested[n]; // back on its own: clear the marker
+        return false;
+      }
+      if (loop.rested?.[n] && now - loop.rested[n] < 60 * 60_000) return false;
+      return now - (rec.at ?? 0) > 10 * 60_000 && (loop.restarts?.[n] ?? 0) < 2;
     });
     if (dead.length && free >= cfg.min_free_mb) {
       for (const n of dead) {
@@ -459,7 +465,7 @@ export function createCore() {
         saveLoop();
         log("restart", n, `try ${tries} ${started.ok ? "issued" : "failed"}`);
         await say(n, `${n} was down; restart ${started.ok ? "issued" : "failed"} (try ${tries}).`, { route: "PLATFORM/daemon" }).catch(() => {});
-        if (tries >= 2)
+        if (tries >= 2 && !started.ok)
           await say(n, `${n} failed to come back after ${tries} restarts. Look at its tab in herdr.`, {
             loud: true,
             route: "PLATFORM/daemon",
