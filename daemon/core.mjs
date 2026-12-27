@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { basename, join } from "node:path";
+import { openBoard } from "../lib/board.mjs";
 import { config, ensure, HOME, names, PACKAGE, projects, readJson, STATE, secret, sendable, toInbox, writeJson } from "../lib/home.mjs";
 import { appendLedger } from "../lib/ledger.mjs";
 import { redact } from "../lib/redact.mjs";
@@ -260,6 +261,14 @@ export function createCore() {
   }
 
   // ---------- from the orchestrators ----------
+  function withBoard(me, run) {
+    const board = openBoard({ me });
+    try {
+      return run(board);
+    } finally {
+      board.close();
+    }
+  }
   async function say(agent, text, { loud = false, files = [], progress, route, mention = false } = {}) {
     let sent = 0;
     let error;
@@ -284,6 +293,7 @@ export function createCore() {
     }
     if (!o.loop) return;
     const b = (loop.by[o.agent] ??= {});
+    withBoard(o.agent, (board) => board.roundResult(round.text, o.failed, b.running));
     b.fails = o.failed ? (b.fails ?? 0) + 1 : 0;
     const minutes = o.failed ? Math.min(360, 15 * 2 ** (b.fails - 1)) : round.minutes;
     Object.assign(b, { next: Date.now() + minutes * 60_000, running: 0 });
@@ -374,9 +384,11 @@ export function createCore() {
   }
 
   // ---------- work rounds ----------
-  const roundText = () => {
+  const roundText = (me) => {
+    const last = withBoard(me, (board) => board.feedback());
+    const feedback = last ? `Previous VERIFY failure for #${last.card} (command output):\n${last.summary}` : "";
     for (const f of [join(HOME, "round.md"), join(PACKAGE, "daemon/round.md")])
-      if (fs.existsSync(f)) return [fs.readFileSync(f, "utf8").trim(), estate()].filter(Boolean).join("\n\n");
+      if (fs.existsSync(f)) return [fs.readFileSync(f, "utf8").trim(), estate(), feedback].filter(Boolean).join("\n\n");
   };
   // What is free right now, from "estate"; left out when it has gone stale.
   const estate = () => {
@@ -447,7 +459,7 @@ export function createCore() {
     saveLoop();
     log("round", due, b.count);
     try {
-      await deliver(due, "loop", roundText());
+      await deliver(due, "loop", roundText(due));
     } catch (e) {
       log("round", due, e.message);
       Object.assign(b, { running: 0, next: now + 15 * 60_000 });
