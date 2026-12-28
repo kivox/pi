@@ -597,3 +597,68 @@ test("a receipt the outbox refuses is kept and delivered later", async (t) => {
     [["recv2", "zz9"]],
   );
 });
+test("shell-guard blocks protected fleet unit mutations", async () => {
+  const pi = fakePi();
+  (await load("shell-guard"))(pi);
+  const ctx = {};
+  const deny = async (cmd) => {
+    const r = await pi.emit("tool_call", { toolName: "bash", input: { command: cmd } }, ctx);
+    assert.equal(r.decision, "deny");
+    assert.ok(r.reason.includes("protected fleet unit") || r.reason.includes("dead") || r.reason.includes("AGENTS.md"));
+  };
+  const allow = async (cmd) => {
+    const r = await pi.emit("tool_call", { toolName: "bash", input: { command: cmd } }, ctx);
+    assert.equal(r.decision, "allow");
+  };
+  await deny("systemctl restart nomad");
+  await deny("systemctl stop postgresql.service");
+  await deny("systemctl mask patroni");
+  await deny("systemctl restart wg-quick@wg-mesh");
+  await allow("systemctl restart nginx");
+  await allow("systemctl status nomad");
+  await deny("ssh ci1 hostname");
+  await deny("scp file ci2:/tmp");
+  await deny("ssh burst-ci-1-public hostname");
+  await allow("ssh station hostname");
+  await allow("ssh -G ci1"); // config dump only is allowed
+  await deny("echo bad >> ~/AGENTS.md");
+  await deny("cat > /home/kivox/AGENTS.md");
+  await deny("sed -i 's/old/new/' ~/AGENTS.md");
+  await deny("cp backup ~/AGENTS.md");
+  await allow("cat ~/AGENTS.md");
+  await allow("echo 'log this' | ~/ops/bin/changelog add");
+});
+
+test("uni-guard blocks Canvas writes for uni orchestrator", async () => {
+  process.env.ORCH_NAME = "uni";
+  const pi = fakePi();
+  (await load("uni-guard"))(pi);
+  const ctx = {};
+  const deny = async (cmd) => {
+    const r = await pi.emit("tool_call", { toolName: "bash", input: { command: cmd } }, ctx);
+    assert.equal(r.decision, "deny");
+    assert.ok(r.reason.includes("Canvas") || r.reason.includes("herts.instructure.com"));
+  };
+  const allow = async (cmd) => {
+    const r = await pi.emit("tool_call", { toolName: "bash", input: { command: cmd } }, ctx);
+    assert.equal(r.decision, "allow");
+  };
+  await deny("curl -X POST https://herts.instructure.com/api/v1/courses");
+  await deny("curl --data '{\"a\":1}' https://herts.instructure.com/upload");
+  await deny("curl -F file=@test.pdf https://herts.instructure.com/submit");
+  await allow("curl https://herts.instructure.com/api/v1/courses"); // GET is allowed
+  await allow("curl -X POST https://example.com/api"); // non-Canvas is allowed
+  delete process.env.ORCH_NAME;
+  delete globalThis.__orchName;
+});
+
+test("uni-guard is inactive for non-uni orchestrators", async () => {
+  process.env.ORCH_NAME = "harness";
+  const pi = fakePi();
+  (await load("uni-guard"))(pi);
+  const ctx = {};
+  const r = await pi.emit("tool_call", { toolName: "bash", input: { command: "curl -X POST https://herts.instructure.com/api" } }, ctx);
+  assert.equal(r?.decision ?? "allow", "allow", "not uni: no Canvas guard, so allow");
+  delete process.env.ORCH_NAME;
+  delete globalThis.__orchName;
+});
