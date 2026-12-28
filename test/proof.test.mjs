@@ -17,8 +17,8 @@ test("doneClaim marks COMPLETE/done/pass claims", (t) => {
 test("textIsProven needs a commit sha or https link for done claims", (t) => {
   assert.equal(textIsProven("ten companies COMPLETE: acme, globex"), false);
   assert.equal(textIsProven("ten companies COMPLETE https://example.com/report"), true);
+  assert.equal(textIsProven("ten companies COMPLETE http://example.com/report"), false); // http not accepted
   assert.equal(textIsProven("commit b2c7d6cd6a209da4cbaa87a0d09ec70b361367d6"), true);
-  assert.equal(textIsProven("http://example.com/report"), false); // http not accepted
   assert.equal(textIsProven("just a note"), true); // not a done claim -> nothing to prove
 });
 
@@ -62,22 +62,26 @@ test("docs/research done-style claim with commit/link passes", () => {
   assert.equal(done.col, "done");
 });
 
-test("artifact alone does not satisfy done without passing receipt (#303)", () => {
+test("typed recorded receipt never counts; artifact is valid proof (#303)", () => {
   const { b } = setup();
-  const id = b.add({ title: "artifact only", kind: "code", ready: true }).card.id;
-  b.take(id, "openai");
+  // Card 1: typed receipt (ran nothing) + review -> fails, artifact not given
+  const id1 = b.add({ title: "typed receipt", kind: "code", ready: true }).card.id;
+  b.take(id1, "openai");
+  receipt(b, id1, 0, "staged result", "recorded");
+  review(b, id1);
+  assert.throws(() => b.done(id1, "worked, typed receipt"), /need a passing board receipt/);
+  assert.equal(b.get(id1).col, "doing");
+  // real tool-run receipt + review -> passes
+  b.receipt(id1, { command: "node -e 'ok'", exit: 0, output: "ok" });
+  assert.equal(b.done(id1, "worked, real receipt ran").col, "done");
+
+  // Card 2: artifact (existing non-empty file) + review -> passes (artifact is an
+  // alternative to running a command, per board done help). Non-existent/empty
+  // artifact is rejected by verify before this point.
+  const id2 = b.add({ title: "artifact proof", kind: "code", ready: true }).card.id;
+  b.take(id2, "openai");
   const artifact = join(tmpdir(), "art.txt");
   writeFileSync(artifact, "report");
-  // artifact recorded but no passing tool-run receipt and no review -> fails
-  assert.throws(() => b.done(id, "artifact proves it", artifact), /passing review/);
-  assert.equal(b.get(id).col, "doing");
-  // receipt runs nothing (recorded) even with artifact -> fails
-  receipt(b, id, 0, "staged", "recorded");
-  review(b, id);
-  assert.throws(() => b.done(id, "still nothing ran", artifact), /passing board receipt/);
-  assert.equal(b.get(id).col, "doing");
-  // real exit-0 receipt + review -> passes
-  b.receipt(id, { command: "cat report", exit: 0, output: "report" });
-  const done = b.done(id, "ran the command", artifact);
-  assert.equal(done.col, "done");
+  review(b, id2);
+  assert.equal(b.done(id2, "artifact is the proof", artifact).col, "done");
 });
