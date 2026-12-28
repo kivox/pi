@@ -165,30 +165,11 @@ const withSpendLock = async <T>(fn: () => T | Promise<T>): Promise<T> => {
     } catch (e) {
       const err = e as NodeJS.ErrnoException;
       if (err.code !== "EEXIST") throw err;
-      // Stale-lock recovery: if the PID in the lockfile is dead (ESRCH), atomically rename it
-      // out of the way and retry. Rename is atomic: exactly one renamer succeeds per stale file,
-      // so two waiters observing the same dead PID cannot both unlink a live lock (the P1 race).
-      // EPERM means the process exists but we can't signal it -> alive, keep waiting.
-      try {
-        const pid = Number(fs.readFileSync(SPENDLOCKFILE, "utf8").trim());
-        if (pid > 0) {
-          try {
-            process.kill(pid, 0);
-          } catch (e) {
-            if ((e as NodeJS.ErrnoException).code === "ESRCH") {
-              // Atomic steal: rename the stale lock to a unique name; only one process wins.
-              // The loser gets ENOENT and just loops to retry the open.
-              try {
-                fs.renameSync(SPENDLOCKFILE, `${SPENDLOCKFILE}.stale.${pid}.${process.pid}`);
-                try {
-                  fs.unlinkSync(`${SPENDLOCKFILE}.stale.${pid}.${process.pid}`);
-                } catch {}
-              } catch {}
-              continue;
-            }
-          }
-        }
-      } catch {}
+      // No stale-lock recovery: if the lock is held, wait for the timeout and fail closed.
+      // Stale locks (process crashed while holding) will cause a 5-second timeout, which is
+      // acceptable because: (1) crashes are rare, (2) failing closed is the safe behavior,
+      // (3) the owner can manually clear the lock if needed. Attempting recovery introduces
+      // TOCTOU races (two waiters can race on the same stale lock and both steal it).
       if (Date.now() >= deadline) throw new Error("could not acquire spend lock; spending stopped");
       await sleep(25);
     }
@@ -241,13 +222,29 @@ const refuseMetered = (
   untilMidnight: number,
   message: string,
   reason = "cap-reached",
+  notifiedCap?: number,
 ): Candidate => {
   parkProvider(split(candidate.key)[0], `until ${untilMidnight} UTC ${message}`, ctx);
   logRefusal(candidate.key, reason, est);
-  if (reason === "cap-reached") notifyCapReached(entry.capUsd ?? CAP);
+  // Report the effective cap that was breached, never a raw invalid value like "abc".
+  if (reason === "cap-reached") notifyCapReached(notifiedCap ?? effCapFor(entry, CAP));
   const fallback = affordableFallback(pool, need, readSpend(), allowed, CAP);
   if (!fallback) throw new Error(`${message}; every model in this route is metered and refused; metered providers are refused until tomorrow 00:00 UTC`);
   return { ...fallback, rank: pool.findIndex((c) => c.key === fallback.key) };
+};
+// Count a metered fallback's own estimate live under the spend lock, so the next call sees it.
+// Only metered models draw on the caps: an unmetered fallback must not eat the global metered budget.
+const accountFallbackSpend = (fallback: Candidate, need: number): void => {
+  if (!isMetered(fallback.key)) return;
+  const fest = meterCost(fallback.model.cost, need);
+  const s = readSpend();
+  if (s.usd + fest > CAP) {
+    // the daily metered cap is reached: no affordable model remains — stop the route
+    throw new Error(`every model in this route is metered and refused (daily metered spend cap $${CAP}/USD/day reached)`);
+  }
+  s.usd += fest;
+  s.byModel[fallback.key] = (s.byModel[fallback.key] ?? 0) + fest;
+  if (!writeSpend(s)) throw new Error(`could not record metered spend for ${fallback.key}; spending stopped`);
 };
 
 // Refuse metered models unless allowlisted and under both caps; otherwise count the estimate live.
@@ -270,7 +267,7 @@ const spendGuard = async (
   return withSpendLock(() => {
     const sp = readSpend();
     // Validate entry.capUsd: a non-numeric per-model cap fails closed to the global cap.
-    const effCap = typeof entry.capUsd === "number" && Number.isFinite(entry.capUsd) && entry.capUsd >= 0 ? entry.capUsd : CAP;
+    const effCap = effCapFor(entry, CAP);
     // Unknown or unparseable price: a metered model that cannot be accounted for must not be
     // spent ($0 unaccounted). Fail closed — park, log, find fallback, record fallback spend —
     // all under the spend lock so concurrent unknown-price calls cannot double-spend.
@@ -288,17 +285,7 @@ const spendGuard = async (
         `unknown price for ${candidate.key}; metered model refused until tomorrow 00:00 UTC`,
         "unknown price",
       );
-      // count the fallback's own estimate live if metered
-      if (isMetered(fallback.key)) {
-        const fest = meterCost(fallback.model.cost, need);
-        const s = readSpend();
-        if (s.usd + fest > CAP) {
-          throw new Error(`every model in this route is metered and refused (daily metered spend cap $${CAP}/USD/day reached)`);
-        }
-        s.usd += fest;
-        s.byModel[fallback.key] = (s.byModel[fallback.key] ?? 0) + fest;
-        if (!writeSpend(s)) throw new Error(`could not record metered spend for ${fallback.key}; spending stopped`);
-      }
+      accountFallbackSpend(fallback, need);
       return fallback;
     }
     const overGlobal = sp.usd + est > CAP;
@@ -325,20 +312,10 @@ const spendGuard = async (
       need,
       untilMidnight,
       `${capText}; ${candidate.key} refused until tomorrow 00:00 UTC`,
+      "cap-reached",
+      overEntry ? effCap : CAP,
     );
-    // the call will go to the fallback: count the fallback's own estimate live so the next call sees it.
-    // Only metered models draw on the caps: an unmetered fallback must not eat the global metered budget.
-    if (isMetered(fallback.key)) {
-      const fest = meterCost(fallback.model.cost, need);
-      const s = readSpend();
-      if (s.usd + fest > CAP) {
-        // the daily metered cap is reached: no affordable model remains — stop the route
-        throw new Error(`every model in this route is metered and refused (daily metered spend cap $${CAP}/USD/day reached)`);
-      }
-      s.usd += fest;
-      s.byModel[fallback.key] = (s.byModel[fallback.key] ?? 0) + fest;
-      if (!writeSpend(s)) throw new Error(`could not record metered spend for ${fallback.key}; spending stopped`);
-    }
+    accountFallbackSpend(fallback, need);
     return fallback;
   });
 };
