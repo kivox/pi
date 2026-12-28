@@ -77,7 +77,7 @@ function park(key: string, err: string) {
     let src = sourceFrom(err);
     if (QUOTA.test(err)) {
       const hint = resetFrom(err, now());
-      if (hint > now()) { until = hint; w = windowFrom(err); src = sourceFrom(err); }
+      if (hint > now()) { if (hint > until) { until = hint; w = windowFrom(err); src = sourceFrom(err); } }
       else { const su = scheduleReset(split(key)[0], now()); if (su > until) { until = su; w = scheduleWindow(split(key)[0]); src = "schedule"; } }
     }
     const t = `${file(key)}.${process.pid}.${n++}.tmp`;

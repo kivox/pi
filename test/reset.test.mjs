@@ -15,6 +15,15 @@ test("resetFrom parses 'retry in 500ms' as half a second", () => {
   assert.ok(t > NOW && t < NOW + 1, `expected ~0.5s, got ${t - NOW}`);
 });
 
+test("resetFrom stops the duration run at the first unit run", () => {
+  const t = resetFrom("resets in 5h (150 HC limit)", NOW);
+  assert.ok(t > NOW + 17999 && t < NOW + 18001, `expected ~5h, got ${t - NOW}`);
+  const t2 = resetFrom("Your 5-hour limit is reached. Try again in 3h. 150 HC cap applies.", NOW);
+  assert.ok(t2 > NOW + 10799 && t2 < NOW + 10801, `expected ~3h, got ${t2 - NOW}`);
+  const t3 = resetFrom("resets in 5m30s and more text with 150 HC", NOW);
+  assert.ok(t3 > NOW + 329 && t3 < NOW + 331, `expected ~330s, got ${t3 - NOW}`);
+});
+
 test("resetFrom keeps the timezone offset of a reset timestamp", () => {
   const ts = "2026-12-30T12:00:00+02:00";
   const t = resetFrom("resets at " + ts, NOW);
