@@ -30,6 +30,17 @@ test("resetFrom stops the duration run at the first unit run", () => {
   assert.ok(t6 > NOW + 299 && t6 < NOW + 301, `expected ~5m, got ${t6 - NOW}`);
 });
 
+test("resetFrom parses compound (space-separated) durations", () => {
+  const t = resetFrom("quota exceeded, resets in 2 hours 30 minutes", NOW);
+  assert.ok(t > NOW + 8999 && t < NOW + 9001, `expected 2h30m, got ${t - NOW}`);
+  const t2 = resetFrom("try again in 1 hour and 30 minutes", NOW);
+  assert.ok(t2 > NOW + 5399 && t2 < NOW + 5401, `expected 1h30m, got ${t2 - NOW}`);
+  const t3 = resetFrom("resets in 1 hour 5 minutes", NOW);
+  assert.ok(t3 > NOW + 3899 && t3 < NOW + 3901, `expected 1h5m, got ${t3 - NOW}`);
+  const t4 = resetFrom("retry in 1 hour, 30 minutes", NOW);
+  assert.ok(t4 > NOW + 5399 && t4 < NOW + 5401, `expected 1h30m, got ${t4 - NOW}`);
+});
+
 test("resetFrom keeps the timezone offset of a reset timestamp", () => {
   const ts = "2026-12-30T12:00:00+02:00";
   const t = resetFrom("resets at " + ts, NOW);
