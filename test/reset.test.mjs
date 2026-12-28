@@ -22,6 +22,12 @@ test("resetFrom stops the duration run at the first unit run", () => {
   assert.ok(t2 > NOW + 10799 && t2 < NOW + 10801, `expected ~3h, got ${t2 - NOW}`);
   const t3 = resetFrom("resets in 5m30s and more text with 150 HC", NOW);
   assert.ok(t3 > NOW + 329 && t3 < NOW + 331, `expected ~330s, got ${t3 - NOW}`);
+  const t4 = resetFrom("try again in 2 hours", NOW);
+  assert.ok(t4 > NOW + 7199 && t4 < NOW + 7201, `expected ~2h, got ${t4 - NOW}`);
+  const t5 = resetFrom("retry in 1 hour", NOW);
+  assert.ok(t5 > NOW + 3599 && t5 < NOW + 3601, `expected ~1h, got ${t5 - NOW}`);
+  const t6 = resetFrom("resets in 5 minutes", NOW);
+  assert.ok(t6 > NOW + 299 && t6 < NOW + 301, `expected ~5m, got ${t6 - NOW}`);
 });
 
 test("resetFrom keeps the timezone offset of a reset timestamp", () => {
@@ -34,6 +40,20 @@ test("resetFrom parses a reset timestamp", () => {
   const ts = new Date((NOW + 3600) * 1000).toISOString();
   const t = resetFrom("resets at " + ts, NOW);
   assert.ok(t > NOW, `expected future ts, got ${t}`);
+});
+
+test("resetFrom does not eat a trailing period from a reset timestamp", () => {
+  const t = resetFrom("resets at 2026-12-28T07:00:00. then it is fine", NOW);
+  assert.equal(t, Math.floor(Date.parse("2026-12-28T07:00:00") / 1000));
+});
+
+test("resetFrom parses long-form month units", () => {
+  const t = resetFrom("resets in 1 month", NOW);
+  assert.ok(t > NOW + 2591999 && t < NOW + 2592001, `expected ~1 month, got ${t - NOW}`);
+  const t2 = resetFrom("resets in 2 months", NOW);
+  assert.ok(t2 > NOW + 2 * 2592000 - 1 && t2 < NOW + 2 * 2592000 + 1, `expected ~2 months, got ${t2 - NOW}`);
+  const t3 = resetFrom("monthly quota resets in 5 hours", NOW);
+  assert.ok(t3 > NOW + 17999 && t3 < NOW + 18001, `expected ~5h, got ${t3 - NOW}`);
 });
 
 test("resetFrom returns 0 when unknown", () => {

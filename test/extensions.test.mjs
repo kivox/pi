@@ -134,6 +134,43 @@ test("a spent plan is parked until its seat resets, not for an hour", async () =
   assert.equal(JSON.parse(readFileSync(join(home, "state/cool/model__opencode-go_k.json"), "utf8")).until, reset);
 });
 
+test("a short reset hint never shortens a longer existing park", async () => {
+  const pi = fakePi();
+  (await load("router"))(pi);
+  const reset = Math.floor(Date.now() / 1000) + 90_000;
+  mkdirSync(join(home, "state/cool"), { recursive: true });
+  writeFileSync(join(home, "state/cool/model__hyper_k.json"), JSON.stringify({ model: "hyper/k", until: reset, reason: "old", at: Math.floor(Date.now() / 1000), fails: 0, window: "weekly", source: "schedule" }));
+  const ctx = { model: { provider: "auto", id: "smart" } };
+  await pi.emit(
+    "message_end",
+    { message: { role: "assistant", stopReason: "error", provider: "hyper", model: "k", errorMessage: "429 insufficient quota, retry in 30s" } },
+    ctx,
+  );
+  const c = JSON.parse(readFileSync(join(home, "state/cool/model__hyper_k.json"), "utf8"));
+  assert.equal(c.until, reset, `until must stay at the longer existing park: ${c.until} vs ${reset}`);
+  assert.equal(c.window, "weekly");
+  assert.equal(c.source, "schedule");
+});
+
+test("a longer reset hint extends a shorter existing park", async () => {
+  const pi = fakePi();
+  (await load("router"))(pi);
+  mkdirSync(join(home, "state/cool"), { recursive: true });
+  const short = Math.floor(Date.now() / 1000) + 10;
+  writeFileSync(join(home, "state/cool/model__hyper_k.json"), JSON.stringify({ model: "hyper/k", until: short, reason: "old", at: Math.floor(Date.now() / 1000), fails: 0, window: "unknown", source: "provider" }));
+  const ctx = { model: { provider: "auto", id: "smart" } };
+  await pi.emit(
+    "message_end",
+    { message: { role: "assistant", stopReason: "error", provider: "hyper", model: "k", errorMessage: "429 insufficient quota, retry in 2h" } },
+    ctx,
+  );
+  const c = JSON.parse(readFileSync(join(home, "state/cool/model__hyper_k.json"), "utf8"));
+  assert.ok(c.until > short, `hint must extend: ${c.until} vs ${short}`);
+  assert.equal(c.until, Math.floor(Date.now() / 1000) + 7200);
+  assert.equal(c.window, "unknown");
+  assert.equal(c.source, "provider");
+});
+
 test("inbox survives routing and dispatch failures and turns clear prior failure state", async (t) => {
   process.env.ORCH_NAME = "sample";
   process.env.TMPDIR = home;

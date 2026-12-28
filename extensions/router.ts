@@ -67,14 +67,14 @@ function park(key: string, err: string) {
   if (split(key)[0] === "auto") return;
   try {
     fs.mkdirSync(COOL, { recursive: true, mode: 0o700 });
-    let old: { until?: number; fails?: number } = {};
+    let old: { until?: number; fails?: number; window?: string; source?: string } = {};
     try {
       old = JSON.parse(fs.readFileSync(file(key), "utf8"));
     } catch {}
     // a short pause never replaces a longer one
     let until = Math.max(old.until ?? 0, now() + Math.round(pause(err)), QUOTA.test(err) ? seatReset(split(key)[0]) : 0);
-    let w = windowFrom(err);
-    let src = sourceFrom(err);
+    let w = old.window ?? windowFrom(err);
+    let src = old.source ?? sourceFrom(err);
     if (QUOTA.test(err)) {
       const hint = resetFrom(err, now());
       if (hint > now()) { if (hint > until) { until = hint; w = windowFrom(err); src = sourceFrom(err); } }
