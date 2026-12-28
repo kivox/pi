@@ -29,7 +29,8 @@ const surplus = (s) => {
 };
 const running = seats.reduce((n, s) => n + (s.busy ?? 0), 0);
 const room = loadavg()[0] > 2 * cpus().length ? 0 : Math.max(0, cfg.max - running);
-const free = seats.filter((s) => surplus(s) > 0).sort((a, b) => surplus(b) - surplus(a)).slice(0, room);
+// A reserved seat is for the owner to ask for; spare-quota work never takes it.
+const free = seats.filter((s) => !s.reserved && surplus(s) > 0).sort((a, b) => surplus(b) - surplus(a)).slice(0, room);
 
 const stateFile = join(STATE, "fill.json");
 const last = readJson(stateFile, {});

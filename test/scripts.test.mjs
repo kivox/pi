@@ -139,3 +139,19 @@ test("pio passes an orchestrator's fixed args on every start, also when it conti
   );
   assert.equal(boxed, `bwrap|--dev-bind|/|/|--tmpfs|${join(home, "secret")}|pi|--x|--name|hid|`);
 });
+
+test("a reserved seat is only used when asked for by its id, never by bin name or spare-quota fill", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "seat-reserved-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const seat = (extra) => ({ bin: "claude", vendor: "anthropic", account: "a", max: 1, classes: { code: { model: "opus", rank: 1 } }, ...extra });
+  writeFileSync(join(home, "seats.json"), JSON.stringify({ limits: { minFreeMb: 0, maxHostSeats: 4 }, seats: { claude1: seat({}), claude4: seat({ account: "b", reserved: true }) } }));
+  const env = { ...process.env, ORCHESTRA_HOME: home, ORCH_STATE: join(home, "state") };
+  const run = (...args) => execFileSync(join(root, "bin/seat"), args, { env, encoding: "utf8" });
+  const picked = (name) => run("pick", "--class", "code", "--seat", name);
+  assert.match(picked("claude"), /claude1/);
+  assert.doesNotMatch(picked("claude"), /claude4/);
+  assert.match(picked("claude4"), /claude4/);
+  const rows = JSON.parse(run("status", "--json")).seats;
+  assert.equal(rows.find((r) => r.id === "claude4").reserved, true);
+  assert.match(readFileSync(join(root, "bin/fill"), "utf8"), /!s\.reserved && surplus\(s\)/);
+});
