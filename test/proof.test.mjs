@@ -12,8 +12,10 @@ test("doneClaim treats one-word claims as claims", (_t) => {
   assert.equal(doneClaim("verified"), true); // one-word claim counts
   assert.equal(doneClaim("done"), true);
   assert.equal(doneClaim("pass"), true);
+  assert.equal(doneClaim("passes"), true); // other word form
+  assert.equal(doneClaim("COMPLETE"), true); // uppercase claim
   assert.equal(doneClaim("Web agency: ten companies COMPLETE"), true); // substantive claim
-  assert.equal(doneClaim("Stripe integration: 172 tests pass"), true);
+  assert.equal(doneClaim("Stripe integration: 172 tests passes"), true);
   assert.equal(doneClaim("just a status note"), false); // no claim keyword
 });
 

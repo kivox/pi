@@ -186,3 +186,34 @@ test("many parallel writers never see the database locked", async () => {
   assert.ok(total >= 18, `writers made progress: ${total} ops`);
   assert.deepEqual(locked, []);
 });
+
+test("move marks a done-style reason UNPROVEN without proof (#303)", () => {
+  const b = board("app", file());
+  const { id } = b.add({ title: "T", ready: true }).card;
+  b.take(id, "openai");
+  b.move(id, "blocked", "ten companies COMPLETE: acme, globex");
+  assert.match(b.history(id).at(-1).text, /UNPROVEN: ten companies COMPLETE/);
+  // a linked reason passes through unmarked.
+  b.move(id, "review", "done https://example.com/report");
+  assert.equal(b.get(id).col, "review");
+  assert.match(b.history(id).at(-1).text, /done https:\/\/example\.com\/report/);
+});
+
+test("drop marks a done-style reason UNPROVEN without proof (#303)", () => {
+  const b = board("app", file());
+  const { id } = b.add({ title: "T", ready: true }).card;
+  b.take(id, "openai");
+  b.drop(id, "stripe: 172 tests pass");
+  assert.match(b.history(id).at(-1).text, /UNPROVEN: stripe: 172 tests pass/);
+});
+
+test("review refuses a pass with a done-style claim and no proof (#303)", () => {
+  const b = board("app", file());
+  const { id } = b.add({ title: "T", ready: true }).card;
+  b.take(id, "openai");
+  assert.throws(() => b.review(id, { family: "google", verdict: "pass", text: "verified: ten companies complete" }), /needs a commit SHA or an https link/);
+  assert.equal(b.get(id).col, "doing");
+  // a reviewer sign-off without a done-style claim still passes.
+  b.review(id, { family: "google", verdict: "pass", text: "checked the data" });
+  assert.equal(b.get(id).col, "doing");
+});
