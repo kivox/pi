@@ -4,14 +4,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { openBoard } from "../lib/board.mjs";
-import { doneClaim, textIsProven } from "../lib/proof.mjs";
+import { doneClaim, textIsProven, checkCommit } from "../lib/proof.mjs";
 
 process.env.ORCH_STATE = mkdtempSync(join(tmpdir(), "orch-"));
 
-test("doneClaim marks COMPLETE/done/pass claims", (t) => {
-  assert.equal(doneClaim("Web agency: ten companies COMPLETE"), true);
+test("doneClaim excludes bare verdict words, gates substantive claims", (t) => {
+  assert.equal(doneClaim("verified"), false); // bare sign-off, not a claim
+  assert.equal(doneClaim("done"), false);
+  assert.equal(doneClaim("pass"), false);
+  assert.equal(doneClaim("Web agency: ten companies COMPLETE"), true); // substantive claim
   assert.equal(doneClaim("Stripe integration: 172 tests pass"), true);
+  assert.equal(doneClaim("done 20261228"), true); // 2 tokens -> claim (no proof -> unproven)
   assert.equal(doneClaim("just a status note"), false);
+});
+
+test("checkCommit is stateless across consecutive calls", (t) => {
+  // Same SHA queried twice must return the same answer (no global-regex flip).
+  const first = checkCommit("/home/kivox/src/kivox/pi", "18a9ab9");
+  const second = checkCommit("/home/kivox/src/kivox/pi", "18a9ab9");
+  assert.equal(first, second);
+  // A garbage hex-looking date token must not validate as a commit.
+  assert.equal(checkCommit("/home/kivox/src/kivox/pi", "20261228"), false); // contains '8', not hex
+  assert.equal(checkCommit("/home/kivox/src/kivox/pi", "zzzzzzz"), false);
 });
 
 test("textIsProven needs a commit sha or https link for done claims", (t) => {
@@ -19,6 +33,9 @@ test("textIsProven needs a commit sha or https link for done claims", (t) => {
   assert.equal(textIsProven("ten companies COMPLETE https://example.com/report"), true);
   assert.equal(textIsProven("ten companies COMPLETE http://example.com/report"), false); // http not accepted
   assert.equal(textIsProven("commit b2c7d6cd6a209da4cbaa87a0d09ec70b361367d6"), true);
+  // Form-level gate: an all-hex date token passes presence (it looks like a
+  // SHA); real verification is checkCommit(repo, sha) at reader/review time.
+  assert.equal(textIsProven("done 20261228"), true);
   assert.equal(textIsProven("just a note"), true); // not a done claim -> nothing to prove
 });
 
