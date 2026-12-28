@@ -43,6 +43,34 @@ test("a card waits for the cards it depends on, and is announced when they finis
   assert.equal(fleet.take().id, second.id);
 });
 
+test("done-style claims without proof are refused or marked UNPROVEN (#303)", () => {
+  const f = file();
+  const b = board("app", f);
+  // Incident 1: invented companies reported COMPLETE, no proof.
+  const docs = b.add({ title: "vendor audit", kind: "docs", ready: true }).card.id;
+  b.take(docs, "openai");
+  assert.throws(() => b.done(docs, "ten companies COMPLETE: acme, globex"), /needs a commit SHA/);
+  assert.equal(b.get(docs).col, "doing");
+  // same claim as a note is marked UNPROVEN but still recorded.
+  assert.equal(b.note(docs, "ten companies COMPLETE: acme, globex").col, "doing");
+  assert.match(b.history(docs).at(-1).text, /UNPROVEN: ten companies COMPLETE/);
+  // with a https link it passes.
+  const after = b.done(docs, "ten companies COMPLETE https://example.com/audit");
+  assert.equal(after.col, "done");
+  // Incident 2: '172 tests pass' with no commit is refused on code done without a receipt.
+  const code = b.add({ title: "stripe", kind: "code", ready: true }).card.id;
+  b.take(code, "openai");
+  b.review(code, { family: "google", verdict: "pass", text: "checked" });
+  assert.throws(() => b.done(code, "stripe: 172 tests pass"), /need a passing board receipt/);
+  assert.equal(b.get(code).col, "doing");
+  // a research card 'listed' wording is not a claim keyword (by design), so done() proceeds on receipt.
+  const res = b.add({ title: "survey", kind: "research", ready: true }).card.id;
+  b.take(res, "openai");
+  b.receipt(res, { command: "survey", exit: 0, output: "n=10" });
+  b.review(res, { family: "google", verdict: "pass", text: "reviewed" });
+  assert.equal(b.done(res, "ten companies listed in the report").col, "done");
+});
+
 test("health reports columns, oldest doing, stale leases and repeats", () => {
   const f = file();
   const now = Math.floor(Date.now() / 1000);
