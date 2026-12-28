@@ -107,7 +107,7 @@ function spread(chain: string[], k = 0, id: string) {
   return [...chain.slice(i, n), ...chain.slice(0, i), ...chain.slice(n)];
 }
 
-async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: ExtensionContext) {
+async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: ExtensionContext, pending: Array<{ key: string; at: number }> = []) {
   const failed = request.failed && `${request.failed.model.provider}/${request.failed.model.id}`;
   const need = needOf(request.messages);
   const usable = chain
@@ -119,8 +119,8 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
   // "family" is our gateway, not an upstream: different acumen models sit on different upstreams, so
   // skipping them all for one acumen failure over-prunes (owner, #172). Only skip the exact model there.
   const failedProv = failed?.split("/")[0];
-  // acumen-claude/… sits on the same gateway, not on Claude: both spellings are "our gateway".
-  const gateway = !!failedProv && (failedProv === "acumen" || failedProv.startsWith("acumen-"));
+  // acumen-claude/... sits on the same gateway, not on Claude: both spellings are "our gateway".
+  const gateway = !!failedProv && (failedProv === "acumen" || failedProv.startsWith("acumen"));
   const failedFamily = failed && !gateway ? failedProv : undefined;
   const fit = usable.filter((c) => c.key !== failed && (request.reason !== "retry" || split(c.key)[0] !== failedFamily));
   if (!fit.length && !usable.length) throw new Error(`no signed-in model in this route fits ${Math.round(need / 1000)}k tokens`);
@@ -135,7 +135,7 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
       );
     if (until) {
       await sleep(until * 1000 - Date.now(), undefined, { signal: request.signal });
-      return pick(chain, request, ctx);
+      return pick(chain, request, ctx, pending);
     }
     return next;
   }
@@ -145,7 +145,7 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
   const known = caps(CAPFILE);
   const room = healthy.filter((c) => {
     const cap = known[split(c.key)[0]];
-    return !cap || busy(INFLIGHT, c.key) < cap;
+    return !cap || busy(INFLIGHT, c.key, undefined, pending) < cap;
   });
   const pool = room.length ? room : healthy; // every candidate at cap: try rather than refuse
   const best = pool[0];
@@ -178,6 +178,8 @@ export default function (pi: ExtensionAPI) {
       contextWindow: r.contextWindow ?? 272_000,
       maxTokens: 64_000,
       async route(request, ctx) {
+        const sid = ctx.sessionManager?.getSessionId?.() ?? "";
+        const pending = request.reason !== "direct" ? inflight.pending() : [];
         const c = await pick(
           spread(
             r.models.filter((k) => {
@@ -185,15 +187,16 @@ export default function (pi: ExtensionAPI) {
               return m && ctx.modelRegistry.hasConfiguredAuth(m);
             }),
             r.spread,
-            ctx.sessionManager?.getSessionId?.() ?? "",
+            sid,
           ),
           request,
           ctx,
+          pending,
         );
         // Hold a slot for this call so the next process sees the account as busy. A "direct" call is
         // Pi's own out-of-loop work (compaction, summaries): it never emits this loop's message_end,
         // so it must not reserve either.
-        if (request.reason !== "direct") inflight.reserve(ctx.sessionManager?.getSessionId?.() ?? "", c.key);
+        if (request.reason !== "direct") inflight.reserve(sid, c.key);
         const same = request.state?.key === c.key;
         return {
           model: c.model!,
