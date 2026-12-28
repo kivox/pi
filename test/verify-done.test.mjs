@@ -12,7 +12,7 @@ process.env.ORCH_STATE = root;
 process.env.ORCHESTRA_HOME = root;
 process.env.ORCH_BOARD = join(root, "round.db");
 const { openBoard } = await import("../lib/board.mjs");
-const proof = "Verified the expected result";
+const proof = "Verified the expected result https://example.com/proof/1";
 const review = (b, id, family = "google", verdict = "pass") => b.review(id, { family, verdict, text: "checked changes" });
 const receipt = (b, id, exit = 0, output = "OK") => b.receipt(id, { command: "verify", exit, output });
 function setup(t) {
