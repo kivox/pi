@@ -603,12 +603,12 @@ test("shell-guard blocks protected fleet unit mutations", async () => {
   const ctx = {};
   const deny = async (cmd) => {
     const r = await pi.emit("tool_call", { toolName: "bash", input: { command: cmd } }, ctx);
-    assert.equal(r.decision, "deny");
+    assert.equal(r?.block, true, "expected block:true for: " + cmd);
     assert.ok(r.reason.includes("protected fleet unit") || r.reason.includes("dead") || r.reason.includes("AGENTS.md"));
   };
   const allow = async (cmd) => {
     const r = await pi.emit("tool_call", { toolName: "bash", input: { command: cmd } }, ctx);
-    assert.equal(r.decision, "allow");
+    assert.ok(!r || r.block !== true, "expected allow (no block) for: " + cmd);
   };
   await deny("systemctl restart nomad");
   await deny("systemctl stop postgresql.service");
@@ -636,12 +636,12 @@ test("uni-guard blocks Canvas writes for uni orchestrator", async () => {
   const ctx = {};
   const deny = async (cmd) => {
     const r = await pi.emit("tool_call", { toolName: "bash", input: { command: cmd } }, ctx);
-    assert.equal(r.decision, "deny");
+    assert.equal(r?.block, true, "expected block:true for: " + cmd);
     assert.ok(r.reason.includes("Canvas") || r.reason.includes("herts.instructure.com"));
   };
   const allow = async (cmd) => {
     const r = await pi.emit("tool_call", { toolName: "bash", input: { command: cmd } }, ctx);
-    assert.equal(r.decision, "allow");
+    assert.ok(!r || r.block !== true, "expected allow (no block) for: " + cmd);
   };
   await deny("curl -X POST https://herts.instructure.com/api/v1/courses");
   await deny("curl --data '{\"a\":1}' https://herts.instructure.com/upload");
@@ -658,7 +658,7 @@ test("uni-guard is inactive for non-uni orchestrators", async () => {
   (await load("uni-guard"))(pi);
   const ctx = {};
   const r = await pi.emit("tool_call", { toolName: "bash", input: { command: "curl -X POST https://herts.instructure.com/api" } }, ctx);
-  assert.equal(r?.decision ?? "allow", "allow", "not uni: no Canvas guard, so allow");
+  assert.ok(!r || r.block !== true, "not uni: no Canvas guard, so allow");
   delete process.env.ORCH_NAME;
   delete globalThis.__orchName;
 });

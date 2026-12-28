@@ -30,7 +30,7 @@ export default function (pi: ExtensionAPI) {
     // R4b: Block mutations of protected fleet units
     if (PROTECTED_UNIT_MUTATION_RE.test(command)) {
       return {
-        decision: "deny" as const,
+        block: true as const,
         reason: "Blocked mutation (restart/stop/mask) of protected fleet unit (nomad, consul, postgresql, patroni, or wg-quick@wg-mesh). These services are critical infrastructure; use the estate changelog and proper deployment procedures instead.",
       };
     }
@@ -38,7 +38,7 @@ export default function (pi: ExtensionAPI) {
     // R4a: Block SSH/SCP to dead reassigned Hetzner hosts
     if (SSH_SCP_CMD_RE.test(command) && DEAD_HOSTS_RE.test(command) && !SSH_CONFIG_DUMP_ONLY_RE.test(command)) {
       return {
-        decision: "deny" as const,
+        block: true as const,
         reason: "Blocked SSH/SCP invocation targeting a dead reassigned Hetzner host (ci1*/ci2*/burst-ci-* are hard-blocked via ProxyCommand /usr/bin/false). These IPs have been reassigned to other customers; never trust them.",
       };
     }
@@ -46,11 +46,12 @@ export default function (pi: ExtensionAPI) {
     // R5a: Block direct writes to ~/AGENTS.md
     if (AGENTS_MD_WRITE_RES.some((pat) => pat.test(command))) {
       return {
-        decision: "deny" as const,
+        block: true as const,
         reason: "Blocked direct overwrite/append to /home/kivox/AGENTS.md or ~/AGENTS.md; log system changes via /home/kivox/ops/bin/changelog add instead. The AGENTS.md file is a pointer document, not a changelog.",
       };
     }
 
-    return { decision: "allow" as const };
+    // No rule matched: undefined means do not block; later tool_call handlers may still run.
+    return;
   });
 }

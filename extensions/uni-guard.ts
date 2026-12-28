@@ -18,11 +18,12 @@ export default function (pi: ExtensionAPI) {
 
     if (CANVAS_HOST_RE.test(command) && CANVAS_WRITE_RE.test(command)) {
       return {
-        decision: "deny" as const,
+        block: true as const,
         reason: "Blocked write/upload request targeting herts.instructure.com (Canvas portals and APIs are strictly read-only). University portals are read-only per UPR AS14 academic integrity policy.",
       };
     }
 
-    return { decision: "allow" as const };
+    // No rule matched: undefined means do not block.
+    return;
   });
 }
