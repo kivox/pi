@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { HOME as ROOT, STATE as S } from "../lib/home.mjs";
+import { resetFrom, windowFrom, sourceFrom, scheduleReset } from "../lib/reset.mjs";
 
 const H = homedir();
 const SELF = fileURLToPath(import.meta.url);
@@ -46,7 +47,7 @@ function expiry(windows = []) {
   if (!w?.resets_at) return 0;
   return Math.min(12, (5 * (100 - w.used_pct)) / Math.max(1, (w.resets_at - now()) / 3600));
 }
-function cool(id, until, reason) { writeJson(join(S, "cool", `${id}.json`), { until, reason: String(reason).slice(0, 200), at: now() }); }
+function cool(id, until, reason, window, source) { writeJson(join(S, "cool", `${id}.json`), { until, reason: String(reason).slice(0, 200), at: now(), window: window || "unknown", source: source || "unknown" }); }
 
 // ---------- leases (host-wide) ----------
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
@@ -110,17 +111,6 @@ const LIMIT = /usage limit|rate.?limit(ed|s? (reached|exceeded))?|too many reque
 const AUTH = /not logged in|please (run )?.{0,20}log ?in|authentication required|unauthori[sz]ed|\b401\b|invalid api key|token (has )?expired|oauth token/i;
 // Some agents deliver the limit notice as a normal answer. Only a short notice with no work done counts.
 const NOTICE = /^\W{0,6}(third-party |individual |your |you(?:'|’)ve |you have )?.{0,40}\b(quota|limits?)\b.{0,12}(reached|exceeded|exhausted|used up)/i;
-function resetFrom(text) {
-  const t = String(text); let m;
-  if ((m = /reset[^\n]{0,40}?(\d{4}-\d\d-\d\dT[\d:.]+Z?)/i.exec(t))) return Math.floor(Date.parse(m[1]) / 1000);
-  if ((m = /resets?_?at"?\s*[:=]\s*(\d{10})/i.exec(t))) return +m[1];
-  if ((m = /(?:try again|resets?|retry|refresh(?:es)?|frees? up(?: again)?)[^\n]{0,20}? in\s+((?:\d+\s*(?:d(?:ays?)?|h(?:ours?)?|m(?:in(?:utes?)?)?|s(?:ec(?:onds?)?)?)[ ,]*(?:and )?)+)/i.exec(t))) {
-    let s = 0; for (const [, n, u] of m[1].matchAll(/(\d+)\s*(d|h|m|s)/gi)) s += +n * { d: 86400, h: 3600, m: 60, s: 1 }[u.toLowerCase()];
-    if (s) return now() + s;
-  }
-  if ((m = /retryAfterMs"?\s*[:=]\s*(\d+)/.exec(t))) return now() + Math.floor(+m[1] / 1000);
-  if ((m = /retry_after"?\s*[:=]\s*(\d+)/i.exec(t))) return now() + +m[1];
-}
 // A quota or wallet limit is hit per ACCOUNT, not per tool: cool every seat sharing the
 // account, so zcode/zai/cline-style siblings do not each re-discover the same wall.
 // Model scope is decided from the FULL error text (the LIMIT match itself is a fragment
@@ -128,14 +118,20 @@ function resetFrom(text) {
 // sonnet or opus window says nothing about the account's other models and stays seat-local.
 function coolShared(id, until, reason, text, pin) {
   const s = REG.seats[id];
-  if (!s?.account || pin || /\b(opus|sonnet|haiku)\b/i.test(text)) return cool(id, until, reason);
-  for (const [oid, os] of Object.entries(REG.seats)) if (os.account === s.account) cool(oid, until, reason);
+  const w = windowFrom(text);
+  const src = sourceFrom(text);
+  if (!s?.account || pin || /\b(opus|sonnet|haiku)\b/i.test(text)) return cool(id, until, reason, w, src);
+  for (const [oid, os] of Object.entries(REG.seats)) if (os.account === s.account) cool(oid, until, reason, w, src);
 }
 function classify(id, r, pin) {
   if (r.ok) return "ok";
   const t = `${r.error ?? ""}\n${(r.err ?? "").slice(-3000)}`;
   if (r.timedOut) return "timeout";
-  if (LIMIT.test(t)) { const u = resetFrom(t); coolShared(id, u && u > now() ? u : now() + 1800, (t.match(LIMIT)?.[0] ?? "limit") + (u ? "" : " (reset unknown, retry in 30 min)"), t, pin); return "limited"; }
+  if (LIMIT.test(t)) { let u = resetFrom(t, now());
+    if (!u || u <= now()) { const su = scheduleReset(id, now()); if (su > now() && (!u || su > u)) u = su; }
+    const until = u && u > now() ? u : now() + 1800;
+    coolShared(id, until, (t.match(LIMIT)?.[0] ?? "limit") + ((u && u > now()) ? "" : " (reset unknown, retry in 30 min)"), t, pin);
+    return "limited"; }
   if (AUTH.test(t)) { cool(id, now() + 6 * 3600, "signed out"); return "auth"; }
   return "error";
 }

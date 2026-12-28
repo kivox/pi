@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import { HOME, STATE } from "../lib/home.mjs";
 import { busy, caps, learnCap, mine } from "../lib/inflight.mjs";
+import { resetFrom, windowFrom, sourceFrom, scheduleReset } from "../lib/reset.mjs";
 
 type State = { key: string; rank: number };
 const ROUTES = join(HOME, "routes.json");
@@ -44,6 +45,8 @@ function pause(err: string): number {
   if (ms) return Math.max(20, Math.min(7 * 86400, +ms[1] / 1000));
   const s = /retry_after"?\s*[:=]\s*(\d+)/i.exec(err);
   if (s) return Math.max(20, Math.min(21600, +s[1]));
+  const parsed = resetFrom(err, Math.floor(Date.now() / 1000));
+  if (parsed) return Math.max(20, parsed - Math.floor(Date.now() / 1000));
   if (CONCURRENCY.test(err)) return 15;
   return QUOTA.test(err) ? 3600 : GONE.test(err) ? 1800 : 60;
 }
@@ -69,9 +72,12 @@ function park(key: string, err: string) {
       old = JSON.parse(fs.readFileSync(file(key), "utf8"));
     } catch {}
     // a short pause never replaces a longer one
-    const until = Math.max(old.until ?? 0, now() + Math.round(pause(err)), QUOTA.test(err) ? seatReset(split(key)[0]) : 0);
+    let until = Math.max(old.until ?? 0, now() + Math.round(pause(err)), QUOTA.test(err) ? seatReset(split(key)[0]) : 0);
+    if (QUOTA.test(err)) { const su = scheduleReset(split(key)[0], now()); if (su > until) until = su; }
     const t = `${file(key)}.${process.pid}.${n++}.tmp`;
-    fs.writeFileSync(t, JSON.stringify({ model: key, until, reason: err.slice(0, 200), at: now(), fails: old.fails }), { mode: 0o600 });
+    const w = windowFrom(err);
+    const src = sourceFrom(err);
+    fs.writeFileSync(t, JSON.stringify({ model: key, until, reason: err.slice(0, 200), at: now(), fails: old.fails, window: w, source: src }), { mode: 0o600 });
     fs.renameSync(t, file(key));
   } catch {}
 }
