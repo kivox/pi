@@ -10,6 +10,17 @@ test("resetFrom parses 'frees up again in 5m30s'", () => {
   assert.ok(t > NOW + 329 && t < NOW + 331, `expected ~330s, got ${t - NOW}`);
 });
 
+test("resetFrom parses 'retry in 500ms' as half a second", () => {
+  const t = resetFrom("quota exceeded, retry in 500ms", NOW);
+  assert.ok(t > NOW && t < NOW + 1, `expected ~0.5s, got ${t - NOW}`);
+});
+
+test("resetFrom keeps the timezone offset of a reset timestamp", () => {
+  const ts = "2026-12-30T12:00:00+02:00";
+  const t = resetFrom("resets at " + ts, NOW);
+  assert.ok(Math.abs(t - Date.parse(ts) / 1000) < 1, `expected ${Date.parse(ts) / 1000}, got ${t}`);
+});
+
 test("resetFrom parses a reset timestamp", () => {
   const ts = new Date((NOW + 3600) * 1000).toISOString();
   const t = resetFrom("resets at " + ts, NOW);
@@ -23,6 +34,7 @@ test("resetFrom returns 0 when unknown", () => {
 test("windowFrom labels windows", () => {
   assert.equal(windowFrom("150 HC limit, 5h window"), "5h");
   assert.equal(windowFrom("250 HC weekly limit"), "weekly");
+  assert.equal(windowFrom("weekly quota resets in 5h"), "weekly");
   assert.equal(windowFrom("monthly cap"), "monthly");
   assert.equal(windowFrom("prepaid plan"), "prepaid");
   assert.equal(windowFrom("some other limit"), "unknown");
@@ -41,6 +53,25 @@ test("scheduleReset returns the next Sunday 00:00Z for hyper", () => {
   assert.equal(d.getUTCDay(), 0);
   assert.equal(d.getUTCHours(), 0);
   assert.ok(u > now);
+});
+
+test("scheduleReset is past the next Sunday 00:00Z when called at that instant", () => {
+  const u = scheduleReset("hyper", 0);
+  const d = new Date(u * 1000);
+  assert.equal(d.getUTCDay(), 0);
+  assert.equal(d.getUTCHours(), 0);
+  // now exactly at a Sunday 00:00Z reset: the next reset is the following Sunday
+  const atReset = u;
+  const u2 = scheduleReset("hyper", atReset);
+  const d2 = new Date(u2 * 1000);
+  assert.equal(d2.getUTCDay(), 0);
+  assert.equal(d2.getUTCHours(), 0);
+  assert.ok(u2 > atReset);
+  // 3 days after that Sunday: still the next Sunday, not 3 days later
+  const u3 = scheduleReset("hyper", atReset + 3 * 86400);
+  const d3 = new Date(u3 * 1000);
+  assert.ok(u3 > atReset + 3 * 86400);
+  assert.ok(u3 - atReset <= 7 * 86400);
 });
 
 test("scheduleReset returns 0 for unknown provider", () => {

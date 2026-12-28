@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { HOME as ROOT, STATE as S } from "../lib/home.mjs";
-import { resetFrom, windowFrom, sourceFrom, scheduleReset } from "../lib/reset.mjs";
+import { resetFrom, windowFrom, sourceFrom, scheduleReset, scheduleWindow } from "../lib/reset.mjs";
 
 const H = homedir();
 const SELF = fileURLToPath(import.meta.url);
@@ -116,10 +116,10 @@ const NOTICE = /^\W{0,6}(third-party |individual |your |you(?:'|’)ve |you have
 // Model scope is decided from the FULL error text (the LIMIT match itself is a fragment
 // that loses words like "opus"), plus an explicit --model pin from the caller: a spent
 // sonnet or opus window says nothing about the account's other models and stays seat-local.
-function coolShared(id, until, reason, text, pin) {
+function coolShared(id, until, reason, text, pin, wOverride, srcOverride) {
   const s = REG.seats[id];
-  const w = windowFrom(text);
-  const src = sourceFrom(text);
+  const w = wOverride ?? windowFrom(text);
+  const src = srcOverride ?? sourceFrom(text);
   if (!s?.account || pin || /\b(opus|sonnet|haiku)\b/i.test(text)) return cool(id, until, reason, w, src);
   for (const [oid, os] of Object.entries(REG.seats)) if (os.account === s.account) cool(oid, until, reason, w, src);
 }
@@ -128,9 +128,10 @@ function classify(id, r, pin) {
   const t = `${r.error ?? ""}\n${(r.err ?? "").slice(-3000)}`;
   if (r.timedOut) return "timeout";
   if (LIMIT.test(t)) { let u = resetFrom(t, now());
-    if (!u || u <= now()) { const su = scheduleReset(id, now()); if (su > now() && (!u || su > u)) u = su; }
+    let schedW = null, schedSrc = null;
+    if (!u || u <= now()) { const su = scheduleReset(id, now()); if (su > now() && (!u || su > u)) { u = su; schedW = scheduleWindow(id); schedSrc = "schedule"; } }
     const until = u && u > now() ? u : now() + 1800;
-    coolShared(id, until, (t.match(LIMIT)?.[0] ?? "limit") + ((u && u > now()) ? "" : " (reset unknown, retry in 30 min)"), t, pin);
+    coolShared(id, until, (t.match(LIMIT)?.[0] ?? "limit") + ((u && u > now()) ? "" : " (reset unknown, retry in 30 min)"), t, pin, schedW, schedSrc);
     return "limited"; }
   if (AUTH.test(t)) { cool(id, now() + 6 * 3600, "signed out"); return "auth"; }
   return "error";

@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import { HOME, STATE } from "../lib/home.mjs";
 import { busy, caps, learnCap, mine } from "../lib/inflight.mjs";
-import { resetFrom, windowFrom, sourceFrom, scheduleReset } from "../lib/reset.mjs";
+import { resetFrom, windowFrom, sourceFrom, scheduleReset, scheduleWindow } from "../lib/reset.mjs";
 
 type State = { key: string; rank: number };
 const ROUTES = join(HOME, "routes.json");
@@ -73,10 +73,13 @@ function park(key: string, err: string) {
     } catch {}
     // a short pause never replaces a longer one
     let until = Math.max(old.until ?? 0, now() + Math.round(pause(err)), QUOTA.test(err) ? seatReset(split(key)[0]) : 0);
-    if (QUOTA.test(err)) { const su = scheduleReset(split(key)[0], now()); if (su > until) until = su; }
+    let w = windowFrom(err);
+    let src = sourceFrom(err);
+    if (QUOTA.test(err)) {
+      const su = scheduleReset(split(key)[0], now());
+      if ((!until || until <= now()) && su > until) { until = su; w = scheduleWindow(split(key)[0]); src = "schedule"; }
+    }
     const t = `${file(key)}.${process.pid}.${n++}.tmp`;
-    const w = windowFrom(err);
-    const src = sourceFrom(err);
     fs.writeFileSync(t, JSON.stringify({ model: key, until, reason: err.slice(0, 200), at: now(), fails: old.fails, window: w, source: src }), { mode: 0o600 });
     fs.renameSync(t, file(key));
   } catch {}
