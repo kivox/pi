@@ -152,6 +152,24 @@ test("a short reset hint never shortens a longer existing park", async () => {
   assert.equal(c.source, "schedule");
 });
 
+test("a new error's weekly window replaces an old unknown window without shortening the park", async () => {
+  const pi = fakePi();
+  (await load("router"))(pi);
+  const oldUntil = Math.floor(Date.now() / 1000) + 90_000;
+  mkdirSync(join(home, "state/cool"), { recursive: true });
+  writeFileSync(join(home, "state/cool/model__hyper_k.json"), JSON.stringify({ model: "hyper/k", until: oldUntil, reason: "old", at: Math.floor(Date.now() / 1000), fails: 0, window: "unknown", source: "provider" }));
+  const ctx = { model: { provider: "auto", id: "smart" } };
+  await pi.emit(
+    "message_end",
+    { message: { role: "assistant", stopReason: "error", provider: "hyper", model: "k", errorMessage: "quota exceeded, weekly limit reached, resets in 10s" } },
+    ctx,
+  );
+  const c = JSON.parse(readFileSync(join(home, "state/cool/model__hyper_k.json"), "utf8"));
+  assert.equal(c.until, oldUntil, `until must stay at the longer existing park: ${c.until} vs ${oldUntil}`);
+  assert.equal(c.window, "weekly");
+  assert.equal(c.source, "provider");
+});
+
 test("a longer reset hint extends a shorter existing park", async () => {
   const pi = fakePi();
   (await load("router"))(pi);
