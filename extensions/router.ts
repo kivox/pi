@@ -41,8 +41,11 @@ const parseCap = (v: unknown): number => {
   return -1;
 };
 const CAP = (() => {
-  const fromRoutes = parseCap(ROUTCFG.spendCapUsd);
-  if (fromRoutes >= 0) return fromRoutes;
+  const routesCap = ROUTCFG.spendCapUsd;
+  if (routesCap !== undefined) {
+    const n = parseCap(routesCap);
+    return Math.max(n, 0); // present: valid -> use it; invalid (boolean, "abc") -> fail closed at 0
+  }
   const fromEnv = parseCap(process.env.SPEND_CAP_USD ?? 10);
   return Math.max(fromEnv, 0);
 })();
@@ -64,6 +67,12 @@ const today = (): string => new Date().toISOString().slice(0, 10);
 // Estimate of this routed call's metered spend (USD). Unknown/unparseable price -> NaN: the model
 // is metered but cannot be accounted for, so callers must refuse rather than spend $0.
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+// Reject pattern-matching-only dates like "2026-00-00" that pass DAY_RE but are not real
+// calendar dates — they must fail closed, never reset spend to $0.
+const isValidCalendarDate = (day: string): boolean => {
+  const d = new Date(`${day}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === day;
+};
 const isFiniteSpend = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
@@ -90,7 +99,7 @@ const readSpend = (): { day: string; usd: number; byModel: Record<string, number
     const s = JSON.parse(raw);
     // Fail closed on any shape problem: missing day, non-string day, future day, non-object,
     // non-numeric usd, or non-plain-object byModel. Never reset corrupt state to $0.
-    if (s && typeof s === "object" && !Array.isArray(s) && typeof s.day === "string" && DAY_RE.test(s.day) && s.day <= today()) {
+    if (s && typeof s === "object" && !Array.isArray(s) && typeof s.day === "string" && DAY_RE.test(s.day) && isValidCalendarDate(s.day) && s.day <= today()) {
       if (s.day < today()) {
         // a spend file from an earlier UTC day: settled, start fresh
         return { day: today(), usd: 0, byModel: {} };
@@ -156,15 +165,27 @@ const withSpendLock = async <T>(fn: () => T | Promise<T>): Promise<T> => {
     } catch (e) {
       const err = e as NodeJS.ErrnoException;
       if (err.code !== "EEXIST") throw err;
-      // Stale-lock recovery: if the PID in the lockfile is dead, unlink and retry.
+      // Stale-lock recovery: if the PID in the lockfile is dead (ESRCH), atomically rename it
+      // out of the way and retry. Rename is atomic: exactly one renamer succeeds per stale file,
+      // so two waiters observing the same dead PID cannot both unlink a live lock (the P1 race).
+      // EPERM means the process exists but we can't signal it -> alive, keep waiting.
       try {
         const pid = Number(fs.readFileSync(SPENDLOCKFILE, "utf8").trim());
         if (pid > 0) {
           try {
             process.kill(pid, 0);
-          } catch {
-            fs.unlinkSync(SPENDLOCKFILE);
-            continue;
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code === "ESRCH") {
+              // Atomic steal: rename the stale lock to a unique name; only one process wins.
+              // The loser gets ENOENT and just loops to retry the open.
+              try {
+                fs.renameSync(SPENDLOCKFILE, `${SPENDLOCKFILE}.stale.${pid}.${process.pid}`);
+                try {
+                  fs.unlinkSync(`${SPENDLOCKFILE}.stale.${pid}.${process.pid}`);
+                } catch {}
+              } catch {}
+              continue;
+            }
           }
         }
       } catch {}
@@ -186,6 +207,8 @@ const withSpendLock = async <T>(fn: () => T | Promise<T>): Promise<T> => {
 
 // The best pool member that can still afford this call: a non-metered model, or an
 // allowlisted metered model under both its entry cap and the daily cap, priced at `need`.
+const effCapFor = (e: { capUsd?: number } | undefined, cap: number): number =>
+  e && typeof e.capUsd === "number" && Number.isFinite(e.capUsd) && e.capUsd >= 0 ? e.capUsd : cap;
 const affordableFallback = (
   pool: Candidate[],
   need: number,
@@ -200,7 +223,8 @@ const affordableFallback = (
     const m = meterCost(c.model.cost, need);
     // unknown/unparseable price: cannot account for it, so it is not an affordable fallback
     if (!Number.isFinite(m)) return false;
-    return sp.usd + m <= cap && (sp.byModel[c.key] ?? 0) + m <= (e.capUsd ?? cap);
+    // validate the per-entry cap the same way spendGuard does: a non-numeric capUsd fails closed to the global cap
+    return sp.usd + m <= cap && (sp.byModel[c.key] ?? 0) + m <= effCapFor(e, cap);
   });
 
 // Refuse a capped metered model: park the whole provider until midnight UTC, log the refusal
@@ -216,10 +240,11 @@ const refuseMetered = (
   need: number,
   untilMidnight: number,
   message: string,
+  reason = "cap-reached",
 ): Candidate => {
   parkProvider(split(candidate.key)[0], `until ${untilMidnight} UTC ${message}`, ctx);
-  logRefusal(candidate.key, "cap-reached", est);
-  notifyCapReached(entry.capUsd ?? CAP);
+  logRefusal(candidate.key, reason, est);
+  if (reason === "cap-reached") notifyCapReached(entry.capUsd ?? CAP);
   const fallback = affordableFallback(pool, need, readSpend(), allowed, CAP);
   if (!fallback) throw new Error(`${message}; every model in this route is metered and refused; metered providers are refused until tomorrow 00:00 UTC`);
   return { ...fallback, rank: pool.findIndex((c) => c.key === fallback.key) };
@@ -242,24 +267,40 @@ const spendGuard = async (
   // Unknown or unparseable price: a metered model that cannot be accounted for must not be
   // spent ($0 unaccounted). Fail closed — reuse the cap-reached path which parks, logs,
   // looks for an affordable fallback, or stops the route.
-  if (!Number.isFinite(est)) {
-    const untilMidnight = untilMidnightUTC();
-    return refuseMetered(
-      ctx,
-      candidate,
-      est,
-      entry,
-      allowed,
-      pool,
-      need,
-      untilMidnight,
-      `unknown price for ${candidate.key}; metered model refused until tomorrow 00:00 UTC`,
-    );
-  }
   return withSpendLock(() => {
     const sp = readSpend();
     // Validate entry.capUsd: a non-numeric per-model cap fails closed to the global cap.
     const effCap = typeof entry.capUsd === "number" && Number.isFinite(entry.capUsd) && entry.capUsd >= 0 ? entry.capUsd : CAP;
+    // Unknown or unparseable price: a metered model that cannot be accounted for must not be
+    // spent ($0 unaccounted). Fail closed — park, log, find fallback, record fallback spend —
+    // all under the spend lock so concurrent unknown-price calls cannot double-spend.
+    if (!Number.isFinite(est)) {
+      const untilMidnight = untilMidnightUTC();
+      const fallback = refuseMetered(
+        ctx,
+        candidate,
+        est,
+        entry,
+        allowed,
+        pool,
+        need,
+        untilMidnight,
+        `unknown price for ${candidate.key}; metered model refused until tomorrow 00:00 UTC`,
+        "unknown price",
+      );
+      // count the fallback's own estimate live if metered
+      if (isMetered(fallback.key)) {
+        const fest = meterCost(fallback.model.cost, need);
+        const s = readSpend();
+        if (s.usd + fest > CAP) {
+          throw new Error(`every model in this route is metered and refused (daily metered spend cap $${CAP}/USD/day reached)`);
+        }
+        s.usd += fest;
+        s.byModel[fallback.key] = (s.byModel[fallback.key] ?? 0) + fest;
+        if (!writeSpend(s)) throw new Error(`could not record metered spend for ${fallback.key}; spending stopped`);
+      }
+      return fallback;
+    }
     const overGlobal = sp.usd + est > CAP;
     const overEntry = (sp.byModel[candidate.key] ?? 0) + est > effCap;
     if (!overGlobal && !overEntry) {

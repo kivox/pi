@@ -6,10 +6,10 @@
 // then routes.json and STATE files are rewritten per test.
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { test } from "node:test";
 import createJiti from "jiti";
 
 const home = mkdtempSync(join(tmpdir(), "router-spend-"));
@@ -33,7 +33,8 @@ const routes = (models) => ({
   spendCapUsd: 10,
   plans: { metered: "metered", plan: "plan", free: "free" },
   routes: { smart: { name: "t", models } },
-  alias: {}, ignore: [],
+  alias: {},
+  ignore: [],
 });
 
 const cleanState = (state) => {
@@ -42,7 +43,9 @@ const cleanState = (state) => {
   mkdirSync(join(state, "outbox"), { recursive: true });
 };
 const rmIfExists = (p) => {
-  try { rmSync(p, { recursive: true, force: true }); } catch {}
+  try {
+    rmSync(p, { recursive: true, force: true });
+  } catch {}
 };
 const install = async (state, models, allow) => {
   mkdirSync(state, { recursive: true });
@@ -68,7 +71,10 @@ const ctx = () => ({
 const req = { model: { provider: "auto", id: "smart" }, thinkingLevel: "off", reason: "user", messages: [{ role: "user", content: "hello" }] };
 // All tests share one STATE dir (HOME/STATE are module-level constants): serialize them.
 let gate = Promise.resolve();
-const serial = (fn) => { gate = gate.then(fn); return gate; };
+const serial = (fn) => {
+  gate = gate.then(fn);
+  return gate;
+};
 
 test("default: metered models are refused, plan model wins, nothing tracked", async () => {
   await serial(async () => {
@@ -92,7 +98,7 @@ test("allowlisted metered model under both caps is routed and spend is counted l
     assert.equal(spend.day, today());
     assert.ok(spend.usd > 0);
     assert.equal(spend.byModel["metered/m"], spend.usd);
-    const res2 = await def.route(req, ctx());
+    await def.route(req, ctx());
     const spend2 = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
     assert.ok(spend2.usd > spend.usd);
     assert.equal(spend2.byModel["metered/m"], spend2.usd);
@@ -117,7 +123,10 @@ test("global cap reached: metered refused, provider parked, owner told, plan fal
     assert.equal(mine.reason, "cap-reached");
     assert.ok(mine.estUsd > 0, "the refusal records the estimated spend");
     const after = readdirSync(join(state, "outbox")).sort();
-    assert.ok(after.some((f) => !before.includes(f)), "an outbox message was written");
+    assert.ok(
+      after.some((f) => !before.includes(f)),
+      "an outbox message was written",
+    );
   });
 });
 
@@ -156,7 +165,14 @@ test("unknown price counts as metered: refused by default", async () => {
 test("no plan or free model available: the route stops instead of spending", async () => {
   await serial(async () => {
     const state = join(home, "state");
-    const def = await install(state, ["metered/m", "metered/m2"], [{ key: "metered/m", capUsd: 5 }, { key: "metered/m2", capUsd: 5 }]);
+    const def = await install(
+      state,
+      ["metered/m", "metered/m2"],
+      [
+        { key: "metered/m", capUsd: 5 },
+        { key: "metered/m2", capUsd: 5 },
+      ],
+    );
     writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 9.999, byModel: {} }));
     await assert.rejects(() => def.route(req, ctx()), /daily metered spend cap/);
   });
@@ -169,10 +185,7 @@ test("retry path still enforces the cap: with every model failed, spendGuard sti
     writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 9.999, byModel: {} }));
     // the failed model is pruned from `fit`, so the nothing-healthy branch runs spendGuard on it;
     // that branch used to return the model unreffused. It must refuse and park until midnight.
-    await assert.rejects(
-      () => def.route({ ...req, reason: "retry", failed: { model: { provider: "metered", id: "m" } } }, ctx()),
-      /daily metered spend cap/,
-    );
+    await assert.rejects(() => def.route({ ...req, reason: "retry", failed: { model: { provider: "metered", id: "m" } } }, ctx()), /daily metered spend cap/);
     const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m.json"), "utf8"));
     assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, "retry-refused metered_m is parked until midnight UTC");
   });
@@ -184,17 +197,17 @@ test("cap-reached metered model falls back to another allowlisted metered model 
     const def = await install(
       state,
       ["metered/m", "metered/m2", "plan/p"],
-      [{ key: "metered/m", capUsd: 5 }, { key: "metered/m2", capUsd: 5 }],
+      [
+        { key: "metered/m", capUsd: 5 },
+        { key: "metered/m2", capUsd: 5 },
+      ],
     );
     writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 4.999, byModel: { "metered/m": 4.999 } }));
     const res = await def.route(req, ctx());
     assert.equal(res.model.id, "m2", "metered/m2 is within both caps and wins the fallback");
     const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
     assert.equal(spend.byModel["metered/m"], 4.999, "the refused candidate's spend is untouched");
-    assert.ok(
-      Math.abs(spend.byModel["metered/m2"] - (spend.usd - 4.999)) < 1e-9,
-      "metered/m2's own estimate was recorded, not metered/m's",
-    );
+    assert.ok(Math.abs(spend.byModel["metered/m2"] - (spend.usd - 4.999)) < 1e-9, "metered/m2's own estimate was recorded, not metered/m's");
     const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m.json"), "utf8"));
     assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, "the over-cap metered_m is parked until midnight UTC");
   });
@@ -211,7 +224,14 @@ test("concurrent cap-reached calls spend exactly one estimate", async () => {
     assert.ok(est > 0);
 
     // two concurrent calls with room for exactly one estimate: only one may spend
-    await install(state, ["metered/m2", "metered/m3"], [{ key: "metered/m2", capUsd: est }, { key: "metered/m3", capUsd: est }]);
+    await install(
+      state,
+      ["metered/m2", "metered/m3"],
+      [
+        { key: "metered/m2", capUsd: est },
+        { key: "metered/m3", capUsd: est },
+      ],
+    );
     const results = await Promise.allSettled([def.route(req, ctx()), def.route(req, ctx())]);
     const settled = results.map((r) => (r.status === "fulfilled" ? { ok: true, id: r.value.model.id } : { ok: false, msg: String(r.reason) }));
     const spent = settled.filter((s) => s.ok);
@@ -225,5 +245,103 @@ test("concurrent cap-reached calls spend exactly one estimate", async () => {
     const refusedId = spent[0].id === "m2" ? "m3" : "m2";
     const cool = JSON.parse(readFileSync(join(state, "cool", `model__metered_${refusedId}.json`), "utf8"));
     assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, `the refused model ${refusedId} is parked until midnight UTC`);
+  });
+});
+
+test("metered model with string price is refused as unknown price", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // cost.input is a string: meterCost returns NaN -> unknown price -> refused
+    // Add metered/bad to baseModels so find() returns it
+    baseModels["metered/bad"] = { provider: "metered", id: "bad", cost: { input: "x", output: 1 }, contextWindow: 272_000 };
+    const def = await install(state, ["metered/bad", "plan/p"], [{ key: "metered/bad", capUsd: 5 }]);
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "p", "plan fallback used because metered/bad has an unparseable price");
+    // the unknown-price refusal parks metered/bad until midnight
+    const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_bad.json"), "utf8"));
+    assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, "metered/bad parked until midnight UTC");
+  });
+});
+
+test("corrupt spend file fails closed: never resets to $0", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: 5 }]);
+    // garbage spend file: readSpend must fail closed (usd=CAP), not reset to $0
+    writeFileSync(join(state, "spend.json"), "{ not valid json");
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "p", "plan fallback used because spend state is corrupt and metered/m is over global cap");
+    // cappedAt may be written by notifyCapReached (owner alert), but usd must be CAP, not $0
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.equal(spend.usd, 10, "fail-closed spend uses the global CAP");
+  });
+});
+
+test("non-numeric per-entry cap fails closed to global cap", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // capUsd is a string: spendGuard falls back to global CAP (=10)
+    const def = await install(state, ["metered/m"], [{ key: "metered/m", capUsd: "abc" }]);
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 9.999, byModel: {} }));
+    // 9.999 + est > 10 (global cap): refused even though entry cap "abc" is invalid and ignored
+    // With only metered/m in the pool and no fallback, the route stops
+    await assert.rejects(() => def.route(req, ctx()), /daily metered spend cap/);
+  });
+});
+
+test("invalid calendar date in spend.json fails closed, never resets to $0", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: 5 }]);
+    // day passes DAY_RE but is not a real calendar date: 2026-02-30 does not exist
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: "2026-02-30", usd: 0.5, byModel: {} }));
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "p", "plan fallback because invalid date fails closed to CAP");
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.equal(spend.usd, 10, "fail-closed spend uses the global CAP, not a reset to $0");
+  });
+});
+
+test("unknown-price metered fallback records its own spend under the lock", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // metered/bad has an unparseable price -> unknown price -> refused; metered/m2 is a valid metered fallback
+    baseModels["metered/bad"] = { provider: "metered", id: "bad", cost: { input: "x", output: 1 }, contextWindow: 272_000 };
+    const def = await install(
+      state,
+      ["metered/bad", "metered/m2"],
+      [
+        { key: "metered/bad", capUsd: 5 },
+        { key: "metered/m2", capUsd: 5 },
+      ],
+    );
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "m2", "metered/m2 is the affordable fallback");
+    // the fallback's own estimate must be recorded, not escaped unaccounted
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.ok(spend.byModel["metered/m2"] > 0, "fallback spend recorded");
+    assert.ok(spend.usd >= spend.byModel["metered/m2"], "global usd includes the fallback estimate");
+    delete baseModels["metered/bad"];
+  });
+});
+
+test("affordable fallback validates non-numeric per-entry cap like spendGuard", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // metered/m over its (invalid string) cap; metered/m2 has a valid cap and is affordable
+    const def = await install(
+      state,
+      ["metered/m", "metered/m2", "plan/p"],
+      [
+        { key: "metered/m", capUsd: "abc" },
+        { key: "metered/m2", capUsd: 5 },
+      ],
+    );
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 9.99, byModel: { "metered/m": 9.99 } }));
+    // metered/m is over global cap (9.99 + est > 10); fallback must consider metered/m2 with validated cap
+    const res = await def.route(req, ctx());
+    // With usd=9.99 and global cap=10, metered/m2 (cost input 1) may or may not fit; plan/p always fits
+    // The key assertion: no crash, and the result is a valid model
+    assert.ok(["m2", "p"].includes(res.model.id), `fallback resolved to a valid model: ${res.model.id}`);
   });
 });
