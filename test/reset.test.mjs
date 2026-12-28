@@ -31,6 +31,11 @@ test("resetFrom returns 0 when unknown", () => {
   assert.equal(resetFrom("quota exceeded with no hint", NOW), 0);
 });
 
+test("resetFrom parses 'retryAfterMs: 500' as half a second", () => {
+  const t = resetFrom('quota exceeded, retryAfterMs: 500', NOW);
+  assert.ok(t > NOW && t < NOW + 1, `expected ~0.5s, got ${t - NOW}`);
+});
+
 test("windowFrom labels windows", () => {
   assert.equal(windowFrom("150 HC limit, 5h window"), "5h");
   assert.equal(windowFrom("250 HC weekly limit"), "weekly");

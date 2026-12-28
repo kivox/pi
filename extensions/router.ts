@@ -76,8 +76,9 @@ function park(key: string, err: string) {
     let w = windowFrom(err);
     let src = sourceFrom(err);
     if (QUOTA.test(err)) {
-      const su = scheduleReset(split(key)[0], now());
-      if ((!until || until <= now()) && su > until) { until = su; w = scheduleWindow(split(key)[0]); src = "schedule"; }
+      const hint = resetFrom(err, now());
+      if (hint > now()) { until = hint; w = windowFrom(err); src = sourceFrom(err); }
+      else { const su = scheduleReset(split(key)[0], now()); if (su > until) { until = su; w = scheduleWindow(split(key)[0]); src = "schedule"; } }
     }
     const t = `${file(key)}.${process.pid}.${n++}.tmp`;
     fs.writeFileSync(t, JSON.stringify({ model: key, until, reason: err.slice(0, 200), at: now(), fails: old.fails, window: w, source: src }), { mode: 0o600 });
