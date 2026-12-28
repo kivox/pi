@@ -142,7 +142,7 @@ function classify(id, r, pin) {
 
 // ---------- runners ----------
 const CLEAN = ["PI_INTERCOM_STABLE_ID", "PI_INTERCOM_SESSION_ID", "ORCH_NAME", "PI_CODING_AGENT_DIR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CONFIG_DIR"];
-function childEnv() { const e = { ...process.env, RTK_DISABLED: process.env.RTK_DISABLED ?? "", SEAT_DEPTH: String(+(process.env.SEAT_DEPTH ?? 0) + 1) }; for (const k of CLEAN) delete e[k]; e.PATH = `${resolve(SELF, "../../shims")}:${e.PATH}`; if (!e.RTK_DISABLED) delete e.RTK_DISABLED; return e; }
+function childEnv(seatOut) { const e = { ...process.env, RTK_DISABLED: process.env.RTK_DISABLED ?? "", SEAT_DEPTH: String(+(process.env.SEAT_DEPTH ?? 0) + 1) }; for (const k of CLEAN) delete e[k]; e.PATH = `${resolve(SELF, "../../shims")}:${e.PATH}`; if (!e.RTK_DISABLED) delete e.RTK_DISABLED; if (seatOut) e.SEAT_OUT = seatOut; return e; }
 async function killTree(p) {
   const hit = (sig) => { try { process.kill(-p.pid, sig); return true; } catch { return false; } };
   hit("SIGTERM"); for (let i = 0; i < 50 && hit(0); i++) await sleep(100);
@@ -167,7 +167,7 @@ for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, async () => {
 
 function exec(bin, args, input, o, onLine) {
   return new Promise((done) => {
-    const p = spawn(...jail(bin, args, o), { cwd: o.cwd, env: childEnv(), stdio: ["pipe", "pipe", "pipe"], detached: true });
+    const p = spawn(...jail(bin, args, o), { cwd: o.cwd, env: childEnv(o.seatOut), stdio: ["pipe", "pipe", "pipe"], detached: true });
     live.add(p); if (p.pid) o.started?.(p.pid); let out = "", err = "", timedOut = false, buf = "";
     const timer = setTimeout(() => { timedOut = true; killTree(p); }, o.timeout * 1000);
     p.on("error", (e) => { clearTimeout(timer); live.delete(p); done({ code: 127, out, err: String(e), timedOut }); });
@@ -204,7 +204,7 @@ async function runPrint(x, prompt, o) {
 // Read mode: files are already read-only (see jail), so refuse only commands that act outside this process or on the wider system.
 const ACTS = /\b(sudo|ssh|scp|rsync|systemctl|kill|pkill|reboot|shutdown|mkfs|dd|crontab|at)\b|\brm\b|\bgit\s+(-C\s+\S+\s+)?(push|commit|reset|checkout|switch|merge|rebase|clean|stash|fetch|pull|tag|branch\s+-)|\bgh\s+\w+\s+(create|merge|delete|edit|close|comment|review|run|rerun|cancel|upload)|\bgh\s+api\b.*(-X|--method|-f\b|-F\b)|\b(nomad|consul|wrangler|hcloud|stripe|psql|redis-cli|kubectl|terraform|docker|podman|vercel|neonctl|tcp|herdr|pio|seat)\b|\b(npm|pnpm|yarn|bun|cargo)\s+(publish|login)|\bcurl\b.*(-X|--request|-d\b|--data|-F\b|-T\b)/i;
 async function runAcp(x, prompt, o) {
-  const p = spawn(...jail(x.s.bin, x.s.args, o), { cwd: o.cwd, env: childEnv(), stdio: ["pipe", "pipe", "pipe"], detached: true });
+  const p = spawn(...jail(x.s.bin, x.s.args, o), { cwd: o.cwd, env: childEnv(o.seatOut), stdio: ["pipe", "pipe", "pipe"], detached: true });
   live.add(p); if (p.pid) o.started?.(p.pid); const wait = new Map(); let id = 0, buf = "", err = "", all = "", seg = "", closed = false, denied = 0, tools = 0, timedOut = false, usage, session;
   const send = (m) => { if (!closed) p.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n"); };
   const call = (method, params) => new Promise((res, rej) => { if (closed) return rej(new Error("agent exited")); wait.set(++id, { res, rej }); send({ id, method, params }); });
@@ -268,10 +268,17 @@ const RUN = { codex: runCodex, claude: runClaude, print: runPrint, acp: runAcp }
 function ledger(row) { fs.appendFileSync(join(S, "runs.jsonl"), JSON.stringify({ at: now(), ...row }) + "\n", { mode: 0o600 }); }
 async function run(o, prompt) {
   if (+(process.env.SEAT_DEPTH ?? 0) >= 2) return { code: 2, text: "seat: refused, seats are nested more than two deep" };
+  const outDir = join(S, "runs", o.id);
+  fs.mkdirSync(join(outDir, "out"), { recursive: true });
+  o.seatOut = join(outDir, "out");
+  if (o.mode === "read") prompt += `
+This task runs in read-only mode. Write any output to $SEAT_OUT (${o.seatOut}), which is writable even in read-only mode.`;
+  console.log("seat run " + o.id + ": " + o.class + "/" + o.mode + " -> " + o.cwd);
   const skip = new Set(); const tried = []; let task = prompt, failed = false;
   for (let n = 0; n < 6; n++) {
     const x = await acquire(o, skip);
     if (x.none || x.timeout) return { code: failed ? 1 : 75, none: !failed, text: x.timeout ? "seat: every matching seat is busy or memory is short" : `seat: nothing available for ${o.seat ?? o.class}. ${tried.join("; ")}` };
+    console.log("seat run " + o.id + ": " + x.id + " (" + x.s.vendor + ", " + o.mode + ") -> $SEAT_OUT=" + o.seatOut);
     const t0 = Date.now(); let r;
     try { r = await RUN[x.s.kind](x, task, { ...o, started: x.started }); } catch (e) { r = { ok: false, error: String(e) }; } finally { x.release(); }
     const outcome = classify(x.id, r, o.model); const secs = Math.round((Date.now() - t0) / 1000);
