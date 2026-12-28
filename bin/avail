@@ -241,16 +241,24 @@ def show():
         return print("no data yet: run `avail refresh`")
     print(f"refreshed {int(now() - d['generated_at']) // 60} min ago")
     for s in [*REG, *[k for k in d["seats"] if k.startswith("api:")]]:
+        if (REG.get(s) or {}).get("off"):
+            print(f"  off    {s:<22} {REG[s]['off']}")
+            continue
         r, c = d["seats"].get(s), cooled(s)
         if not r:
-            print(f"  {'wait' if c else 'open'}  {s:<22}" + (f"{c['reason']}, back {when(c['until'])}" if c else "no quota readout"))
+            print(f"  {'wait' if c else 'open'}  {s:<22}" + (f"{c['reason']} [{c.get('window','?')}, {c.get('source','?')}], back {when(c['until'])}" if c else "no quota readout"))
             continue
         w = " | ".join(f"{x['name']} {max(0, 100 - x['used_pct']):.0f}% left, resets {when(x['resets_at'])}" for x in r["windows"] if (x["resets_at"] or now() + 1) > now())
-        why = c["reason"] + ", back " + when(c["until"]) if c else r["note"]
+        why = c["reason"] + f" [{c.get('window','?')}, {c.get('source','?')}], back " + when(c["until"]) if c else r["note"]
         print(f"  {'live' if ok(s, r) else 'wait'}  {s:<22}{w}{'  ' + why if why and not (ok(s, r) and w) else ''}")
     for name, r in ROUTES.items():
+        cooled_models = []
+        for m in r["models"]:
+            c = load(COOL / ('model__' + ''.join(ch if ch.isalnum() or ch in '_.-' else '_' for ch in m) + '.json'), None)
+            if c and c["until"] > now():
+                cooled_models.append(f"{m} ({c.get('window','?')}, back {when(c['until'])})")
         up = [m for m in r["models"] if not (load(COOL / ('model__' + ''.join(ch if ch.isalnum() or ch in '_.-' else '_' for ch in m) + '.json'), {"until": 0})["until"] > now())]
-        print(f"  auto/{name:<6} next: {', '.join(up[:3]) or 'nothing healthy'}  ({len(up)}/{len(r['models'])} not cooling)")
+        print(f"  auto/{name:<6} next: {', '.join(up[:3]) or 'nothing healthy'}  ({len(up)}/{len(r['models'])} not cooling){'  cooling: ' + '; '.join(cooled_models[:3]) if cooled_models else ''}")
     for name, row in (d.get("runtime") or {}).items():
         print(f"  {'live' if row.get('ok') else 'wait'}  {name:<22}{row.get('note') or ''}")
 

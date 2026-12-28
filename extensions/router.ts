@@ -4,8 +4,9 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
-import { HOME, STATE } from "../lib/home.mjs";
+import { HOME, STATE, names, whoami, writeJson, toOutbox } from "../lib/home.mjs";
 import { busy, caps, learnCap, mine } from "../lib/inflight.mjs";
+import { resetFrom, windowFrom, sourceFrom, scheduleReset } from "../lib/reset.mjs";
 
 type State = { key: string; rank: number };
 const ROUTES = join(HOME, "routes.json");
@@ -13,6 +14,131 @@ const COOL = join(STATE, "cool");
 // Requests in flight per process (see lib/inflight.mjs) and the provider caps we have learned.
 const INFLIGHT = join(STATE, "inflight");
 const CAPFILE = join(STATE, "caps.json");
+// Hard spend guard (owner decision: no metered spend without approval).
+// Metered models are refused unless listed with a daily USD cap in STATE/metered-allow.json.
+// A provider absent from routes.json "plans" counts as metered (unknown price → metered).
+const ALLOWFILE = join(STATE, "metered-allow.json");
+const SPENDFILE = join(STATE, "spend.json");
+const REFUSALFILE = join(STATE, "spend-refusals.jsonl");
+const ROUTCFG = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(ROUTES, "utf8"));
+  } catch {
+    return {};
+  }
+})();
+const PLANS = ROUTCFG.plans ?? {};
+// USD/day hard cap for all metered models combined; routes.json "spendCapUsd" overrides.
+const CAP = Number(ROUTCFG.spendCapUsd ?? process.env.SPEND_CAP_USD ?? 10);
+// Owner-approved metered models: [{ key: "provider/model", capUsd?: number }]. Read fresh each call so edits take effect without a restart.
+const allowList = (): Map<string, { capUsd?: number }> => {
+  const m = new Map<string, { capUsd?: number }>();
+  try {
+    for (const e of JSON.parse(fs.readFileSync(ALLOWFILE, "utf8")) ?? []) {
+      if (e && typeof e === "object" && e.key) m.set(String(e.key), e as { capUsd?: number });
+    }
+  } catch {}
+  return m;
+};
+const isMetered = (key: string): boolean => {
+  const plan = PLANS[split(key)[0]];
+  return plan !== "plan" && plan !== "free"; // "metered", or anything unknown incl. a missing price
+};
+const today = (): string => new Date().toISOString().slice(0, 10);
+// Estimate of this routed call's metered spend (USD). The answer is estimated as long as the prompt.
+const meterCost = (cost: { input?: number; output?: number } | undefined, inputTokens: number): number => {
+  if (!cost) return 0;
+  const out = inputTokens;
+  return Math.max(0, ((Number(cost.input ?? 0) * inputTokens + Number(cost.output ?? 0) * out) / 1e6));
+};
+const readSpend = (): { day: string; usd: number; byModel: Record<string, number>; cappedAt?: string } => {
+  let raw: string;
+  try { raw = fs.readFileSync(SPENDFILE, "utf8"); } catch { return { day: today(), usd: 0, byModel: {} }; } // missing state: fresh day
+  try {
+    const s = JSON.parse(raw);
+    if (s && s.day === today()) return s;
+    // a new UTC day started: the old day is settled, reset and let spending begin again
+    return { day: today(), usd: 0, byModel: {} };
+  } catch {
+    // present but unreadable or corrupt: fail closed so no metered call can run unaccounted
+    return { day: today(), usd: CAP, byModel: {}, cappedAt: today() };
+  }
+};
+const writeSpend = (s: { day: string; usd: number; byModel: Record<string, number>; cappedAt?: string }): boolean => {
+  try {
+    writeJson(SPENDFILE, s);
+    return true;
+  } catch { return false; }
+};
+const logRefusal = (key: string, reason: string, est: number): void => {
+  try {
+    fs.appendFileSync(REFUSALFILE, JSON.stringify({ at: now(), model: key, reason, estUsd: +est.toFixed(6) }) + "\n", { mode: 0o600 });
+  } catch {}
+};
+// Park every physical model of a provider so no session slips through on a sibling.
+const parkProvider = (provider: string, err: string, ctx: ExtensionContext): void => {
+  try {
+    for (const m of ctx.modelRegistry.getAvailableSnapshot?.() ?? []) {
+      const mm = m as { provider: string; id: string };
+      if (mm.provider === provider) park(`${mm.provider}/${mm.id}`, err);
+    }
+  } catch {}
+};
+// Refuse metered models unless allowlisted and under both caps; otherwise count the estimate live.
+// Falls back to the best healthy non-metered model in the pool, or stops the route when none exists.
+const spendGuard = (
+  candidate: { key: string; rank: number; model: { cost?: { input?: number; output?: number } } } | undefined,
+  need: number,
+  pool: Array<{ key: string; model: { cost?: { input?: number; output?: number } } }>,
+  ctx: ExtensionContext,
+  allowed: Map<string, { capUsd?: number }>,
+): { key: string; rank: number; model: { cost?: { input?: number; output?: number } } } => {
+  if (!candidate || !isMetered(candidate.key)) return candidate;
+  const entry = allowed.get(candidate.key);
+  if (!entry) return candidate; // unreachable: metered-but-not-allowlisted models are filtered out before pick
+  const est = meterCost(candidate.model.cost, need);
+  const sp = readSpend();
+  const effCap = entry.capUsd ?? CAP;
+  const overGlobal = sp.usd + est > CAP;
+  const overEntry = (sp.byModel[candidate.key] ?? 0) + est > effCap;
+  // Park until tomorrow 00:00 UTC, so a capped provider stays refused across sessions until the UTC day rolls.
+  const tomorrow = new Date(); tomorrow.setUTCDate(tomorrow.getUTCDate() + 1); tomorrow.setUTCHours(0, 0, 0, 0);
+  const untilMidnight = Math.floor(tomorrow.getTime() / 1000);
+  const refuse = (reason: string, message: string): { key: string; rank: number; model: { cost?: { input?: number | undefined; output?: number | undefined; } } } => {
+    parkProvider(split(candidate.key)[0], `until ${untilMidnight} UTC ` + message, ctx);
+    logRefusal(candidate.key, reason, est);
+    notifyCapReached(effCap);
+    const fallback = pool.find((c) => !isMetered(c.key));
+    if (!fallback) throw new Error(message + "; every model in this route is metered and refused; metered providers are refused until tomorrow 00:00 UTC");
+    return fallback;
+  };
+  if (overGlobal || overEntry) {
+    const capText = overEntry ? `per-model cap $${effCap}/USD/day for ${candidate.key} reached` : `daily metered spend cap reached ($${CAP}/USD/day)`;
+    return refuse("cap-reached", `${capText}; ${candidate.key} refused until tomorrow 00:00 UTC`);
+  }
+  const s = readSpend();
+  s.usd += est;
+  s.byModel[candidate.key] = (s.byModel[candidate.key] ?? 0) + est;
+  if (!writeSpend(s)) return refuse("record-failed", `could not record metered spend for ${candidate.key}; spending stopped`);
+  return candidate;
+};
+const notifyCapReached = (cap: number): void => {
+  try {
+    const s = readSpend();
+    if (s.cappedAt === today()) return;
+    s.cappedAt = today();
+    writeSpend(s);
+  } catch {}
+  try {
+    const agent = names().includes(whoami()) ? whoami() : "harness";
+    toOutbox({
+      agent,
+      kind: "say",
+      telegram: true,
+      text: `Hard spend guard: metered daily cap of $${cap}/USD reached at ${new Date().toISOString().slice(11, 16)} UTC; metered providers are refused until tomorrow 00:00 UTC. Unblock: add owner-approved entries with a daily USD cap to STATE/metered-allow.json (acumen, cloudflare-workers-ai, google, openai are metered in routes.json), or raise spendCapUsd in routes.json. No paid calls are made in this guard.`,
+    });
+  } catch {}
+};
 const file = (key: string) => join(COOL, `model__${key.replace(/[^\w.-]/g, "_")}.json`);
 const now = () => Math.floor(Date.now() / 1000);
 const split = (key: string): [string, string] => [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)];
@@ -44,6 +170,11 @@ function pause(err: string): number {
   if (ms) return Math.max(20, Math.min(7 * 86400, +ms[1] / 1000));
   const s = /retry_after"?\s*[:=]\s*(\d+)/i.exec(err);
   if (s) return Math.max(20, Math.min(21600, +s[1]));
+  const parsed = resetFrom(err, Math.floor(Date.now() / 1000));
+  if (parsed) return Math.max(20, parsed - Math.floor(Date.now() / 1000));
+  // A guard can park until an absolute time ("until <epoch> UTC").
+  const u = /until\s+(\d+)\s*UTC/i.exec(err);
+  if (u) return Math.max(20, +u[1] - now());
   if (CONCURRENCY.test(err)) return 15;
   return QUOTA.test(err) ? 3600 : GONE.test(err) ? 1800 : 60;
 }
@@ -69,9 +200,12 @@ function park(key: string, err: string) {
       old = JSON.parse(fs.readFileSync(file(key), "utf8"));
     } catch {}
     // a short pause never replaces a longer one
-    const until = Math.max(old.until ?? 0, now() + Math.round(pause(err)), QUOTA.test(err) ? seatReset(split(key)[0]) : 0);
+    let until = Math.max(old.until ?? 0, now() + Math.round(pause(err)), QUOTA.test(err) ? seatReset(split(key)[0]) : 0);
+    if (QUOTA.test(err)) { const su = scheduleReset(split(key)[0], now()); if (su > until) until = su; }
     const t = `${file(key)}.${process.pid}.${n++}.tmp`;
-    fs.writeFileSync(t, JSON.stringify({ model: key, until, reason: err.slice(0, 200), at: now(), fails: old.fails }), { mode: 0o600 });
+    const w = windowFrom(err);
+    const src = sourceFrom(err);
+    fs.writeFileSync(t, JSON.stringify({ model: key, until, reason: err.slice(0, 200), at: now(), fails: old.fails, window: w, source: src }), { mode: 0o600 });
     fs.renameSync(t, file(key));
   } catch {}
 }
@@ -110,9 +244,11 @@ function spread(chain: string[], k = 0, id: string) {
 async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: ExtensionContext, pending: Array<{ key: string; at: number }> = []) {
   const failed = request.failed && `${request.failed.model.provider}/${request.failed.model.id}`;
   const need = needOf(request.messages);
+  const allowed = allowList();
+  const meteredOk = (key: string) => !isMetered(key) || allowed.has(key);
   const usable = chain
     .map((key, rank) => ({ key, rank, model: ctx.modelRegistry.find(...split(key)) }))
-    .filter((c) => c.model && ctx.modelRegistry.hasConfiguredAuth(c.model) && (c.model.contextWindow ?? 0) >= need);
+    .filter((c) => c.model && ctx.modelRegistry.hasConfiguredAuth(c.model) && (c.model.contextWindow ?? 0) >= need && meteredOk(c.key));
   // A retry after a 400 must leave the failed model's provider family entirely (the fault may be
   // family-wide, e.g. a gateway reporting a dead model as a 400).
   // A retry after a 400 must leave the failed model's provider family entirely — except acumen, whose
@@ -137,7 +273,7 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
       await sleep(until * 1000 - Date.now(), undefined, { signal: request.signal });
       return pick(chain, request, ctx, pending);
     }
-    return next;
+    return spendGuard(next, need, pool, ctx, allowed);
   }
   // A provider whose cap we have learned, and whose live requests already fill it, is not a candidate:
   // the call would fail with "N of N requests running" and cost a whole round-trip. Order is otherwise
@@ -154,8 +290,8 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
   // Stay on the model that has the prompt cache — but never forever: at a new user turn a clearly stronger
   // model that is healthy again wins, whatever the context size. Otherwise a session that fell to a small
   // model during an outage would stay there for good.
-  if (sticky && request.reason !== "retry" && !(request.reason === "user" && best.rank < sticky.rank)) return sticky;
-  return best;
+  const chosen = sticky && request.reason !== "retry" && !(request.reason === "user" && best.rank < sticky.rank) ? sticky : best;
+  return spendGuard(chosen, need, pool, ctx, allowed);
 }
 
 export default function (pi: ExtensionAPI) {

@@ -22,8 +22,25 @@ export function pingOnSay(o = {}) {
 export async function reconcile(g, owners, legacy, names, s, save) {
   const all = await g.channels.fetch();
   const allow = [P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.SendMessagesInThreads];
+  // Resolve or create the viewer role for read-only channel access
+  let viewerRole = s.viewer_role_id ? g.roles.cache.get(s.viewer_role_id) : null;
+  if (!viewerRole) {
+    viewerRole = await g.roles.create({
+      name: "Orchestra Viewer",
+      permissions: [],
+      reason: "Read-only access to orchestra channels",
+    });
+    s.viewer_role_id = viewerRole.id;
+    save();
+  }
   const hidden = [
     { id: g.id, type: 0, deny: [P.ViewChannel] },
+    {
+      id: viewerRole.id,
+      type: 0,
+      allow: [P.ViewChannel, P.ReadMessageHistory],
+      deny: [P.SendMessages, P.SendMessagesInThreads, P.CreatePublicThreads, P.CreatePrivateThreads],
+    },
     { id: g.client.user.id, type: 1, allow: [...allow, P.CreatePublicThreads, P.ManageThreads] },
     ...[...owners].map((id) => ({ id, type: 1, allow })),
   ];
@@ -57,6 +74,22 @@ export async function reconcile(g, owners, legacy, names, s, save) {
     if (!key.startsWith("project/") || projects[key.slice(8)]) continue;
     const c = all.get(id);
     if (c && c.parentId !== archive.id) await c.setParent(archive.id, { lockPermissions: true });
+  }
+  // Ensure every reachable text channel and category gives the viewer role read-only access.
+  const viewer = { id: viewerRole.id, type: 0, allow: [P.ViewChannel, P.ReadMessageHistory], deny: [P.SendMessages, P.SendMessagesInThreads, P.CreatePublicThreads, P.CreatePrivateThreads] };
+  for (const [, ch] of all) {
+    if (ch?.type !== ChannelType.GuildText && ch?.type !== ChannelType.GuildCategory) continue;
+    try {
+      const ov = ch.permissionOverwrites.cache.get(viewerRole.id);
+      if (ov) {
+        const cur = { allow: ov.allow.bitfield, deny: ov.deny.bitfield };
+        const want = { allow: new P(viewer.allow).bitfield, deny: new P(viewer.deny).bitfield };
+        if (cur.allow === want.allow && cur.deny === want.deny) continue;
+      }
+      await ch.permissionOverwrites.edit(viewerRole.id, viewer, "Give Orchestra Viewer role read-only access");
+    } catch (e) {
+      if (e.code && e.code !== 50013) console.log("discord viewer", ch?.name ?? ch?.id, e.code ?? e.name);
+    }
   }
   return { rooms, projects };
 }
