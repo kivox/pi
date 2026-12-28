@@ -63,6 +63,7 @@ export default function (pi: ExtensionAPI) {
   let reading = false;
   let failStreak = 0;
   let failAlerted = false;
+  let compactedThisRound = false; // at most one compaction per work round (card #191)
   // A turn leaves through the outbox. When writing it fails (a full disk, for instance), it is kept here and
   // retried: the text, the reply routes and the ROUND decision are all in it, and a drop loses them for good.
   let pending: { text: string; failed: boolean; loop: boolean; routes: unknown[] }[] = [];
@@ -127,6 +128,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_e, ctx) => {
     if (pi.getSessionName() !== name) pi.setSessionName(name);
     live({ busy: false, up: true });
+    compactedThisRound = false; // new session: compaction allowance resets
     for (const t of timers) clearInterval(t);
     timers = [setInterval(() => void readInbox(ctx), 1500), setInterval(() => footer(ctx), 60_000), setInterval(flush, 30_000)];
     timers[1].unref?.();
@@ -205,11 +207,13 @@ export default function (pi: ExtensionAPI) {
     // immediately so the retry carries a smaller body. Track consecutive round failures and alert
     // hq so a session that cannot recover is never silently dead.
     if (
+      !compactedThisRound &&
       failed &&
       /request body|exceeds (?:the )?limit|too large|413|context too long|max(?:imum)?.{0,20}tokens|prompt is too long/i.test(m.errorMessage ?? "")
     ) {
       try {
         if (ctx && typeof ctx.compact === "function") {
+          compactedThisRound = true; // reserve before compacting so a synchronous throw cannot retry
           ctx.compact({
             customInstructions:
               "The last request was refused as too large (HTTP 413). The previous turn's body exceeded the provider's limit. Keep only what this card still needs: board state, open questions, decisions, next steps. Drop tool outputs, seat reports and verbatim research text down to one-line conclusions.",
@@ -266,7 +270,7 @@ export default function (pi: ExtensionAPI) {
     // Compact at the end of a round instead, keeping the work state that matters.
     try {
       const usage = ctx.getContextUsage?.();
-      if (usage?.tokens && usage.tokens > 120_000 && !ctx.hasPendingMessages?.())
+      if (usage?.tokens && usage.tokens > 120_000 && !ctx.hasPendingMessages?.() && !compactedThisRound)
         ctx.compact({
           customInstructions:
             "Keep the board state: open card numbers and what each still needs, decisions made this session, open owner questions, and the next steps. Drop tool outputs, seat reports already summarised, and research verbatim text; keep one-line conclusions.",
@@ -276,5 +280,6 @@ export default function (pi: ExtensionAPI) {
     loop = false;
     last = "";
     failed = false;
+    compactedThisRound = false; // next work round starts with a fresh compaction allowance
   });
 }
