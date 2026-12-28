@@ -24,6 +24,7 @@ const today = () => new Date().toISOString().slice(0, 10);
 const baseModels = {
   "metered/m": { provider: "metered", id: "m", cost: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 0 }, contextWindow: 272_000 },
   "metered/m2": { provider: "metered", id: "m2", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
+  "metered/m3": { provider: "metered", id: "m3", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
   "plan/p": { provider: "plan", id: "p", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
   "price/p": { provider: "price", id: "p", cost: { input: 5, output: 5 }, contextWindow: 272_000 },
 };
@@ -161,16 +162,68 @@ test("no plan or free model available: the route stops instead of spending", asy
   });
 });
 
-test("retry path still enforces the cap: an unparked metered model at the cap is refused, not returned", async () => {
+test("retry path still enforces the cap: with every model failed, spendGuard still runs and refuses", async () => {
   await serial(async () => {
     const state = join(home, "state");
-    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: 5 }]);
+    const def = await install(state, ["metered/m"], [{ key: "metered/m", capUsd: 5 }]);
     writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 9.999, byModel: {} }));
-    // stale park entry in the recent past: the retry branch must still route through spendGuard
-    writeFileSync(join(state, "cool", "model__metered_m.json"), JSON.stringify({ model: "metered/m", until: Math.floor(Date.now() / 1000) - 60, reason: "old", at: 0, fails: 0 }));
-    const res = await def.route(req, ctx());
-    assert.equal(res.model.id, "p");
+    // the failed model is pruned from `fit`, so the nothing-healthy branch runs spendGuard on it;
+    // that branch used to return the model unreffused. It must refuse and park until midnight.
+    await assert.rejects(
+      () => def.route({ ...req, reason: "retry", failed: { model: { provider: "metered", id: "m" } } }, ctx()),
+      /daily metered spend cap/,
+    );
     const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m.json"), "utf8"));
     assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, "retry-refused metered_m is parked until midnight UTC");
+  });
+});
+
+test("cap-reached metered model falls back to another allowlisted metered model within budget", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    const def = await install(
+      state,
+      ["metered/m", "metered/m2", "plan/p"],
+      [{ key: "metered/m", capUsd: 5 }, { key: "metered/m2", capUsd: 5 }],
+    );
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 4.999, byModel: { "metered/m": 4.999 } }));
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "m2", "metered/m2 is within both caps and wins the fallback");
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.equal(spend.byModel["metered/m"], 4.999, "the refused candidate's spend is untouched");
+    assert.ok(
+      Math.abs(spend.byModel["metered/m2"] - (spend.usd - 4.999)) < 1e-9,
+      "metered/m2's own estimate was recorded, not metered/m's",
+    );
+    const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m.json"), "utf8"));
+    assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, "the over-cap metered_m is parked until midnight UTC");
+  });
+});
+
+test("concurrent cap-reached calls spend exactly one estimate", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // one serial call to learn this request's estimate (deterministic for fixed messages)
+    const def = await install(state, ["metered/m2"], [{ key: "metered/m2", capUsd: 9 }]);
+    const one = await def.route(req, ctx());
+    assert.equal(one.model.id, "m2");
+    const est = JSON.parse(readFileSync(join(state, "spend.json"), "utf8")).byModel["metered/m2"];
+    assert.ok(est > 0);
+
+    // two concurrent calls with room for exactly one estimate: only one may spend
+    await install(state, ["metered/m2", "metered/m3"], [{ key: "metered/m2", capUsd: est }, { key: "metered/m3", capUsd: est }]);
+    const results = await Promise.allSettled([def.route(req, ctx()), def.route(req, ctx())]);
+    const settled = results.map((r) => (r.status === "fulfilled" ? { ok: true, id: r.value.model.id } : { ok: false, msg: String(r.reason) }));
+    const spent = settled.filter((s) => s.ok);
+    const refused = settled.filter((s) => !s.ok);
+    assert.equal(spent.length, 1, `exactly one call spends: ${JSON.stringify(settled)}`);
+    assert.equal(refused.length, 1);
+    assert.ok(String(refused[0].msg).includes("every model in this route is metered and refused"), `refusal cites route termination: ${refused[0].msg}`);
+    assert.ok(["m2", "m3"].includes(spent[0].id), `spending call used a fallback model: ${spent[0].id}`);
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.ok(spend.usd <= est + 1e-9, `no more than one estimate recorded: ${spend.usd} > ${est}`);
+    const refusedId = spent[0].id === "m2" ? "m3" : "m2";
+    const cool = JSON.parse(readFileSync(join(state, "cool", `model__metered_${refusedId}.json`), "utf8"));
+    assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, `the refused model ${refusedId} is parked until midnight UTC`);
   });
 });

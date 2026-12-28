@@ -52,17 +52,17 @@ const meterCost = (cost: { input?: number; output?: number } | undefined, inputT
   return Math.max(0, ((Number(cost.input ?? 0) * inputTokens + Number(cost.output ?? 0) * out) / 1e6));
 };
 const readSpend = (): { day: string; usd: number; byModel: Record<string, number>; cappedAt?: string } => {
-  let raw: string;
+  let raw: string | undefined;
   try { raw = fs.readFileSync(SPENDFILE, "utf8"); } catch { return { day: today(), usd: 0, byModel: {} }; } // missing state: fresh day
+  if (raw === undefined) return { day: today(), usd: 0, byModel: {} };
   try {
     const s = JSON.parse(raw);
     if (s && s.day === today()) return s;
-    // a new UTC day started: the old day is settled, reset and let spending begin again
-    return { day: today(), usd: 0, byModel: {} };
-  } catch {
-    // present but unreadable or corrupt: fail closed so no metered call can run unaccounted
-    return { day: today(), usd: CAP, byModel: {}, cappedAt: today() };
-  }
+    // a spend file from an earlier UTC day: settled, start fresh
+    if (s && typeof s.day === "string") return { day: today(), usd: 0, byModel: {} };
+  } catch {}
+  // present but shapeless or corrupt: fail closed so no metered call can run unaccounted
+  return { day: today(), usd: CAP, byModel: {}, cappedAt: today() };
 };
 const writeSpend = (s: { day: string; usd: number; byModel: Record<string, number>; cappedAt?: string }): boolean => {
   try {
@@ -84,44 +84,101 @@ const parkProvider = (provider: string, err: string, ctx: ExtensionContext): voi
     }
   } catch {}
 };
+// Serialize the check-then-write on SPENDFILE so concurrent route calls in this process
+// cannot both observe headroom and spend it (cross-process calls are already single-writer
+// per pi instance; this guards fan-out within one instance).
+let spendLock = Promise.resolve();
+const withSpendLock = <T>(fn: () => T | Promise<T>): Promise<T> => {
+  const next = spendLock.then(() => fn()).then((v) => v, (e) => { throw e; });
+  spendLock = next.then(() => undefined, () => undefined);
+  return next;
+};
+
+// The best pool member that can still afford this call: a non-metered model, or an
+// allowlisted metered model under both its entry cap and the daily cap, priced at `need`.
+const affordableFallback = (
+  pool: Array<{ key: string; model: { cost?: { input?: number; output?: number } } }>,
+  need: number,
+  sp: { day: string; usd: number; byModel: Record<string, number> },
+  allowed: Map<string, { capUsd?: number }>,
+  cap: number,
+): { key: string; model: { cost?: { input?: number; output?: number } } } | undefined =>
+  pool.find((c) => {
+    if (!isMetered(c.key)) return true;
+    const e = allowed.get(c.key);
+    const m = meterCost(c.model.cost, need);
+    return !!e && sp.usd + m <= cap && (sp.byModel[c.key] ?? 0) + m <= (e.capUsd ?? cap);
+  });
+
+// Refuse a capped metered model: park the whole provider until midnight UTC, log the refusal
+// with the estimated spend, tell the owner once per day, then fall back to the best affordable
+// model in the pool or stop the route when every model is metered and refused.
+const refuseMetered = (
+  ctx: ExtensionContext,
+  candidate: { key: string; rank: number; model: { cost?: { input?: number; output?: number } } },
+  est: number,
+  entry: { capUsd?: number },
+  allowed: Map<string, { capUsd?: number }>,
+  pool: Array<{ key: string; model: { cost?: { input?: number; output?: number } } }>,
+  need: number,
+  untilMidnight: number,
+  message: string,
+): { key: string; rank: number; model: { cost?: { input?: number | undefined; output?: number | undefined; } } } => {
+  parkProvider(split(candidate.key)[0], `until ${untilMidnight} UTC ` + message, ctx);
+  logRefusal(candidate.key, "cap-reached", est);
+  notifyCapReached(entry.capUsd ?? CAP);
+  const fallback = affordableFallback(pool, need, readSpend(), allowed, CAP);
+  if (!fallback) throw new Error(message + "; every model in this route is metered and refused; metered providers are refused until tomorrow 00:00 UTC");
+  return { ...fallback, rank: pool.findIndex((c) => c.key === fallback.key) };
+};
+
 // Refuse metered models unless allowlisted and under both caps; otherwise count the estimate live.
-// Falls back to the best healthy non-metered model in the pool, or stops the route when none exists.
-const spendGuard = (
+// Falls back to the best healthy model in the pool that still has budget (metered or not),
+// or stops the route when none exists.
+const spendGuard = async (
   candidate: { key: string; rank: number; model: { cost?: { input?: number; output?: number } } } | undefined,
   need: number,
   pool: Array<{ key: string; model: { cost?: { input?: number; output?: number } } }>,
   ctx: ExtensionContext,
   allowed: Map<string, { capUsd?: number }>,
-): { key: string; rank: number; model: { cost?: { input?: number; output?: number } } } => {
+): Promise<{ key: string; rank: number; model: { cost?: { input?: number; output?: number } } }> => {
   if (!candidate || !isMetered(candidate.key)) return candidate;
   const entry = allowed.get(candidate.key);
   if (!entry) return candidate; // unreachable: metered-but-not-allowlisted models are filtered out before pick
   const est = meterCost(candidate.model.cost, need);
-  const sp = readSpend();
-  const effCap = entry.capUsd ?? CAP;
-  const overGlobal = sp.usd + est > CAP;
-  const overEntry = (sp.byModel[candidate.key] ?? 0) + est > effCap;
-  // Park until tomorrow 00:00 UTC, so a capped provider stays refused across sessions until the UTC day rolls.
-  const tomorrow = new Date(); tomorrow.setUTCDate(tomorrow.getUTCDate() + 1); tomorrow.setUTCHours(0, 0, 0, 0);
-  const untilMidnight = Math.floor(tomorrow.getTime() / 1000);
-  const refuse = (reason: string, message: string): { key: string; rank: number; model: { cost?: { input?: number | undefined; output?: number | undefined; } } } => {
-    parkProvider(split(candidate.key)[0], `until ${untilMidnight} UTC ` + message, ctx);
-    logRefusal(candidate.key, reason, est);
-    notifyCapReached(effCap);
-    const fallback = pool.find((c) => !isMetered(c.key));
-    if (!fallback) throw new Error(message + "; every model in this route is metered and refused; metered providers are refused until tomorrow 00:00 UTC");
-    return fallback;
-  };
-  if (overGlobal || overEntry) {
+  return withSpendLock(() => {
+    const sp = readSpend();
+    const effCap = entry.capUsd ?? CAP;
+    const overGlobal = sp.usd + est > CAP;
+    const overEntry = (sp.byModel[candidate.key] ?? 0) + est > effCap;
+    if (!overGlobal && !overEntry) {
+      sp.usd += est;
+      sp.byModel[candidate.key] = (sp.byModel[candidate.key] ?? 0) + est;
+      if (!writeSpend(sp)) {
+        // recording failed: stop spending — refuse and fall back, or stop the route
+      } else return candidate;
+    }
+    // Park until tomorrow 00:00 UTC, so a capped provider stays refused across sessions until the UTC day rolls.
+    const tomorrow = new Date(); tomorrow.setUTCDate(tomorrow.getUTCDate() + 1); tomorrow.setUTCHours(0, 0, 0, 0);
+    const untilMidnight = Math.floor(tomorrow.getTime() / 1000);
     const capText = overEntry ? `per-model cap $${effCap}/USD/day for ${candidate.key} reached` : `daily metered spend cap reached ($${CAP}/USD/day)`;
-    return refuse("cap-reached", `${capText}; ${candidate.key} refused until tomorrow 00:00 UTC`);
-  }
-  const s = readSpend();
-  s.usd += est;
-  s.byModel[candidate.key] = (s.byModel[candidate.key] ?? 0) + est;
-  if (!writeSpend(s)) return refuse("record-failed", `could not record metered spend for ${candidate.key}; spending stopped`);
-  return candidate;
+    const fallback = refuseMetered(ctx, candidate, est, entry, allowed, pool, need, untilMidnight, `${capText}; ${candidate.key} refused until tomorrow 00:00 UTC`);
+    // the call will go to the fallback: count the fallback's own estimate live so the next call sees it.
+    // Only metered models draw on the caps: an unmetered fallback must not eat the global metered budget.
+    if (isMetered(fallback.key)) {
+      const fest = meterCost(fallback.model.cost, need);
+      const s = readSpend();
+      s.usd += fest;
+      s.byModel[fallback.key] = (s.byModel[fallback.key] ?? 0) + fest;
+      writeSpend(s);
+    }
+    return fallback;
+  });
 };
+function untilMidnightUTC(): number {
+  const tomorrow = new Date(); tomorrow.setUTCDate(tomorrow.getUTCDate() + 1); tomorrow.setUTCHours(0, 0, 0, 0);
+  return Math.floor(tomorrow.getTime() / 1000);
+}
 const notifyCapReached = (cap: number): void => {
   try {
     const s = readSpend();
@@ -261,6 +318,15 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
   const fit = usable.filter((c) => c.key !== failed && (request.reason !== "retry" || split(c.key)[0] !== failedFamily));
   if (!fit.length && !usable.length) throw new Error(`no signed-in model in this route fits ${Math.round(need / 1000)}k tokens`);
   const healthy = fit.filter((c) => !parked(c.key));
+  // A provider whose cap we have learned, and whose live requests already fill it, is not a candidate:
+  // the call would fail with "N of N requests running" and cost a whole round-trip. Order is otherwise
+  // untouched — the strongest healthy model still wins, and spread still breaks ties.
+  const known = caps(CAPFILE);
+  const room = healthy.filter((c) => {
+    const cap = known[split(c.key)[0]];
+    return !cap || busy(INFLIGHT, c.key, undefined, pending) < cap;
+  });
+  const pool = room.length ? room : healthy; // every candidate at cap: try rather than refuse
   // Nothing healthy: wait for a model that is back within two minutes, otherwise say when, instead of hammering a spent account.
   if (!healthy.length) {
     const next = [...(fit.length ? fit : usable)].sort((a, b) => parked(a.key) - parked(b.key))[0];
@@ -275,15 +341,6 @@ async function pick(chain: string[], request: ModelRouteRequest<State>, ctx: Ext
     }
     return spendGuard(next, need, pool, ctx, allowed);
   }
-  // A provider whose cap we have learned, and whose live requests already fill it, is not a candidate:
-  // the call would fail with "N of N requests running" and cost a whole round-trip. Order is otherwise
-  // untouched — the strongest healthy model still wins, and spread still breaks ties.
-  const known = caps(CAPFILE);
-  const room = healthy.filter((c) => {
-    const cap = known[split(c.key)[0]];
-    return !cap || busy(INFLIGHT, c.key, undefined, pending) < cap;
-  });
-  const pool = room.length ? room : healthy; // every candidate at cap: try rather than refuse
   const best = pool[0];
   const prev = request.previous && `${request.previous.model.provider}/${request.previous.model.id}`;
   const sticky = pool.find((c) => c.key === (request.state?.key ?? prev));
