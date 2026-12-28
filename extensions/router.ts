@@ -32,7 +32,9 @@ const ROUTCFG = (() => {
 })();
 const PLANS = ROUTCFG.plans ?? {};
 // USD/day hard cap for all metered models combined; routes.json "spendCapUsd" overrides.
-const CAP = Number(ROUTCFG.spendCapUsd ?? process.env.SPEND_CAP_USD ?? 10);
+// Non-numeric -> fail closed at 0: refuse all metered spend until the owner sets a valid cap.
+const CAP_RAW = Number(ROUTCFG.spendCapUsd ?? process.env.SPEND_CAP_USD ?? 10);
+const CAP = Number.isFinite(CAP_RAW) && CAP_RAW >= 0 ? CAP_RAW : 0;
 // Owner-approved metered models: [{ key: "provider/model", capUsd?: number }]. Read fresh each call so edits take effect without a restart.
 const allowList = (): Map<string, { capUsd?: number }> => {
   const m = new Map<string, { capUsd?: number }>();
@@ -48,25 +50,42 @@ const isMetered = (key: string): boolean => {
   return plan !== "plan" && plan !== "free"; // "metered", or anything unknown incl. a missing price
 };
 const today = (): string => new Date().toISOString().slice(0, 10);
-// Estimate of this routed call's metered spend (USD). The answer is estimated as long as the prompt.
+// Estimate of this routed call's metered spend (USD). Unknown/unparseable price -> NaN: the model
+// is metered but cannot be accounted for, so callers must refuse rather than spend $0.
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const isFiniteSpend = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 const meterCost = (cost: { input?: number; output?: number } | undefined, inputTokens: number): number => {
-  if (!cost) return 0;
+  if (!cost) return NaN;
+  const inRate = Number(cost.input ?? 0);
+  const outRate = Number(cost.output ?? 0);
+  if (!Number.isFinite(inRate) || !Number.isFinite(outRate) || inRate < 0 || outRate < 0) return NaN;
   const out = inputTokens;
-  return Math.max(0, (Number(cost.input ?? 0) * inputTokens + Number(cost.output ?? 0) * out) / 1e6);
+  return Math.max(0, (inRate * inputTokens + outRate * out) / 1e6);
 };
 const readSpend = (): { day: string; usd: number; byModel: Record<string, number>; cappedAt?: string } => {
-  let raw: string | undefined;
+  let raw: string;
   try {
     raw = fs.readFileSync(SPENDFILE, "utf8");
-  } catch {
-    return { day: today(), usd: 0, byModel: {} };
-  } // missing state: fresh day
-  if (raw === undefined) return { day: today(), usd: 0, byModel: {} };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { day: today(), usd: 0, byModel: {} };
+    // EACCES/EISDIR/EIO/...: we cannot trust the state -> fail closed
+    throw e;
+  }
   try {
     const s = JSON.parse(raw);
-    if (s && s.day === today()) return s;
+    if (s && typeof s === "object" && DAY_RE.test(String(s.day)) && s.day === today()) {
+      if (!isFiniteSpend(s.usd) || !isPlainObject(s.byModel)) return { day: today(), usd: CAP, byModel: {}, cappedAt: today() };
+      const byModel: Record<string, number> = {};
+      for (const [k, v] of Object.entries(s.byModel)) {
+        if (!isFiniteSpend(v)) return { day: today(), usd: CAP, byModel: {}, cappedAt: today() };
+        byModel[k] = v;
+      }
+      return { day: s.day, usd: s.usd, byModel, cappedAt: s.cappedAt };
+    }
     // a spend file from an earlier UTC day: settled, start fresh
-    if (s && typeof s.day === "string") return { day: today(), usd: 0, byModel: {} };
+    if (s && typeof s === "object" && DAY_RE.test(String(s.day))) return { day: today(), usd: 0, byModel: {} };
   } catch {}
   // present but shapeless or corrupt: fail closed so no metered call can run unaccounted
   return { day: today(), usd: CAP, byModel: {}, cappedAt: today() };
@@ -97,24 +116,35 @@ const parkProvider = (provider: string, err: string, ctx: ExtensionContext): voi
     }
   } catch {}
 };
-// Serialize the check-then-write on SPENDFILE so concurrent route calls in this process
-// cannot both observe headroom and spend it (cross-process calls are already single-writer
-// per pi instance; this guards fan-out within one instance).
-let spendLock = Promise.resolve();
-const withSpendLock = <T>(fn: () => T | Promise<T>): Promise<T> => {
-  const next = spendLock
-    .then(() => fn())
-    .then(
-      (v) => v,
-      (e) => {
-        throw e;
-      },
-    );
-  spendLock = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  return next;
+const SPENDLOCKFILE = join(STATE, "spend.lock");
+// Serialize the check-then-write on SPENDFILE across every pi instance/process sharing STATE,
+// so two concurrent route calls cannot both observe headroom and spend it (lost update / TOCTOU).
+// An O_EXCL lockfile is held for the whole check-then-write and released (file unlinked) even if
+// fn throws; failure to acquire within 5 s fails closed instead of spending unaccounted.
+const withSpendLock = async <T>(fn: () => T | Promise<T>): Promise<T> => {
+  const deadline = Date.now() + 5000;
+  let fd: number | undefined;
+  for (;;) {
+    try {
+      fd = fs.openSync(SPENDLOCKFILE, "wx");
+      break;
+    } catch (e) {
+      const err = e as NodeJS.ErrnoException;
+      if (err.code !== "EEXIST") throw err;
+      if (Date.now() >= deadline) throw new Error("could not acquire spend lock; spending stopped");
+      await sleep(25);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      if (fd !== undefined) fs.closeSync(fd);
+    } catch {}
+    try {
+      fs.unlinkSync(SPENDLOCKFILE);
+    } catch {}
+  }
 };
 
 // The best pool member that can still afford this call: a non-metered model, or an
@@ -129,8 +159,11 @@ const affordableFallback = (
   pool.find((c) => {
     if (!isMetered(c.key)) return true;
     const e = allowed.get(c.key);
+    if (!e) return false;
     const m = meterCost(c.model.cost, need);
-    return !!e && sp.usd + m <= cap && (sp.byModel[c.key] ?? 0) + m <= (e.capUsd ?? cap);
+    // unknown/unparseable price: cannot account for it, so it is not an affordable fallback
+    if (!Number.isFinite(m)) return false;
+    return sp.usd + m <= cap && (sp.byModel[c.key] ?? 0) + m <= (e.capUsd ?? cap);
   });
 
 // Refuse a capped metered model: park the whole provider until midnight UTC, log the refusal
@@ -169,6 +202,13 @@ const spendGuard = async (
   const entry = allowed.get(candidate.key);
   if (!entry) return candidate; // unreachable: metered-but-not-allowlisted models are filtered out before pick
   const est = meterCost(candidate.model.cost, need);
+  // Unknown or unparseable price: a metered model that cannot be accounted for must not be
+  // spent ($0 unaccounted). Fail closed — reuse the cap-reached path which parks, logs,
+  // looks for an affordable fallback, or stops the route.
+  if (!Number.isFinite(est)) {
+    const untilMidnight = untilMidnightUTC();
+    return refuseMetered(ctx, candidate, est, entry, allowed, pool, need, untilMidnight, `unknown price for ${candidate.key}; metered model refused until tomorrow 00:00 UTC`);
+  }
   return withSpendLock(() => {
     const sp = readSpend();
     const effCap = entry.capUsd ?? CAP;
@@ -246,6 +286,16 @@ function parked(key: string): number {
     return c.until > now() ? c.until : 0;
   } catch {
     return 0;
+  }
+}
+// Read the reason a model was parked (from its cooldown file). Used to distinguish
+// spend-cap parks from quota/outage parks so concurrent calls cite the right message.
+function parkReason(key: string): string | undefined {
+  try {
+    const c = JSON.parse(fs.readFileSync(file(key), "utf8"));
+    return typeof c.reason === "string" ? c.reason : undefined;
+  } catch {
+    return undefined;
   }
 }
 const QUOTA = /insufficient|budget|balance|credit|weekly|monthly|usage.?limit|quota|allowance|key limit|limit exceeded \(total|out of .{0,12}funds|1308/i;
@@ -380,10 +430,17 @@ async function pick(
     const next = [...(fit.length ? fit : usable)].sort((a, b) => parked(a.key) - parked(b.key))[0];
     if (!next) throw new Error("no model available after failover filtering"); // unreachable: fit/usable are non-empty above
     const until = parked(next.key);
-    if (until > now() + 120)
+    if (until > now() + 120) {
+      // A spend-cap park means the daily metered cap is reached: every concurrent call
+      // must cite the cap, not "out of quota".
+      const reason = parkReason(next.key);
+      if (reason && (reason.includes("daily metered spend cap reached") || reason.includes("per-model cap"))) {
+        throw new Error(`${reason}; every model in this route is metered and refused; metered providers are refused until tomorrow 00:00 UTC`);
+      }
       throw new Error(
         `every model in this route is out of quota or failing; ${next.key} is the first back, at ${new Date(until * 1000).toISOString().slice(0, 16)}Z. Run "avail" for details.`,
       );
+    }
     if (until) {
       await sleep(until * 1000 - Date.now(), undefined, { signal: request.signal });
       return pick(chain, request, ctx, pending);
