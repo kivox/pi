@@ -76,9 +76,9 @@ function ranked(o, skip = new Set()) {
   const L = leases();
   return Object.entries(REG.seats)
     // A seat marked reserved:/true is held for owner-gated explicit use: it is excluded from routine
-    // auto/seat routing for every class unless the caller asked for it by name (owner 27 Dec: claude4
-    // is the owner's own account, 5h window).
-    .filter(([id, s]) => (o.seat ? id === o.seat || s.bin === o.seat : s.classes?.[o.class] && !s.reserved) && !skip.has(id) && !(o.not ?? []).includes(s.vendor))
+    // auto/seat routing for every class unless the caller asked for it by its id (owner 27 Dec: claude4
+    // is the owner's own account, 5h window). A bin name such as "claude" does not count as asking.
+    .filter(([id, s]) => (o.seat ? id === o.seat || (s.bin === o.seat && !s.reserved) : s.classes?.[o.class] && !s.reserved) && !skip.has(id) && !(o.not ?? []).includes(s.vendor))
     .map(([id, s]) => {
       const cls = s.classes[o.class] ?? Object.values(s.classes)[0];
       const h = health(id, o.model ?? cls.model ?? ""); const busy = L.filter((l) => l.account === s.account).length;
@@ -320,7 +320,7 @@ if (cmd === "run") {
   }
   (r.code ? console.error : console.log)(r.text); process.exitCode = r.code;
 } else if (cmd === "status") {
-  const L = leases(); const rows = Object.entries(REG.seats).map(([id, s]) => ({ id, vendor: s.vendor, ...health(id), busy: L.filter((l) => l.seat === id).length }));
+  const L = leases(); const rows = Object.entries(REG.seats).map(([id, s]) => ({ id, vendor: s.vendor, reserved: !!s.reserved, ...health(id), busy: L.filter((l) => l.seat === id).length }));
   if (argv.includes("--json")) console.log(JSON.stringify({ at: now(), freeMb: freeMb(), seats: rows }, null, 1));
   else {
     for (const r of rows) console.log(`${r.ok ? "live" : "wait"}  ${r.id.padEnd(13)} ${(r.windows ?? []).map((w) => `${w.name} ${Math.round(100 - w.used_pct)}% left, resets ${iso(w.resets_at)}`).join(" | ") || ""}${r.ok ? "" : ` ${r.why}${r.until ? `, back ${iso(r.until)}` : ""}`}${r.busy ? `  [${r.busy} running]` : ""}`);
