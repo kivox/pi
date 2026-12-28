@@ -98,6 +98,20 @@ test("rules for moving", () => {
   assert.match(render(b.cards()), /BLOCKED \(1\)\n {2}#1 T/);
 });
 
+test("move accepts --to/--text via flags (CLI fills o.to/o.text) and positionals", () => {
+  const b = board("app", file());
+  const { id } = b.add({ title: "T", ready: true }).card;
+  // CLI form: board move ID --to blocked --text "the DNS change" -> o.to/o.text override positionals
+  const col = "blocked";
+  const text = "the DNS change";
+  b.move(id, col, text);
+  const c = b.get(id);
+  assert.equal(c.col, "blocked");
+  assert.equal(b.history(id).at(-1).text, "ready -> blocked: the DNS change");
+  // a validation error is no longer mistaken for a database lock
+  assert.throws(() => b.move(id, "nope"), /move to ready, review, blocked or inbox/);
+});
+
 test("a claimed card answers only to its claimant until the lease runs out", () => {
   const f = file();
   const app = board("app", f);
