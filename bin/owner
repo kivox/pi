@@ -5,7 +5,7 @@
 //   owner approve "what exactly, and why"   Approve once / Always allow / No. Check MANDATES.md first: it may be allowed already.
 // The sender is the orchestrator you run in; set --from NAME elsewhere.
 import { readFileSync } from "node:fs";
-import { doneClaim, textIsProven } from "../lib/proof.mjs";
+import { markUnproven } from "../lib/proof.mjs";
 import { names, toOutbox, whoami } from "../lib/home.mjs";
 
 const [kind, ...argv] = process.argv.slice(2);
@@ -28,7 +28,6 @@ if (!names().includes(o.from)) {
 }
 // A done-style completion claim without checkable proof is marked UNPROVEN
 // so the owner sees it is unverified (card #303 gate applied to owner say).
-let outText = text;
-if (kind === "say" && doneClaim(text) && !textIsProven(text)) outText = `UNPROVEN: ${text}`;
+const outText = kind === "say" ? markUnproven(text) : text;
 toOutbox({ files: o.files, kind: kind === "say" ? "say" : "ask", agent: o.from, text: outText, loud: !!o.loud, approve: kind === "approve", options: o.options.split("|").filter(Boolean) });
 console.log(kind === "say" ? "sent to the owner" : "sent to the owner; go on with other work, the answer comes to you as a message");

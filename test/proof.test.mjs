@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { openBoard } from "../lib/board.mjs";
-import { checkCommit, doneClaim, textIsProven } from "../lib/proof.mjs";
+import { checkCommit, doneClaim, markUnproven, textIsProven } from "../lib/proof.mjs";
 
 process.env.ORCH_STATE = mkdtempSync(join(tmpdir(), "orch-"));
 
@@ -48,6 +48,47 @@ function setup() {
   const b = openBoard({ me: "app", file, known: () => ["app"] });
   return { b, file };
 }
+
+test("markUnproven prefixes unproven done-style claims and passes the rest (#303)", (_t) => {
+  // owner say + board note/move/drop all use this one gate.
+  assert.equal(markUnproven("Stripe integration: 172 tests pass"), "UNPROVEN: Stripe integration: 172 tests pass");
+  assert.equal(markUnproven("ten companies COMPLETE: acme, globex"), "UNPROVEN: ten companies COMPLETE: acme, globex");
+  assert.equal(markUnproven("done"), "UNPROVEN: done"); // one-word claim still marked
+  // proven claim passes through unchanged.
+  assert.equal(markUnproven("done https://example.com/report"), "done https://example.com/report");
+  assert.equal(markUnproven("commit b2c7d6cd6a209da4cbaa87a0d09ec70b361367d6 fixed it"), "commit b2c7d6cd6a209da4cbaa87a0d09ec70b361367d6 fixed it");
+  // non-claim passes through.
+  assert.equal(markUnproven("waiting on DNS"), "waiting on DNS");
+  assert.equal(markUnproven(""), "");
+});
+
+test("owner say marks unproven done-style claims UNPROVEN (#303)", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { readFileSync, readdirSync } = await import("node:fs");
+  const state = mkdtempSync(join(tmpdir(), "orch-owner-"));
+  const r = spawnSync(process.execPath, ["bin/owner", "say", "Stripe integration: 172 tests pass", "--from", "suite"], {
+    cwd: process.cwd(),
+    env: { ...process.env, ORCH_STATE: state },
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const outbox = join(state, "outbox");
+  const files = readdirSync(outbox);
+  assert.equal(files.length, 1);
+  const msg = JSON.parse(readFileSync(join(outbox, files[0]), "utf8"));
+  assert.match(msg.text, /^UNPROVEN: Stripe integration: 172 tests pass/);
+  // proven claim passes through
+  const r2 = spawnSync(process.execPath, ["bin/owner", "say", "done https://example.com/report", "--from", "suite"], {
+    cwd: process.cwd(),
+    env: { ...process.env, ORCH_STATE: state },
+    encoding: "utf8",
+  });
+  assert.equal(r2.status, 0, r2.stderr);
+  const files2 = readdirSync(outbox);
+  assert.equal(files2.length, 2);
+  const msgs = files2.map((f) => JSON.parse(readFileSync(join(outbox, f), "utf8")));
+  assert.ok(msgs.some((m) => m.text === "done https://example.com/report"));
+});
 
 test("typed receipt never counts as proof for code cards (#303)", (_t) => {
   const { b } = setup();

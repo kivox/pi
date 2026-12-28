@@ -173,10 +173,11 @@ test("constant additional SQLite statements per completion", (t) => {
   }
   // Legacy BEGIN, get, update, log, COMMIT, dependent lookup and final get.
   const legacy = 7;
-  assert.equal(measure("docs", 0) - legacy, 1);
+  // docs: +1 receipt-existence check (proof gate) +1 insert/log path = +2
+  assert.equal(measure("docs", 0) - legacy, 2);
   for (const n of [1, 100]) assert.equal(measure("code", n) - legacy, 2);
   assert.equal(measure("code", 2, import.meta.filename) - legacy, 3);
-  t.diagnostic("extra statements: docs +1, code +2, code with artifact +3");
+  t.diagnostic("extra statements: docs +2, code +2, code with artifact +3");
 });
 
 test("legacy cards survive repeated schema upgrades", () => {

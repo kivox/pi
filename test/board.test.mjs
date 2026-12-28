@@ -69,6 +69,12 @@ test("done-style claims without proof are refused or marked UNPROVEN (#303)", ()
   b.receipt(res, { command: "survey", exit: 0, output: "n=10" });
   b.review(res, { family: "google", verdict: "pass", text: "reviewed" });
   assert.equal(b.done(res, "ten companies listed in the report").col, "done");
+  // A done-style claim on a docs/research card is satisfied by a passing command receipt too (#303 round-4).
+  const doc2 = b.add({ title: "audit2", kind: "docs", ready: true }).card.id;
+  b.take(doc2, "openai");
+  b.receipt(doc2, { command: "npm test", exit: 0, output: "12 passed" });
+  b.review(doc2, { family: "google", verdict: "pass", text: "checked" });
+  assert.equal(b.done(doc2, "172 tests pass").col, "done");
 });
 
 test("health reports columns, oldest doing, stale leases and repeats", () => {
@@ -205,6 +211,14 @@ test("drop marks a done-style reason UNPROVEN without proof (#303)", () => {
   b.take(id, "openai");
   b.drop(id, "stripe: 172 tests pass");
   assert.match(b.history(id).at(-1).text, /UNPROVEN: stripe: 172 tests pass/);
+});
+
+test("drop rejects a too-short claim reason even though UNPROVEN would lengthen it (#303)", () => {
+  const b = board("app", file());
+  const { id } = b.add({ title: "T", ready: true }).card;
+  b.take(id, "openai");
+  assert.throws(() => b.drop(id, "done"), /say why/);
+  assert.equal(b.get(id).col, "doing");
 });
 
 test("review refuses a pass with a done-style claim and no proof (#303)", () => {
