@@ -73,6 +73,17 @@ test("resetFrom parses long-form month units", () => {
   assert.ok(t3 > NOW + 17999 && t3 < NOW + 18001, `expected ~5h, got ${t3 - NOW}`);
 });
 
+test("resetFrom parses abbreviated hr/min/sec unit forms", () => {
+  assert.equal(resetFrom("Try again in 5hrs", NOW) - NOW, 18000);
+  assert.equal(resetFrom("Please retry in 20mins", NOW) - NOW, 1200);
+  assert.equal(resetFrom("retry in 30secs", NOW) - NOW, 30);
+  assert.equal(resetFrom("resets in 5 h", NOW) - NOW, 18000);
+  assert.equal(resetFrom("resets in 1h30min", NOW) - NOW, 5400);
+  assert.equal(resetFrom("resets in 2h15mins", NOW) - NOW, 8100);
+  // Anchor picks the duration after "in", not an earlier stray number.
+  assert.equal(resetFrom("retry after 5m in 2h", NOW) - NOW, 7200);
+});
+
 test("resetFrom returns 0 when unknown", () => {
   assert.equal(resetFrom("quota exceeded with no hint", NOW), 0);
 });
