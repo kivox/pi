@@ -28,6 +28,12 @@ test("resetFrom stops the duration run at the first unit run", () => {
   assert.ok(t5 > NOW + 3599 && t5 < NOW + 3601, `expected ~1h, got ${t5 - NOW}`);
   const t6 = resetFrom("resets in 5 minutes", NOW);
   assert.ok(t6 > NOW + 299 && t6 < NOW + 301, `expected ~5m, got ${t6 - NOW}`);
+  const t7 = resetFrom("429 insufficient quota, resets in 5h 150 HC limit", NOW);
+  assert.ok(t7 > NOW + 17999 && t7 < NOW + 18001, `expected ~5h, not 5h+150h, got ${t7 - NOW}`);
+  const t8 = resetFrom("resets in 1h, 150 HC remaining", NOW);
+  assert.ok(t8 > NOW + 3599 && t8 < NOW + 3601, `expected ~1h, got ${t8 - NOW}`);
+  const t9 = resetFrom("resets in 5h and 150 HC limit", NOW);
+  assert.ok(t9 > NOW + 17999 && t9 < NOW + 18001, `expected ~5h, got ${t9 - NOW}`);
 });
 
 test("resetFrom parses compound (space-separated) durations", () => {
