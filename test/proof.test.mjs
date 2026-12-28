@@ -4,21 +4,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { openBoard } from "../lib/board.mjs";
-import { doneClaim, textIsProven, checkCommit } from "../lib/proof.mjs";
+import { checkCommit, doneClaim, textIsProven } from "../lib/proof.mjs";
 
 process.env.ORCH_STATE = mkdtempSync(join(tmpdir(), "orch-"));
 
-test("doneClaim excludes bare verdict words, gates substantive claims", (t) => {
-  assert.equal(doneClaim("verified"), false); // bare sign-off, not a claim
-  assert.equal(doneClaim("done"), false);
-  assert.equal(doneClaim("pass"), false);
+test("doneClaim treats one-word claims as claims", (_t) => {
+  assert.equal(doneClaim("verified"), true); // one-word claim counts
+  assert.equal(doneClaim("done"), true);
+  assert.equal(doneClaim("pass"), true);
   assert.equal(doneClaim("Web agency: ten companies COMPLETE"), true); // substantive claim
   assert.equal(doneClaim("Stripe integration: 172 tests pass"), true);
-  assert.equal(doneClaim("done 20261228"), true); // 2 tokens -> claim (no proof -> unproven)
-  assert.equal(doneClaim("just a status note"), false);
+  assert.equal(doneClaim("just a status note"), false); // no claim keyword
 });
 
-test("checkCommit is stateless across consecutive calls", (t) => {
+test("checkCommit is stateless across consecutive calls", (_t) => {
   // Same SHA queried twice must return the same answer (no global-regex flip).
   const first = checkCommit("/home/kivox/src/kivox/pi", "18a9ab9");
   const second = checkCommit("/home/kivox/src/kivox/pi", "18a9ab9");
@@ -28,7 +27,7 @@ test("checkCommit is stateless across consecutive calls", (t) => {
   assert.equal(checkCommit("/home/kivox/src/kivox/pi", "zzzzzzz"), false);
 });
 
-test("textIsProven needs a commit sha or https link for done claims", (t) => {
+test("textIsProven needs a commit sha or https link for done claims", (_t) => {
   assert.equal(textIsProven("ten companies COMPLETE: acme, globex"), false);
   assert.equal(textIsProven("ten companies COMPLETE https://example.com/report"), true);
   assert.equal(textIsProven("ten companies COMPLETE http://example.com/report"), false); // http not accepted
@@ -39,10 +38,8 @@ test("textIsProven needs a commit sha or https link for done claims", (t) => {
   assert.equal(textIsProven("just a note"), true); // not a done claim -> nothing to prove
 });
 
-const review = (b, id, family = "google", verdict = "pass") =>
-  b.review(id, { family, verdict, text: "checked changes" });
-const receipt = (b, id, exit = 0, output = "OK", command = "verify") =>
-  b.receipt(id, { command, exit, output });
+const review = (b, id, family = "google", verdict = "pass") => b.review(id, { family, verdict, text: "checked changes" });
+const receipt = (b, id, exit = 0, output = "OK", command = "verify") => b.receipt(id, { command, exit, output });
 
 function setup() {
   const file = join(mkdtempSync(join(tmpdir(), "board-")), "b.db");
@@ -50,7 +47,7 @@ function setup() {
   return { b, file };
 }
 
-test("typed receipt never counts as proof for code cards (#303)", (t) => {
+test("typed receipt never counts as proof for code cards (#303)", (_t) => {
   const { b } = setup();
   const id = b.add({ title: "typed receipt", kind: "code", ready: true }).card.id;
   b.take(id, "openai");
@@ -67,15 +64,10 @@ test("typed receipt never counts as proof for code cards (#303)", (t) => {
 
 test("docs/research done-style claim with commit/link passes", () => {
   const { b } = setup();
-  const id = b
-    .add({ title: "companies with proof", kind: "research", ready: true })
-    .card.id;
+  const id = b.add({ title: "companies with proof", kind: "research", ready: true }).card.id;
   b.take(id, "google");
   review(b, id);
-  const done = b.done(
-    id,
-    "ten companies COMPLETE: acme https://example.com/report b2c7d6cd6a209da4cbaa87a0d09ec70b361367d6",
-  );
+  const done = b.done(id, "ten companies COMPLETE: acme https://example.com/report b2c7d6cd6a209da4cbaa87a0d09ec70b361367d6");
   assert.equal(done.col, "done");
 });
 

@@ -3,6 +3,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { toOutbox } from "../lib/home.mjs";
+import { doneClaim, textIsProven } from "../lib/proof.mjs";
 import { orchestratorName } from "../lib/session.mjs";
 
 export default function (pi: ExtensionAPI) {
@@ -24,10 +25,14 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, p) {
       if (!p.text.trim()) throw new Error("text is empty");
+      // Card #303 gate applied to owner say: a done-style completion claim
+      // without checkable proof is marked UNPROVEN.
+      let outText = p.text;
+      if (p.action === "say" && doneClaim(p.text) && !textIsProven(p.text)) outText = `UNPROVEN: ${p.text}`;
       toOutbox({
         kind: p.action === "say" ? "say" : "ask",
         agent: me,
-        text: p.text,
+        text: outText,
         loud: p.loud ?? false,
         mention: p.mention ?? false,
         approve: p.action === "approve",
