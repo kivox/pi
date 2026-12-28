@@ -311,6 +311,7 @@ test("Discord answers the commands itself, and a due one pings in the alerts roo
   const guild = {
     id: "guild",
     client: { user: { id: "bot" } },
+    roles: { cache: new Collection(), create: async () => ({ id: "role-viewer" }) },
     commands: { create: async () => {} },
     channels: {
       fetch: async () => all,

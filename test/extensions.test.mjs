@@ -14,6 +14,9 @@ writeFileSync(join(home, "modes/shipit.md"), "---\nabout: mine\nthinking: low\n-
 writeFileSync(
   join(home, "routes.json"),
   JSON.stringify({
+    // Test doubles are subscription/free models; without plans the #269 gate treats unknown
+    // providers as metered and refuses them, which is not what these failover/slot tests exercise.
+    plans: { a: "plan", b: "plan", c: "free" },
     routes: {
       smart: { name: "s", spread: 2, models: ["a/one", "b/two", "@free"] },
       free: { name: "f", models: ["c/free"] },
@@ -209,7 +212,11 @@ test("a 413 (request body too large) compacts so the retry carries a smaller bod
     compacted++;
     assert.match(customInstructions, /413/);
   };
-  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "request body exceeds the limit (HTTP 413)" }] }, ctx);
+  await pi.emit(
+    "agent_end",
+    { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "request body exceeds the limit (HTTP 413)" }] },
+    ctx,
+  );
   assert.equal(compacted, 1, "a 413 compacts the session immediately");
 });
 
@@ -219,8 +226,12 @@ test("a 413 does not compact when there is no ctx.compact", async (t) => {
   const pi = Object.assign(fakePi(), { events: { on() {} }, getSessionName: () => "overrun2" });
   (await load("orchestrator"))(pi);
   const ctx = { isIdle: () => true, model: { provider: "auto", id: "other" }, modelRegistry: { find: () => ({}) } };
-  let compacted = 0;
-  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "request body exceeds the limit (HTTP 413)" }] }, ctx);
+  const compacted = 0;
+  await pi.emit(
+    "agent_end",
+    { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "request body exceeds the limit (HTTP 413)" }] },
+    ctx,
+  );
   assert.equal(compacted, 0, "no crash when compact is unavailable");
 });
 
@@ -234,7 +245,11 @@ test("a non-413 error does not compact", async (t) => {
   ctx.compact = () => {
     compacted++;
   };
-  await pi.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "provider unavailable" }] }, ctx);
+  await pi.emit(
+    "agent_end",
+    { messages: [{ role: "assistant", stopReason: "error", provider: "a", model: "one", errorMessage: "provider unavailable" }] },
+    ctx,
+  );
   assert.equal(compacted, 0, "only 413/too-large errors compact");
 });
 
@@ -265,13 +280,13 @@ test("a streak of failed rounds tells hq a fresh session is needed", async (t) =
   // the first two failed rounds do not alert yet
   await failRound();
   await failRound();
-  let mq = join(home, "state/inbox/hq");
+  const mq = join(home, "state/inbox/hq");
   assert.equal(existsSync(mq), false, "below threshold: no alert");
   // the third failed round crosses the threshold
   await failRound();
-  let files = readdirSync(mq).filter((f) => f.endsWith(".json"));
+  const files = readdirSync(mq).filter((f) => f.endsWith(".json"));
   assert.equal(files.length, 1, "hq gets exactly one alert after the threshold");
-  let msg = JSON.parse(readFileSync(join(mq, files[0]), "utf8"));
+  const msg = JSON.parse(readFileSync(join(mq, files[0]), "utf8"));
   assert.equal(msg.from, "stuck");
   assert.match(msg.text, /fresh session/);
   assert.match(msg.text, /consecutive failed rounds/);

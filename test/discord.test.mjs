@@ -12,6 +12,8 @@ test("Discord migrates only scoped channels and archives and restores by ID", as
   const g = {
     id: "guild",
     client: { user: { id: "bot" } },
+    // reconcile() resolves/creates the read-only Orchestra Viewer role; real guilds expose roles.
+    roles: { cache: new Collection(), create: async () => ({ id: "role-viewer" }) },
     channels: {
       fetch: () => all,
       create(opts) {
