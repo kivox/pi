@@ -538,3 +538,25 @@ test("fallback reaching exactly the cap parks the fallback's provider and alerts
     assert.ok(isParkedUntilMidnight(cool.until), "the fallback's provider (alt) is parked at the cap");
   });
 });
+
+test("an unmetered fallback (plan/p) is not parked by ensureAtCapParked", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // metered/m breaches its per-model cap -> refused, provider "metered" parked;
+    // the fallback is the unmetered plan/p. ensureAtCapParked must be a no-op for
+    // plan/p (it is not metered), so plan/p must have no cooldown file even if
+    // the global usd already reached CAP.
+    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: 0.0001 }]);
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 0, byModel: { "metered/m": 0.0002 } }));
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "p", "plan/p is the fallback");
+    // plan/p must not be parked: no cool file for model__plan_p
+    const coolPath = join(state, "cool", "model__plan_p.json");
+    let exists = false;
+    try {
+      readFileSync(coolPath, "utf8");
+      exists = true;
+    } catch {}
+    assert.ok(!exists, "unmetered fallback plan/p is NOT parked");
+  });
+});

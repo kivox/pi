@@ -281,6 +281,9 @@ const accountFallbackSpend = (fallback: Candidate, need: number): void => {
 // UTC and notify the owner (scope-aware, global daily breach takes precedence).
 // Shared by the primary approval path and the fallback accounting path (removes duplication).
 const ensureAtCapParked = (ctx: ExtensionContext, key: string, allowed: Map<string, { capUsd?: number }>): void => {
+  // Only metered models draw on the caps; an unmetered fallback (e.g. plan/p) must not
+  // trigger the at-cap park/notify even if the global usd already reached CAP.
+  if (!isMetered(key)) return;
   const s = readSpend();
   const effCap = effCapFor(allowed.get(key), CAP);
   if (s.usd < CAP && (s.byModel[key] ?? 0) < effCap) return;
