@@ -125,6 +125,28 @@ test("router records quota failover once without retaining provider text", () =>
   );
 });
 
+test("bin/seat failover rows use the constraint-valid kind and are recorded, not dead-lettered", async () => {
+  const src = readFileSync(new URL("../bin/seat", import.meta.url), "utf8");
+  assert.ok(!src.includes('kind: "failover"'), "bin/seat must not emit kind: failover");
+  assert.match(src, /kind: "seat",\s*source: "failover"/);
+  appendLedger({
+    kind: "seat",
+    source: "failover",
+    source_id: "legacy:0:0",
+    correlation_id: "legacyfix",
+    project: "demo",
+    actor: "demo",
+    ok: false,
+    meta: { run: "r", to: "s" },
+  });
+  await flushLedger();
+  const rows = trace("legacyfix");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].kind, "seat");
+  assert.equal(rows[0].source, "failover");
+  assert.equal(rows[0].ok, 0);
+});
+
 test("replaying every trace event leaves totals unchanged", async () => {
   const before = rollup();
   const events = [...trace(id), ...trace("retry")];

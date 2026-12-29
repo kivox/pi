@@ -257,7 +257,7 @@ async function run(o, prompt) {
   for (let n = 0; n < 6; n++) {
     const x = await acquire(o, skip);
     if (x.none || x.timeout) return { code: failed ? 1 : 75, none: !failed, text: x.timeout ? "seat: every matching seat is busy or memory is short" : `seat: nothing available for ${o.seat ?? o.class}. ${tried.join("; ")}` };
-    if (limited) appendLedger({ kind: "failover", source: "failover", source_id: limited.attempt, correlation_id: o.trace,
+    if (limited) appendLedger({ kind: "seat", source: "failover", source_id: limited.attempt, correlation_id: o.trace,
       project: o.project ?? o.notify, actor: limited.id, provider: limited.vendor, model: limited.model, ok: false, meta: { run: o.id, to: x.id } });
     const t0 = Date.now(); let r;
     try { r = await RUN[x.s.kind](x, task, { ...o, started: x.started }); } catch (e) { r = { ok: false, error: String(e) }; } finally { x.release(); }
