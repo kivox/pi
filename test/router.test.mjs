@@ -20,6 +20,16 @@ process.env.ORCH_STATE = join(home, "state");
 await import("../lib/home.mjs");
 
 const today = () => new Date().toISOString().slice(0, 10);
+// The next UTC midnight, computed exactly as router.ts untilMidnightUTC() does. Park assertions
+// compare against this instead of a fixed "now + N" margin, which would fail in the last minutes
+// of the UTC day when midnight is closer than N seconds.
+const nextUtcMidnight = () => {
+  const t = new Date();
+  t.setUTCDate(t.getUTCDate() + 1);
+  t.setUTCHours(0, 0, 0, 0);
+  return Math.floor(t.getTime() / 1000);
+};
+const isParkedUntilMidnight = (until) => Math.abs(until - nextUtcMidnight()) <= 5 && until > Math.floor(Date.now() / 1000);
 
 const baseModels = {
   "metered/m": { provider: "metered", id: "m", cost: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 0 }, contextWindow: 272_000 },
@@ -116,7 +126,7 @@ test("global cap reached: metered refused, provider parked, owner told, plan fal
     const cool = readFileSync(join(state, "cool", "model__metered_m.json"), "utf8");
     const parkedUntil = JSON.parse(cool).until;
     assert.ok(parkedUntil > Math.floor(Date.now() / 1000));
-    assert.ok(parkedUntil > Math.floor(Date.now() / 1000) + 1000, "metered_m is parked until midnight UTC, not just 60 s");
+    assert.ok(isParkedUntilMidnight(parkedUntil), "metered_m is parked until midnight UTC, not just 60 s");
     const refusals = readFileSync(join(state, "spend-refusals.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
     const mine = refusals.find((r) => r.model === "metered/m");
     assert.ok(mine, "a cap-reached refusal for metered/m was logged");
@@ -187,7 +197,7 @@ test("retry path still enforces the cap: with every model failed, spendGuard sti
     // that branch used to return the model unreffused. It must refuse and park until midnight.
     await assert.rejects(() => def.route({ ...req, reason: "retry", failed: { model: { provider: "metered", id: "m" } } }, ctx()), /daily metered spend cap/);
     const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m.json"), "utf8"));
-    assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, "retry-refused metered_m is parked until midnight UTC");
+    assert.ok(isParkedUntilMidnight(cool.until), "retry-refused metered_m is parked until midnight UTC");
   });
 });
 
@@ -209,7 +219,7 @@ test("cap-reached metered model falls back to another allowlisted metered model 
     assert.equal(spend.byModel["metered/m"], 4.999, "the refused candidate's spend is untouched");
     assert.ok(Math.abs(spend.byModel["metered/m2"] - (spend.usd - 4.999)) < 1e-9, "metered/m2's own estimate was recorded, not metered/m's");
     const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m.json"), "utf8"));
-    assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, "the over-cap metered_m is parked until midnight UTC");
+    assert.ok(isParkedUntilMidnight(cool.until), "the over-cap metered_m is parked until midnight UTC");
   });
 });
 
@@ -244,7 +254,7 @@ test("concurrent cap-reached calls spend exactly one estimate", async () => {
     assert.ok(spend.usd <= est + 1e-9, `no more than one estimate recorded: ${spend.usd} > ${est}`);
     const refusedId = spent[0].id === "m2" ? "m3" : "m2";
     const cool = JSON.parse(readFileSync(join(state, "cool", `model__metered_${refusedId}.json`), "utf8"));
-    assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, `the refused model ${refusedId} is parked until midnight UTC`);
+    assert.ok(isParkedUntilMidnight(cool.until), `the refused model ${refusedId} is parked until midnight UTC`);
   });
 });
 
@@ -259,7 +269,7 @@ test("metered model with string price is refused as unknown price", async () => 
     assert.equal(res.model.id, "p", "plan fallback used because metered/bad has an unparseable price");
     // the unknown-price refusal parks metered/bad until midnight
     const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_bad.json"), "utf8"));
-    assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, "metered/bad parked until midnight UTC");
+    assert.ok(isParkedUntilMidnight(cool.until), "metered/bad parked until midnight UTC");
   });
 });
 
@@ -343,5 +353,70 @@ test("affordable fallback validates non-numeric per-entry cap like spendGuard", 
     // With usd=9.99 and global cap=10, metered/m2 (cost input 1) may or may not fit; plan/p always fits
     // The key assertion: no crash, and the result is a valid model
     assert.ok(["m2", "p"].includes(res.model.id), `fallback resolved to a valid model: ${res.model.id}`);
+  });
+});
+
+test("metered model with zero-filled cost is refused as unknown price (P1 fix)", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // pi fills missing prices with { input: 0, output: 0 } (provider-composer.js). A metered
+    // model with that shape must be treated as unknown price and refused, not priced at $0.
+    baseModels["metered/zero"] = { provider: "metered", id: "zero", cost: { input: 0, output: 0 }, contextWindow: 272_000 };
+    const def = await install(state, ["metered/zero", "plan/p"], [{ key: "metered/zero", capUsd: 5 }]);
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "p", "plan fallback because zero-cost metered model is refused as unknown price");
+    // the refusal parks metered/zero until midnight and logs it
+    const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_zero.json"), "utf8"));
+    assert.ok(isParkedUntilMidnight(cool.until), "metered/zero parked until midnight UTC");
+    const refusals = readFileSync(join(state, "spend-refusals.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.ok(
+      refusals.some((r) => r.model === "metered/zero" && r.reason === "unknown price"),
+      "zero-cost refusal logged as unknown price",
+    );
+    // no spend was recorded for the zero-cost model: the fallback (plan/p) is unmetered, so
+    // spend.json is either absent or has no metered/zero entry.
+    let spend = null;
+    try {
+      spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    } catch {}
+    const hasZeroSpend = spend?.byModel?.["metered/zero"];
+    assert.ok(!hasZeroSpend, "no spend recorded for the refused zero-cost model");
+    delete baseModels["metered/zero"];
+  });
+});
+
+test("held spend lock times out and fails closed, naming the lock path", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: 5 }]);
+    // Simulate a held lock (as if another process died holding it): create the lock file.
+    // The lock is now wait-or-fail-closed with no recovery, so any held lock blocks for 5 s.
+    const lockfile = join(state, "spend.lock");
+    writeFileSync(lockfile, String(process.pid));
+    try {
+      const start = Date.now();
+      await assert.rejects(() => def.route(req, ctx()), /could not acquire spend lock/);
+      const elapsed = Date.now() - start;
+      assert.ok(elapsed >= 4500, `waited for the lock timeout (elapsed ${elapsed}ms)`);
+    } finally {
+      rmIfExists(lockfile);
+    }
+  });
+});
+
+test("cap notification reports the effective per-model cap, not a raw invalid value", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // metered/m breaches its per-model cap; the owner alert must name the effective cap, never "abc".
+    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: "abc" }]);
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 0, byModel: { "metered/m": 9.999 } }));
+    const before = readdirSync(join(state, "outbox")).sort();
+    await def.route(req, ctx());
+    const after = readdirSync(join(state, "outbox")).sort();
+    const newFile = after.find((f) => !before.includes(f));
+    assert.ok(newFile, "an outbox message was written");
+    const msg = readFileSync(join(state, "outbox", newFile), "utf8");
+    assert.ok(!msg.includes("abc"), "the alert never contains the raw invalid cap");
+    assert.ok(/\$\d/.test(msg), "the alert names a numeric effective cap");
   });
 });

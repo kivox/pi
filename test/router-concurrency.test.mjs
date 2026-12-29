@@ -64,6 +64,14 @@ const install = async (models, allow) => {
   return { def: defs[defs.length - 1], mod };
 };
 const today = new Date().toISOString().slice(0, 10);
+// The next UTC midnight, computed exactly as router.ts untilMidnightUTC() does, so the park
+// assertion does not fail in the last minutes of the UTC day.
+const nextUtcMidnight = () => {
+  const t = new Date();
+  t.setUTCDate(t.getUTCDate() + 1);
+  t.setUTCHours(0, 0, 0, 0);
+  return Math.floor(t.getTime() / 1000);
+};
 const freshSpend = () => writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today, usd: 0, byModel: {} }));
 
 test("concurrent calls with room for one estimate spend exactly once", async () => {
@@ -87,7 +95,7 @@ test("concurrent calls with room for one estimate spend exactly once", async () 
   assert.ok(Math.abs(spend.usd - est) < 1e-6, `exactly one estimate recorded: ${spend.usd} vs ${est}`);
   assert.deepStrictEqual(spend.byModel, { "metered/m2": est });
   const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m2.json"), "utf8"));
-  assert.ok(cool.until > Math.floor(Date.now() / 1000) + 1000, "the capped provider is parked until midnight UTC");
+  assert.ok(Math.abs(cool.until - nextUtcMidnight()) <= 5 && cool.until > Math.floor(Date.now() / 1000), "the capped provider is parked until midnight UTC");
 });
 
 test("concurrent calls with an exhausted daily cap all refuse and do not corrupt state", async () => {

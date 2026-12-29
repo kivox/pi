@@ -83,10 +83,15 @@ const meterCost = (cost: { input?: number; output?: number } | undefined, inputT
   const inRate = cost.input;
   const outRate = cost.output;
   if (!Number.isFinite(inRate) || !Number.isFinite(outRate) || inRate < 0 || outRate < 0) return NaN;
+  // A metered model with both rates zero is an unknown price, not a free model: pi fills
+  // missing costs with { input: 0, output: 0 } (provider-composer.js), so a zero-cost metered
+  // model would bypass every cap check. Truly free models belong under plans: "free".
+  if (inRate + outRate <= 0) return NaN;
   const out = inputTokens;
   return Math.max(0, (inRate * inputTokens + outRate * out) / 1e6);
 };
-const readSpend = (): { day: string; usd: number; byModel: Record<string, number>; cappedAt?: string } => {
+type SpendState = { day: string; usd: number; byModel: Record<string, number>; cappedAt?: string; cappedModels?: Record<string, string> };
+const readSpend = (): SpendState => {
   let raw: string;
   try {
     raw = fs.readFileSync(SPENDFILE, "utf8");
@@ -113,15 +118,21 @@ const readSpend = (): { day: string; usd: number; byModel: Record<string, number
         if (!isFiniteSpend(v)) return { day: today(), usd: CAP, byModel: {} }; // fail closed
         byModel[k] = v;
       }
-      return { day: s.day, usd: s.usd, byModel, cappedAt: s.cappedAt };
+      return {
+        day: s.day,
+        usd: s.usd,
+        byModel,
+        cappedAt: s.cappedAt,
+        cappedModels: isPlainObject(s.cappedModels) ? (s.cappedModels as Record<string, string>) : undefined,
+      };
     }
     // present but shapeless, future-dated, or corrupt: fail closed so no metered call runs unaccounted
     return { day: today(), usd: CAP, byModel: {} }; // fail closed, no cappedAt so the owner alert fires
   } catch {}
-  // unreachable: JSON.parse either threw (caught above) or returned; fail closed if we get here
+  // Reached when JSON.parse threw (caught above): fail closed so no metered call runs unaccounted.
   return { day: today(), usd: CAP, byModel: {} };
 };
-const writeSpend = (s: { day: string; usd: number; byModel: Record<string, number>; cappedAt?: string }): boolean => {
+const writeSpend = (s: SpendState): boolean => {
   try {
     writeJson(SPENDFILE, s);
     return true;
@@ -170,7 +181,10 @@ const withSpendLock = async <T>(fn: () => T | Promise<T>): Promise<T> => {
       // acceptable because: (1) crashes are rare, (2) failing closed is the safe behavior,
       // (3) the owner can manually clear the lock if needed. Attempting recovery introduces
       // TOCTOU races (two waiters can race on the same stale lock and both steal it).
-      if (Date.now() >= deadline) throw new Error("could not acquire spend lock; spending stopped");
+      if (Date.now() >= deadline)
+        throw new Error(
+          `could not acquire spend lock ${SPENDLOCKFILE}; spending stopped (a stale lock from a crashed process blocks metered spend until removed)`,
+        );
       await sleep(25);
     }
   }
@@ -222,12 +236,15 @@ const refuseMetered = (
   untilMidnight: number,
   message: string,
   reason = "cap-reached",
-  notifiedCap?: number,
+  notified?: { cap: number; scope: "daily" | "per-model"; model?: string },
 ): Candidate => {
   parkProvider(split(candidate.key)[0], `until ${untilMidnight} UTC ${message}`, ctx);
   logRefusal(candidate.key, reason, est);
   // Report the effective cap that was breached, never a raw invalid value like "abc".
-  if (reason === "cap-reached") notifyCapReached(notifiedCap ?? effCapFor(entry, CAP));
+  if (reason === "cap-reached") {
+    const n = notified ?? { cap: effCapFor(entry, CAP), scope: "daily" as const };
+    notifyCapReached(n.cap, n.scope, n.model);
+  }
   const fallback = affordableFallback(pool, need, readSpend(), allowed, CAP);
   if (!fallback) throw new Error(`${message}; every model in this route is metered and refused; metered providers are refused until tomorrow 00:00 UTC`);
   return { ...fallback, rank: pool.findIndex((c) => c.key === fallback.key) };
@@ -301,7 +318,8 @@ const spendGuard = async (
     tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
     tomorrow.setUTCHours(0, 0, 0, 0);
     const untilMidnight = Math.floor(tomorrow.getTime() / 1000);
-    const capText = overEntry ? `per-model cap $${effCap}/USD/day for ${candidate.key} reached` : `daily metered spend cap reached ($${CAP}/USD/day)`;
+    // Report the most severe breach: a global daily breach outranks a per-model one.
+    const capText = overGlobal ? `daily metered spend cap reached ($${CAP}/USD/day)` : `per-model cap $${effCap}/USD/day for ${candidate.key} reached`;
     const fallback = refuseMetered(
       ctx,
       candidate,
@@ -313,7 +331,7 @@ const spendGuard = async (
       untilMidnight,
       `${capText}; ${candidate.key} refused until tomorrow 00:00 UTC`,
       "cap-reached",
-      overEntry ? effCap : CAP,
+      overGlobal ? { cap: CAP, scope: "daily" as const } : { cap: effCap, scope: "per-model" as const, model: candidate.key },
     );
     accountFallbackSpend(fallback, need);
     return fallback;
@@ -325,20 +343,31 @@ function untilMidnightUTC(): number {
   tomorrow.setUTCHours(0, 0, 0, 0);
   return Math.floor(tomorrow.getTime() / 1000);
 }
-const notifyCapReached = (cap: number): void => {
+// Alert the owner once per day that a metered cap was hit. `scope` distinguishes the global
+// daily cap from a single model's per-model cap so the two do not suppress each other: the
+// global alert dedups on `cappedAt`, each per-model alert dedups on `cappedModels[model]`.
+const notifyCapReached = (cap: number, scope: "daily" | "per-model", model?: string): void => {
   try {
     const s = readSpend();
-    if (s.cappedAt === today()) return;
-    s.cappedAt = today();
+    if (scope === "daily") {
+      if (s.cappedAt === today()) return;
+      s.cappedAt = today();
+    } else {
+      const cm = s.cappedModels ?? {};
+      if (cm[model ?? ""] === today()) return;
+      cm[model ?? ""] = today();
+      s.cappedModels = cm;
+    }
     writeSpend(s);
   } catch {}
   try {
     const agent = names().includes(whoami()) ? whoami() : "harness";
+    const what = scope === "daily" ? `metered daily cap of $${cap}/USD` : `per-model cap of $${cap}/USD for ${model}`;
     toOutbox({
       agent,
       kind: "say",
       telegram: true,
-      text: `Hard spend guard: metered daily cap of $${cap}/USD reached at ${new Date().toISOString().slice(11, 16)} UTC; metered providers are refused until tomorrow 00:00 UTC. Unblock: add owner-approved entries with a daily USD cap to STATE/metered-allow.json (acumen, cloudflare-workers-ai, google, openai are metered in routes.json), or raise spendCapUsd in routes.json. No paid calls are made in this guard.`,
+      text: `Hard spend guard: ${what} reached at ${new Date().toISOString().slice(11, 16)} UTC; metered providers are refused until tomorrow 00:00 UTC. Unblock: add owner-approved entries with a daily USD cap to STATE/metered-allow.json (acumen, cloudflare-workers-ai, google, openai are metered in routes.json), or raise spendCapUsd in routes.json. No paid calls are made in this guard.`,
     });
   } catch {}
 };
