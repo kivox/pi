@@ -105,22 +105,22 @@ const readSpend = (): SpendState => {
     // Fail closed on any shape problem: missing day, non-string day, future day, non-object,
     // non-numeric usd, or non-plain-object byModel. Never reset corrupt state to $0.
     if (s && typeof s === "object" && !Array.isArray(s) && typeof s.day === "string" && DAY_RE.test(s.day) && isValidCalendarDate(s.day) && s.day <= today()) {
-      // Validate the figures BEFORE the UTC rollover: a file with a valid date but corrupt
-      // figures (e.g. {"day":"2020-01-01","usd":"abc","byModel":[]}) is corrupt state and must
-      // fail closed, never reset to $0 — the rollover only resets *settled, valid* days.
+      // Validate the ENTIRE record BEFORE the UTC rollover: a file with a valid date but any
+      // corrupt figure (usd, byModel shape, or an individual byModel value) is corrupt state and
+      // must fail closed, never reset to $0 — the rollover only resets *settled, valid* days.
       if (!isFiniteSpend(s.usd) || !isPlainObject(s.byModel)) {
         return { day: today(), usd: CAP, byModel: {} }; // fail closed, no cappedAt so the owner alert fires
       }
-      if (s.day < today()) {
-        // a spend file from an earlier UTC day with valid figures: settled, start fresh
-        return { day: today(), usd: 0, byModel: {} };
-      }
-      // s.day === today(): figures pass shape; validate each byModel value
       const byModel: Record<string, number> = {};
       for (const [k, v] of Object.entries(s.byModel)) {
         if (!isFiniteSpend(v)) return { day: today(), usd: CAP, byModel: {} }; // fail closed
         byModel[k] = v;
       }
+      if (s.day < today()) {
+        // a spend file from an earlier UTC day with fully valid figures: settled, start fresh
+        return { day: today(), usd: 0, byModel: {} };
+      }
+      // s.day === today(): the whole record passed validation
       return {
         day: s.day,
         usd: s.usd,
@@ -215,6 +215,11 @@ const affordableFallback = (
   cap: number,
 ): Candidate | undefined =>
   pool.find((c) => {
+    // Refuse anything parked: refuseMetered parks the whole refused provider before calling this,
+    // so a sibling of the refused provider must NOT be selectable as the fallback (the pool was
+    // built before the park). Without this check the fallback routes straight through a model the
+    // guard just parked until midnight, violating the provider-wide park contract.
+    if (parked(c.key)) return false;
     if (!isMetered(c.key)) return true;
     const e = allowed.get(c.key);
     if (!e) return false;

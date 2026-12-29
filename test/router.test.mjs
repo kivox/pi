@@ -35,6 +35,9 @@ const baseModels = {
   "metered/m": { provider: "metered", id: "m", cost: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 0 }, contextWindow: 272_000 },
   "metered/m2": { provider: "metered", id: "m2", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
   "metered/m3": { provider: "metered", id: "m3", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
+  // A metered model under a DIFFERENT provider: parkProvider("metered") does not park it, so it
+  // is a valid cross-provider metered fallback when a "metered" model breaches its cap.
+  "alt/fb": { provider: "alt", id: "fb", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
   "plan/p": { provider: "plan", id: "p", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
   "price/p": { provider: "price", id: "p", cost: { input: 5, output: 5 }, contextWindow: 272_000 },
 };
@@ -215,9 +218,42 @@ test("retry path still enforces the cap: with every model failed, spendGuard sti
   });
 });
 
-test("cap-reached metered model falls back to another allowlisted metered model within budget", async () => {
+test("cap-reached metered model falls back to an allowlisted metered model of a DIFFERENT provider within budget", async () => {
   await serial(async () => {
     const state = join(home, "state");
+    // metered/m breaches its per-model cap. parkProvider("metered") parks the whole "metered"
+    // provider (m, m2, m3), so the fallback must come from a different provider: alt/fb is metered
+    // (unknown provider) but NOT parked, so it wins the fallback. A same-provider sibling cannot.
+    const def = await install(
+      state,
+      ["metered/m", "metered/m2", "alt/fb", "plan/p"],
+      [
+        { key: "metered/m", capUsd: 5 },
+        { key: "metered/m2", capUsd: 5 },
+        { key: "alt/fb", capUsd: 5 },
+      ],
+    );
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 4.999, byModel: { "metered/m": 4.999 } }));
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "fb", "alt/fb (different provider, not parked) wins the fallback");
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.equal(spend.byModel["metered/m"], 4.999, "the refused candidate's spend is untouched");
+    assert.ok(Math.abs(spend.byModel["alt/fb"] - (spend.usd - 4.999)) < 1e-9, "alt/fb's own estimate was recorded, not metered/m's");
+    assert.ok(!spend.byModel["metered/m2"], "the parked same-provider sibling metered/m2 was NOT spent");
+    const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m.json"), "utf8"));
+    assert.ok(isParkedUntilMidnight(cool.until), "the over-cap metered_m is parked until midnight UTC");
+    // the same-provider sibling is parked too, proving it could not be the fallback
+    const cool2 = JSON.parse(readFileSync(join(state, "cool", "model__metered_m2.json"), "utf8"));
+    assert.ok(isParkedUntilMidnight(cool2.until), "the parked sibling metered_m2 is parked until midnight UTC");
+  });
+});
+
+test("a refused metered model's parked same-provider sibling is never selected as fallback", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // Only same-provider siblings + a plan. metered/m breaches its cap; parkProvider parks the
+    // whole "metered" provider, so metered/m2 (the sibling) is parked and must NOT be selected.
+    // The fallback is the unmetered plan/p — never the parked sibling.
     const def = await install(
       state,
       ["metered/m", "metered/m2", "plan/p"],
@@ -226,14 +262,11 @@ test("cap-reached metered model falls back to another allowlisted metered model 
         { key: "metered/m2", capUsd: 5 },
       ],
     );
-    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 4.999, byModel: { "metered/m": 4.999 } }));
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 0, byModel: { "metered/m": 4.999 } }));
     const res = await def.route(req, ctx());
-    assert.equal(res.model.id, "m2", "metered/m2 is within both caps and wins the fallback");
+    assert.equal(res.model.id, "p", "the unmetered plan/p is the fallback, not the parked sibling metered/m2");
     const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
-    assert.equal(spend.byModel["metered/m"], 4.999, "the refused candidate's spend is untouched");
-    assert.ok(Math.abs(spend.byModel["metered/m2"] - (spend.usd - 4.999)) < 1e-9, "metered/m2's own estimate was recorded, not metered/m's");
-    const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m.json"), "utf8"));
-    assert.ok(isParkedUntilMidnight(cool.until), "the over-cap metered_m is parked until midnight UTC");
+    assert.ok(!spend.byModel["metered/m2"], "the parked sibling metered/m2 was NOT spent");
   });
 });
 
@@ -329,22 +362,24 @@ test("invalid calendar date in spend.json fails closed, never resets to $0", asy
 test("unknown-price metered fallback records its own spend under the lock", async () => {
   await serial(async () => {
     const state = join(home, "state");
-    // metered/bad has an unparseable price -> unknown price -> refused; metered/m2 is a valid metered fallback
+    // metered/bad has an unparseable price -> unknown price -> refused, parking the whole
+    // "metered" provider. The fallback must be a metered model of a DIFFERENT provider (alt/fb),
+    // since a same-provider sibling would be parked and is not selectable.
     baseModels["metered/bad"] = { provider: "metered", id: "bad", cost: { input: "x", output: 1 }, contextWindow: 272_000 };
     const def = await install(
       state,
-      ["metered/bad", "metered/m2"],
+      ["metered/bad", "alt/fb"],
       [
         { key: "metered/bad", capUsd: 5 },
-        { key: "metered/m2", capUsd: 5 },
+        { key: "alt/fb", capUsd: 5 },
       ],
     );
     const res = await def.route(req, ctx());
-    assert.equal(res.model.id, "m2", "metered/m2 is the affordable fallback");
+    assert.equal(res.model.id, "fb", "alt/fb (different provider, not parked) is the affordable fallback");
     // the fallback's own estimate must be recorded, not escaped unaccounted
     const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
-    assert.ok(spend.byModel["metered/m2"] > 0, "fallback spend recorded");
-    assert.ok(spend.usd >= spend.byModel["metered/m2"], "global usd includes the fallback estimate");
+    assert.ok(spend.byModel["alt/fb"] > 0, "fallback spend recorded");
+    assert.ok(spend.usd >= spend.byModel["alt/fb"], "global usd includes the fallback estimate");
     delete baseModels["metered/bad"];
   });
 });
@@ -352,21 +387,21 @@ test("unknown-price metered fallback records its own spend under the lock", asyn
 test("affordable fallback validates non-numeric per-entry cap like spendGuard", async () => {
   await serial(async () => {
     const state = join(home, "state");
-    // metered/m over its (invalid string) cap; metered/m2 has a valid cap and is affordable
+    // metered/m breaches its tiny VALID cap (0.0001) and is refused, parking the "metered"
+    // provider. The fallback candidate alt/fb has an INVALID cap ("abc"): affordableFallback must
+    // validate it to the global CAP (effCapFor), not compare against the raw string. If it used the
+    // raw "abc", alt/fb would not be affordable and the route would stop (no plan in pool).
     const def = await install(
       state,
-      ["metered/m", "metered/m2", "plan/p"],
+      ["metered/m", "alt/fb"],
       [
-        { key: "metered/m", capUsd: "abc" },
-        { key: "metered/m2", capUsd: 5 },
+        { key: "metered/m", capUsd: 0.0001 },
+        { key: "alt/fb", capUsd: "abc" },
       ],
     );
-    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 9.99, byModel: { "metered/m": 9.99 } }));
-    // metered/m is over global cap (9.99 + est > 10); fallback must consider metered/m2 with validated cap
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 0, byModel: { "metered/m": 0.0002 } }));
     const res = await def.route(req, ctx());
-    // With usd=9.99 and global cap=10, metered/m2 (cost input 1) may or may not fit; plan/p always fits
-    // The key assertion: no crash, and the result is a valid model
-    assert.ok(["m2", "p"].includes(res.model.id), `fallback resolved to a valid model: ${res.model.id}`);
+    assert.equal(res.model.id, "fb", "alt/fb is affordable because its invalid cap was validated to the global CAP");
   });
 });
 
