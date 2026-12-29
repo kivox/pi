@@ -35,6 +35,9 @@ const baseModels = {
   "metered/m": { provider: "metered", id: "m", cost: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 0 }, contextWindow: 272_000 },
   "metered/m2": { provider: "metered", id: "m2", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
   "metered/m3": { provider: "metered", id: "m3", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
+  // A metered model with maxTokens: the spend estimate must reserve maxTokens for the output
+  // instead of assuming output == input.
+  "metered/mx": { provider: "metered", id: "mx", cost: { input: 1, output: 1 }, contextWindow: 272_000, maxTokens: 64_000 },
   // A metered model under a DIFFERENT provider: parkProvider("metered") does not park it, so it
   // is a valid cross-provider metered fallback when a "metered" model breaches its cap.
   "alt/fb": { provider: "alt", id: "fb", cost: { input: 1, output: 1 }, contextWindow: 272_000 },
@@ -545,9 +548,10 @@ test("an unmetered fallback (plan/p) is not parked by ensureAtCapParked", async 
     // metered/m breaches its per-model cap -> refused, provider "metered" parked;
     // the fallback is the unmetered plan/p. ensureAtCapParked must be a no-op for
     // plan/p (it is not metered), so plan/p must have no cooldown file even if
-    // the global usd already reached CAP.
+    // the global usd already reached CAP (usd == CAP here, so only the isMetered
+    // check can keep plan/p unparked).
     const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: 0.0001 }]);
-    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 0, byModel: { "metered/m": 0.0002 } }));
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 10, byModel: { "metered/m": 0.0002 } }));
     const res = await def.route(req, ctx());
     assert.equal(res.model.id, "p", "plan/p is the fallback");
     // plan/p must not be parked: no cool file for model__plan_p
@@ -558,5 +562,53 @@ test("an unmetered fallback (plan/p) is not parked by ensureAtCapParked", async 
       exists = true;
     } catch {}
     assert.ok(!exists, "unmetered fallback plan/p is NOT parked");
+  });
+});
+
+test("the spend estimate reserves the model's maxTokens for the output", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // metered/mx has maxTokens: 64_000, so its recorded spend must include
+    // outRate * maxTokens, not outRate * inputTokens.
+    const def = await install(state, ["metered/mx", "plan/p"], [{ key: "metered/mx", capUsd: 5 }]);
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "mx", "metered/mx is allowlisted and under caps");
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    // need is >= 12000, so est = (1*need + 1*64000)/1e6 >= 0.076: it must cover
+    // the reserved maxTokens output cost, which an output==input estimate (0.012) would not.
+    assert.ok(spend.usd > 0.05, `usd ${spend.usd} must cover the reserved maxTokens output cost`);
+  });
+});
+
+test("a negative entry capUsd means 0, so the model is refused", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: -1 }]);
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "p", "negative capUsd -> per-model cap 0 -> metered/m refused");
+  });
+});
+
+test("a per-model cap alert is recorded in cappedModels and fires once", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // metered/m is over its per-model cap (0.0002 > capUsd 0.0001) -> refused, plan/p
+    // fallback; the per-model alert is recorded once in cappedModels.
+    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: 0.0001 }]);
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 0, byModel: { "metered/m": 0.0002 } }));
+    const before = readdirSync(join(state, "outbox")).sort();
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "p", "metered/m is over its per-model cap; plan/p is the fallback");
+    const after = readdirSync(join(state, "outbox")).sort();
+    assert.ok(after.length > before.length, "a per-model cap alert was written");
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.equal(spend.cappedModels["metered/m"], today(), "the per-model alert is deduped on the model");
+    // Remove the park on the metered provider and route again: the same breach must not
+    // alert again (once per day per model).
+    rmSync(join(state, "cool", "model__metered_m.json"), { force: true });
+    const res2 = await def.route(req, ctx());
+    assert.equal(res2.model.id, "p", "plan/p again");
+    const after2 = readdirSync(join(state, "outbox")).sort();
+    assert.deepEqual(after2, after, "no second per-model alert (dedup on cappedModels)");
   });
 });

@@ -76,7 +76,7 @@ const isValidCalendarDate = (day: string): boolean => {
 const isFiniteSpend = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
-const meterCost = (cost: { input?: number; output?: number } | undefined, inputTokens: number): number => {
+const meterCost = (cost: { input?: number; output?: number } | undefined, inputTokens: number, maxOutTokens: number): number => {
   // Reject missing, null, empty-string, boolean and string rates: a metered model with an
   // unparseable price must be refused, not priced at $0.
   if (!cost || typeof cost.input !== "number" || typeof cost.output !== "number") return NaN;
@@ -87,8 +87,19 @@ const meterCost = (cost: { input?: number; output?: number } | undefined, inputT
   // missing costs with { input: 0, output: 0 } (provider-composer.js), so a zero-cost metered
   // model would bypass every cap check. Truly free models belong under plans: "free".
   if (inRate + outRate <= 0) return NaN;
-  const out = inputTokens;
+  // Reserve the output at maxOutTokens (the model's maxTokens when known), not at the input
+  // estimate: no caller limit below maxTokens, so a response may return far more output
+  // tokens than the prompt had input tokens. An output==input estimate under-counts spend
+  // and can let the cap be exceeded several times over.
+  const out = maxOutTokens;
   return Math.max(0, (inRate * inputTokens + outRate * out) / 1e6);
+};
+// The output-token count to reserve for a model: its maxTokens when the registry model has
+// one, otherwise the input estimate (models without a maxTokens keep the old
+// input==output estimate).
+const maxOutputTokens = (m: RegistryModel | undefined, inputTokens: number): number => {
+  const t = m ? (m as { maxTokens?: unknown }).maxTokens : undefined;
+  return typeof t === "number" && Number.isFinite(t) && t > 0 ? t : inputTokens;
 };
 type SpendState = { day: string; usd: number; byModel: Record<string, number>; cappedAt?: string; cappedModels?: Record<string, string> };
 const readSpend = (): SpendState => {
@@ -205,8 +216,12 @@ const withSpendLock = async <T>(fn: () => T | Promise<T>): Promise<T> => {
 
 // The best pool member that can still afford this call: a non-metered model, or an
 // allowlisted metered model under both its entry cap and the daily cap, priced at `need`.
-const effCapFor = (e: { capUsd?: number } | undefined, cap: number): number =>
-  e && typeof e.capUsd === "number" && Number.isFinite(e.capUsd) && e.capUsd >= 0 ? e.capUsd : cap;
+const effCapFor = (e: { capUsd?: number } | undefined, cap: number): number => {
+  // A finite numeric capUsd is validated: negative -> 0 (the smallest cap, so no spend is
+  // allowed under that entry). Non-numeric (absent, "abc", boolean) -> the global cap.
+  if (e && typeof e.capUsd === "number" && Number.isFinite(e.capUsd)) return Math.max(0, e.capUsd);
+  return cap;
+};
 const affordableFallback = (
   pool: Candidate[],
   need: number,
@@ -223,10 +238,10 @@ const affordableFallback = (
     if (!isMetered(c.key)) return true;
     const e = allowed.get(c.key);
     if (!e) return false;
-    const m = meterCost(c.model.cost, need);
+    const m = meterCost(c.model.cost, need, maxOutputTokens(c.model, need));
     // unknown/unparseable price: cannot account for it, so it is not an affordable fallback
     if (!Number.isFinite(m)) return false;
-    // validate the per-entry cap the same way spendGuard does: a non-numeric capUsd fails closed to the global cap
+    // validate the per-entry cap the same way spendGuard does: a non-numeric capUsd fails closed to the global cap, a negative one to 0
     return sp.usd + m <= cap && (sp.byModel[c.key] ?? 0) + m <= effCapFor(e, cap);
   });
 
@@ -266,7 +281,7 @@ const refuseMetered = (
 // Only metered models draw on the caps: an unmetered fallback must not eat the global metered budget.
 const accountFallbackSpend = (fallback: Candidate, need: number): void => {
   if (!isMetered(fallback.key)) return;
-  const fest = meterCost(fallback.model.cost, need);
+  const fest = meterCost(fallback.model.cost, need, maxOutputTokens(fallback.model, need));
   const s = readSpend();
   if (s.usd + fest > CAP) {
     // the daily metered cap is reached: no affordable model remains — stop the route
@@ -313,13 +328,14 @@ const spendGuard = async (
   if (!isMetered(candidate.key)) return candidate;
   const entry = allowed.get(candidate.key);
   if (!entry) return candidate; // unreachable: metered-but-not-allowlisted models are filtered out before pick
-  const est = meterCost(candidate.model.cost, need);
+  const est = meterCost(candidate.model.cost, need, maxOutputTokens(candidate.model, need));
   // Unknown or unparseable price: a metered model that cannot be accounted for must not be
   // spent ($0 unaccounted). Fail closed — reuse the cap-reached path which parks, logs,
   // looks for an affordable fallback, or stops the route.
   return withSpendLock(() => {
     const sp = readSpend();
-    // Validate entry.capUsd: a non-numeric per-model cap fails closed to the global cap.
+    // Validate entry.capUsd: a non-numeric per-model cap fails closed to the global cap,
+    // a negative one to 0 (the smallest cap, so no spend is allowed under that entry).
     const effCap = effCapFor(entry, CAP);
     // Unknown or unparseable price: a metered model that cannot be accounted for must not be
     // spent ($0 unaccounted). Fail closed — park, log, find fallback, record fallback spend —
