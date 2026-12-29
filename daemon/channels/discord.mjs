@@ -20,6 +20,7 @@ import { intake } from "../../lib/secrets.mjs";
 import { commands, slash } from "../discord-commands.mjs";
 import { card, format, messageText, preview, summary, timestamp } from "../discord-format.mjs";
 import { mention, pingOnSay, projectNames, reconcile, refresh } from "../discord-layout.mjs";
+import { longmsg, longFile } from "../../lib/longmsg.mjs";
 
 export function create(core, o, deps = {}) {
   const NAME = o.name ?? "discord";
@@ -310,14 +311,21 @@ export function create(core, o, deps = {}) {
           footer: `Next round ${timestamp(result.next)}`,
         });
       }
-      // Only what needs the owner's action or answer pings them (ask/approve, or an explicit mention):
-      // round reports, progress and plain says must not. pingOnSay holds the rule; the tests pin it.
       const needsOwner = pingOnSay({ mention: pingOwner, loud, route, replyTo });
+      // Split long messages: redact first, send a safely cut head, attach the full text
+      // as an .md file so nothing is lost (card #247, traps 1-3).
+      const split = longmsg(text, 2000);
+      let msg = text;
+      let extra = files;
+      if (typeof split === "object") {
+        msg = split.full;
+        extra = files ? [...files, longFile(split.full)] : [longFile(split.full)];
+      }
       try {
-        return await send(agent, text, { target, replyTo, files, needsOwner });
+        return await send(agent, msg, { target, replyTo, files: extra, needsOwner });
       } catch (e) {
-        if (!files?.length) throw e;
-        return send(agent, `${text}\n[files not attached here: ${redact(e.message)}]`, { target, replyTo, needsOwner });
+        if (!extra?.length) throw e;
+        return send(agent, `${msg}\n[files not attached here: ${redact(e.message)}]`, { target, replyTo, needsOwner });
       }
     },
     async ask(q) {

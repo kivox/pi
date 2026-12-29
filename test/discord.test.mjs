@@ -487,8 +487,10 @@ test("Discord fallback preserves long redacted text and edits a plain result in 
   room.reject = true;
   const text = "sk-abcdefghijklmnopqrstuv\n" + "x".repeat(9000);
   await channel.say("app", text, { route: "COMMAND/results" });
-  assert.equal(sent[0].files.length, 1);
+  // Long text is split: head in content, full text attached as .md (card #247)
+  assert.equal(sent[0].files.length, 2);
   assert.equal(sent[0].files[0].attachment.toString(), "[hidden]\n" + "x".repeat(9000));
+  assert.equal(sent[0].files[1].attachment.toString(), "[hidden]\n" + "x".repeat(9000));
   assert.ok(sent[0].content.length <= 2000);
   await round(text);
   assert.match(state.results.app.text, /^\[hidden\]/);

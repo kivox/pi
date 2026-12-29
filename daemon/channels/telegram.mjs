@@ -6,6 +6,7 @@ import { attachment } from "../../lib/home.mjs";
 import { redact } from "../../lib/redact.mjs";
 import { asReminder } from "../../lib/reminders.mjs";
 import { intake } from "../../lib/secrets.mjs";
+import { longmsg, longFile } from "../../lib/longmsg.mjs";
 
 export function create(core, o) {
   const token = core.secret(o.token_file);
@@ -149,11 +150,20 @@ export function create(core, o) {
     name: NAME,
     quiet: o.quiet ?? true,
     async say(agent, text, { replyTo, files = [], progress = {} } = {}) {
+      // Split long messages: redact first, send a safely cut head, attach the full text
+      // as an .md document so nothing is lost (card #247, traps 1-3).
+      const split = longmsg(text, 4000);
+      let msg = text;
+      let extra = files;
+      if (typeof split === "object") {
+        msg = split.head;
+        extra = files ? [...files, longFile(split.full)] : [longFile(split.full)];
+      }
       // a short text travels as the first file's caption, so it can be copied together with the clip
-      const caption = files.length && text.length <= 1024 ? text : "";
+      const caption = extra.length && msg.length <= 1024 ? msg : "";
       const sent = (progress[NAME] ??= {});
-      if (!caption) await send(agent, text, replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}, sent);
-      for (const [i, p] of files.entries()) {
+      if (!caption) await send(agent, msg, replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}, sent);
+      for (const [i, p] of extra.entries()) {
         if (i < sent.files) continue;
         await upload(agent, p, i === 0 ? redact(caption) : "");
         sent.files = i + 1;
