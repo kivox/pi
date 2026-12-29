@@ -473,3 +473,32 @@ test("cap notification reports the effective per-model cap, not a raw invalid va
     assert.ok(/\$\d/.test(msg), "the alert names a numeric effective cap");
   });
 });
+
+test("reaching exactly the cap parks the provider and alerts the owner", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // First route to learn the metered/m estimate, then set usd = CAP - est so the next
+    // call's estimate reaches exactly the global cap (usd + est == CAP, not > CAP).
+    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: 100 }]);
+    const res0 = await def.route(req, ctx());
+    assert.equal(res0.model.id, "m", "first route spends on metered/m (allowlisted, under caps)");
+    const est = JSON.parse(readFileSync(join(state, "spend.json"), "utf8")).byModel["metered/m"];
+    assert.ok(est > 0, "an estimate was recorded");
+    // Reset spend so the next call's estimate lands exactly on the cap (CAP=10): usd = CAP - est
+    const capUsd = 10;
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: capUsd - est, byModel: { "metered/m": capUsd - est } }));
+    const before = readdirSync(join(state, "outbox")).sort();
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "m", "the call that reaches exactly the cap is allowed");
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.equal(spend.usd, 10, "the call that reaches exactly the cap is recorded (usd == CAP)");
+    // the provider must be parked and the owner told
+    const cool = JSON.parse(readFileSync(join(state, "cool", "model__metered_m.json"), "utf8"));
+    assert.ok(isParkedUntilMidnight(cool.until), "the provider is parked at the cap");
+    const after = readdirSync(join(state, "outbox")).sort();
+    const newFile = after.find((f) => !before.includes(f));
+    assert.ok(newFile, "an outbox message was written at the cap");
+    const msg = readFileSync(join(state, "outbox", newFile), "utf8");
+    assert.ok(msg.includes("daily cap"), "the alert cites the daily cap");
+  });
+});

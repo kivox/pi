@@ -323,28 +323,42 @@ const spendGuard = async (
     if (!overGlobal && !overEntry) {
       // Recheck parking UNDER the lock: pick checked parking before this call waited for the lock,
       // so a concurrent session may have parked this candidate's provider in the meantime. A parked
-      // candidate must not be approved even though it is within caps — refuse and fall back instead.
+      // candidate must not be approved even though it is within caps.
+      //
+      // This is NOT a cap breach: the cooldown may be a temporary outage or a quota failure. So do
+      // NOT park the provider to midnight, do NOT log a cap-reached refusal, and do NOT consume the
+      // daily notification marker (that would suppress a genuine cap alert later the same day).
+      // Just pick an affordable fallback that is not parked; if there is none, stop the route.
       if (parked(candidate.key)) {
-        const untilMidnight = untilMidnightUTC();
-        const fallback = refuseMetered(
-          ctx,
-          candidate,
-          est,
-          entry,
-          allowed,
-          pool,
+        logRefusal(candidate.key, "parked", est);
+        const fallback = affordableFallback(
+          pool.filter((c) => !parked(c.key)),
           need,
-          untilMidnight,
-          `${candidate.key} is parked (a concurrent session reached the spend cap); refused until tomorrow 00:00 UTC`,
-          "cap-reached",
-          { cap: CAP, scope: "daily" },
+          sp,
+          allowed,
+          CAP,
         );
+        if (!fallback)
+          throw new Error(`${candidate.key} is parked (${parkReason(candidate.key) ?? "cooldown active"}); every model in this route is metered and refused`);
         accountFallbackSpend(fallback, need);
         return fallback;
       }
       sp.usd += est;
       sp.byModel[candidate.key] = (sp.byModel[candidate.key] ?? 0) + est;
       if (!writeSpend(sp)) throw new Error(`could not record metered spend for ${candidate.key}; spending stopped`);
+      // At the cap: the call is allowed (it fits), but the provider must now be parked and the
+      // owner told — "at the cap the provider is parked and the owner told".
+      const atCap = sp.usd >= CAP || (sp.byModel[candidate.key] ?? 0) >= effCap;
+      if (atCap) {
+        const untilMidnight = untilMidnightUTC();
+        const scope = sp.usd >= CAP ? ("daily" as const) : ("per-model" as const);
+        parkProvider(
+          split(candidate.key)[0],
+          `until ${untilMidnight} UTC ${scope === "daily" ? `daily metered spend cap reached ($${CAP}/USD/day)` : `per-model cap $${effCap}/USD/day for ${candidate.key} reached`}`,
+          ctx,
+        );
+        notifyCapReached(scope === "daily" ? CAP : effCap, scope, scope === "daily" ? undefined : candidate.key);
+      }
       return candidate;
     }
     // Park until tomorrow 00:00 UTC, so a capped provider stays refused across sessions until the UTC day rolls.
