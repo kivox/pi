@@ -153,3 +153,64 @@ test("a typed answer by number or exact label settles like the button, but never
   await core.answer(q2.id, { text: "green" }, "desk");
   assert.equal(JSON.parse(readFileSync(join(process.env.ORCH_STATE, "questions", `${q2.id}.json`), "utf8")).answer, "green");
 });
+
+test("received outbox confirms on each channel that saw the card", async () => {
+  const received = [];
+  const channel = (name) => ({
+    name,
+    quiet: false,
+    say: async () => {},
+    ask: async () => `m-${name}`,
+    onReceived: async (q, ref, said) => received.push([name, ref, said]),
+  });
+  const core = createCore();
+  core.addChannel(channel("desk"));
+  core.addChannel(channel("phone"));
+  core.start();
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v7?" });
+  await until(() => core.open()[0]?.refs?.desk);
+  const q = core.open()[0];
+  assert.equal(await core.answer(q.id, { index: 0 }, "desk"), "Sent to app: Yes");
+  toOutbox({ kind: "received", agent: "app", id: q.id });
+  await until(() => received.length === 2);
+  assert.deepEqual(received.map(([n]) => n).sort(), ["desk", "phone"]);
+  assert.equal(received[0][1], `m-desk`);
+  assert.equal(received[0][2], "Yes");
+  // A different agent cannot confirm it, and a second confirm is ignored.
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v8?" });
+  await until(() => core.open().some((x) => x.question === "Deploy v8?"));
+  const q2 = core.open().find((x) => x.question === "Deploy v8?");
+  await core.answer(q2.id, { index: 0 }, "desk");
+  await core.received(q2.id, "hq");
+  assert.equal(received.length, 2);
+  await core.received(q2.id, "app");
+  await core.received(q2.id, "app");
+  assert.equal(received.length, 4);
+});
+
+test("a receipt that no channel could show is retried, not marked as received", async () => {
+  let fail = true;
+  const shown = [];
+  const core = createCore();
+  core.addChannel({
+    name: "desk",
+    quiet: false,
+    say: async () => {},
+    ask: async () => "m-desk",
+    onReceived: async (_q, ref) => {
+      if (fail) throw new Error("discord down");
+      shown.push(ref);
+    },
+  });
+  core.start();
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v10?" });
+  await until(() => core.open().some((x) => x.question === "Deploy v10?"));
+  const q = core.open().find((x) => x.question === "Deploy v10?");
+  await core.answer(q.id, { index: 0 }, "desk");
+  await assert.rejects(core.received(q.id, "app"), /no channel showed the receipt/);
+  assert.equal(core.question(q.id).received, undefined);
+  fail = false;
+  await core.received(q.id, "app");
+  assert.deepEqual(shown, ["m-desk"]);
+  assert.ok(core.question(q.id).received);
+});

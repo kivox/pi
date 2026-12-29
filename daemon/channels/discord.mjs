@@ -41,6 +41,59 @@ export function create(core, o, deps = {}) {
       allowedMentions: { parse: [] },
     });
 
+  // Cards of answered questions: render "answered" or "received" from the current state.
+  const MARK = "\u2063"; // invisible; separates the question from our answer block
+  const gotReceipt = new Set();
+  const chains = new Map();
+  function serial(id, run) {
+    const p = (chains.get(id) ?? Promise.resolve()).catch(() => {}).then(run);
+    chains.set(id, p);
+    p.then(
+      () => chains.get(id) === p && chains.delete(id),
+      () => chains.get(id) === p && chains.delete(id),
+    );
+    return p;
+  }
+  async function cardOf(q, ref) {
+    let m;
+    try {
+      m = await rooms["COMMAND/approvals"]?.messages.fetch(ref);
+    } catch (e) {
+      if (e.code !== 10008) throw e;
+    }
+    if (!m) m = await channels[q.agent]?.messages.fetch(ref).catch((e) => core.log("discord card fetch", e.code ?? e.name));
+    // A card that cannot be found is an error: the caller must not count it as shown.
+    if (!m) throw new Error(`card for ${q.id} not found`);
+    return m;
+  }
+  async function show(q, ref, said) {
+    const m = await cardOf(q, ref);
+    const got = gotReceipt.has(q.id) || Boolean(core.question?.(q.id)?.received);
+    const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
+    if (m.flags?.has(MessageFlags.IsComponentsV2)) {
+      const question = preview(format(redact(q.question), Date.now()), 2100);
+      // Edits cannot add SuppressNotifications to a message originally sent with a ping.
+      const update = card({
+        agent: q.agent,
+        status: got ? "received" : "answered",
+        body: `${question}\n\n${answer}`,
+        footer: got ? `${q.agent} received it \u00b7 ${q.id}` : `Answered, sent to ${q.agent} \u00b7 ${q.id}`,
+      });
+      await m.edit({ components: update.components, allowedMentions: { parse: [] } });
+      return;
+    }
+    // Plain card: keep the question, replace only our own marked block.
+    // Our block is always appended last and begins with MARK + "Your answer:". On the first
+    // edit there is no block yet, so cut < 0 and the whole question is kept. Matching the full
+    // block start (not bare MARK) means a U+2063 that happens to live inside the question is
+    // never mistaken for our block and does not truncate the question (codex4).
+    const text = redact(m.content);
+    const cut = text.lastIndexOf(`${MARK}**Your answer:**`);
+    const base = cut < 0 ? text : text.slice(0, cut);
+    const block = `${MARK}${answer}${got ? `\n**${redact(q.agent)} received it**` : ""}`;
+    await m.edit({ content: `${preview(base, 1996 - block.length)}\n\n${block}`, components: [], allowedMentions: { parse: [] } });
+  }
+
   // The owner mutes every channel except mentions: a message that needs them must ping them.
   const silent = MessageFlags.SuppressNotifications;
   const reportFile = (text) => ({ attachment: Buffer.from(text), name: "report.txt" });
@@ -236,7 +289,16 @@ export function create(core, o, deps = {}) {
     }),
   );
   client.on("interactionCreate", async (i) => {
-    if (i.guildId !== o.guild || !owners.has(i.user.id)) return;
+    if (i.guildId !== o.guild) return;
+    if (!owners.has(i.user.id)) {
+      // A non-owner click is ignored, but not silently: tell them privately (card #336).
+      try {
+        await i.reply?.({ content: "Owner only.", ephemeral: true, allowedMentions: { parse: [] } });
+      } catch (e) {
+        core.log("discord non-owner", e.code ?? e.name);
+      }
+      return;
+    }
     try {
       if (i.isButton() && i.customId === "report") {
         await i.deferReply({ flags: MessageFlags.Ephemeral });
@@ -286,13 +348,21 @@ export function create(core, o, deps = {}) {
     const m = i.isButton() && /^q:([a-z0-9]+):(\d+)$/.exec(i.customId);
     const menu = i.isStringSelectMenu() && /^q:([a-z0-9]+)$/.exec(i.customId);
     if (!m && !menu) return;
+    const id = m ? m[1] : menu[1];
+    const index = m ? Number(m[2]) : Number(i.values[0]);
+    let said;
     try {
-      const id = m ? m[1] : menu[1];
-      const index = m ? Number(m[2]) : Number(i.values[0]);
-      await core.answer(id, { index }, NAME);
+      said = await core.answer(id, { index }, NAME);
     } catch (e) {
-      core.log("discord button", redact(e.message));
+      const msg = redact(e.message);
+      core.log("discord button", msg);
+      said = `That failed: ${msg}. Use /approve or reply in words.`;
     }
+    // The owner must see the recorded answer right away, even when delivery to a busy
+    // orchestrator waits behind its queue (card #336).
+    await i
+      .followUp({ content: preview(redact(said), 2000), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } })
+      .catch((e) => core.log("discord click reply", e.code ?? e.name));
   });
 
   return {
@@ -348,22 +418,12 @@ export function create(core, o, deps = {}) {
         footer: `${q.approve ? "Approval" : "Question"} · ${q.id}`,
       });
     },
-    async settle(q, ref, said) {
-      let m;
-      try {
-        m = await rooms["COMMAND/approvals"]?.messages.fetch(ref);
-      } catch (e) {
-        if (e.code !== 10008) throw e;
-      }
-      if (!m) m = await channels[q.agent]?.messages.fetch(ref);
-      if (!m) return;
-      const answer = `**Your answer:** ${preview(redact(said), 1500)}`;
-      if (m.flags?.has(MessageFlags.IsComponentsV2)) {
-        const question = preview(format(redact(q.question), Date.now()), 2100);
-        // Edits cannot add SuppressNotifications to a message originally sent with a ping.
-        const update = card({ agent: q.agent, status: "done", body: `${question}\n\n${answer}`, footer: `Answered · ${q.id}` });
-        await m.edit({ components: update.components, allowedMentions: { parse: [] } });
-      } else await m.edit({ content: `${preview(redact(m.content), 1998 - answer.length)}\n\n${answer}`, components: [], allowedMentions: { parse: [] } });
+    // One renderer for both states, run one at a time per question, so whichever edit lands last
+    // shows the latest state (a late settle can never overwrite "received").
+    settle: (q, ref, said) => serial(q.id, () => show(q, ref, said)),
+    async onReceived(q, ref, said) {
+      gotReceipt.add(q.id);
+      await serial(q.id, () => show(q, ref, said));
     },
     async start() {
       for (let wait = 5; ; wait = Math.min(300, wait * 2)) {

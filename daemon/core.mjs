@@ -184,10 +184,29 @@ export function createCore() {
     // A typed "Always allow" is capped to approve-once above, so it cannot reach this write.
     if (q.approve && a.index === 1)
       fs.appendFileSync(join(HOME, "MANDATES.md"), `- ${new Date().toISOString().slice(0, 10)} ${q.agent}: ${q.question.replace(/\s+/g, " ").slice(0, 400)}\n`);
-    for (const c of channels) if (q.refs?.[c.name]) c.settle?.(q, q.refs[c.name], said).catch(() => {});
+    for (const c of channels) if (q.refs?.[c.name]) c.settle?.(q, q.refs[c.name], said).catch((e) => log(`discord settle ${c.name}`, e.message));
     await deliver(q.agent, "owner", `[The owner answered your question ${id}]\nQuestion: ${q.question}\nAnswer: ${said}`, { via: via ?? channels[0]?.name });
     if (typedCapped) return `Sent to ${q.agent}: ${said} — a standing approval can only be recorded from the button, so this was treated as ${q.options[0]}.`;
     return `Sent to ${q.agent}: ${said}`;
+  }
+
+  // The orchestrator confirms it actually took the answer; only then does the card say "received"
+  // (card #336). Called from the outbox, so the reply cannot be lost to a busy session.
+  async function received(id, agent) {
+    if (!/^[a-z0-9]+$/.test(id ?? "")) return;
+    const q = readJson(qfile(id));
+    // Only the orchestrator the question was put to can confirm it, and only once.
+    if (!q?.answer || q.agent !== agent || q.received) return;
+    const targets = channels.filter((c) => q.refs?.[c.name] && c.onReceived);
+    if (!targets.length) throw new Error(`no channel to show receipt for ${id}`);
+    // Mark only after at least one channel showed the receipt; when none landed, fail so
+    // the outbox retries (a swallowed error suppressed the retry for good).
+    const results = await Promise.allSettled(targets.map((c) => c.onReceived(q, q.refs[c.name], q.answer)));
+    const ok = results.filter((r) => r.status === "fulfilled").length;
+    for (const [i, r] of results.entries())
+      if (r.status === "rejected") log(`${targets[i].name} received`, String(r.reason?.message ?? r.reason).slice(0, 200));
+    if (!ok) throw new Error("no channel showed the receipt");
+    writeJson(qfile(id), { ...q, received: Date.now() });
   }
 
   // ---------- commands, the same in every channel ----------
@@ -388,6 +407,7 @@ export function createCore() {
     }
     try {
       if (o.kind === "ask") await ask(o);
+      else if (o.kind === "received") await received(o.id, o.agent);
       else if (o.kind === "say")
         await say(o.agent, o.text, {
           route: o.route,
@@ -639,7 +659,9 @@ export function createCore() {
     deliver,
     say,
     open,
+    question: (id) => (/^[a-z0-9]+$/.test(id ?? "") ? readJson(qfile(id)) : undefined),
     answer,
+    received,
     remember: (channel, ref, what) => {
       chat.sent[`${channel}:${ref}`] = what;
       saveChat();
