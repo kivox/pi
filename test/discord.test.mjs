@@ -523,7 +523,8 @@ test("a question containing U+2063 is not truncated by the answer block", async 
 });
 
 test("a click whose answer throws shows the redacted error to the owner, ephemerally", async () => {
-  const handlers2 = {}, answers2 = [];
+  const handlers2 = {},
+      answers2 = [];
   const client2 = { on: (n, cb) => { handlers2[n] = cb; }, once() {} };
   let nextId2 = 0;
   const room2 = { id: "results", isThread: () => false, sendTyping: async () => {}, messages: { async fetch() { throw Object.assign(new Error("deleted"), { code: 10008 }); } }, async send(d) { nextId2++; return { id: String(nextId2), flags: { has: () => false } }; } };
