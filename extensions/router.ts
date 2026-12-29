@@ -105,14 +105,17 @@ const readSpend = (): SpendState => {
     // Fail closed on any shape problem: missing day, non-string day, future day, non-object,
     // non-numeric usd, or non-plain-object byModel. Never reset corrupt state to $0.
     if (s && typeof s === "object" && !Array.isArray(s) && typeof s.day === "string" && DAY_RE.test(s.day) && isValidCalendarDate(s.day) && s.day <= today()) {
-      if (s.day < today()) {
-        // a spend file from an earlier UTC day: settled, start fresh
-        return { day: today(), usd: 0, byModel: {} };
-      }
-      // s.day === today(): validate the figures
+      // Validate the figures BEFORE the UTC rollover: a file with a valid date but corrupt
+      // figures (e.g. {"day":"2020-01-01","usd":"abc","byModel":[]}) is corrupt state and must
+      // fail closed, never reset to $0 — the rollover only resets *settled, valid* days.
       if (!isFiniteSpend(s.usd) || !isPlainObject(s.byModel)) {
         return { day: today(), usd: CAP, byModel: {} }; // fail closed, no cappedAt so the owner alert fires
       }
+      if (s.day < today()) {
+        // a spend file from an earlier UTC day with valid figures: settled, start fresh
+        return { day: today(), usd: 0, byModel: {} };
+      }
+      // s.day === today(): figures pass shape; validate each byModel value
       const byModel: Record<string, number> = {};
       for (const [k, v] of Object.entries(s.byModel)) {
         if (!isFiniteSpend(v)) return { day: today(), usd: CAP, byModel: {} }; // fail closed

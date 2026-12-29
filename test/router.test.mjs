@@ -162,6 +162,20 @@ test("new UTC day resets the spend", async () => {
   });
 });
 
+test("spend file with a valid past date but corrupt figures fails closed, not reset to $0", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    const def = await install(state, ["metered/m", "plan/p"], [{ key: "metered/m", capUsd: 5 }]);
+    // A valid earlier date with corrupt figures must fail closed (use CAP), not reset to $0:
+    // the rollover only resets *settled, valid* days.
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: "2020-01-01", usd: "abc", byModel: [] }));
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "p", "plan fallback because corrupt figures fail closed to CAP");
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.equal(spend.usd, 10, "fail-closed spend uses the global CAP, not a reset to $0");
+  });
+});
+
 test("unknown price counts as metered: refused by default", async () => {
   await serial(async () => {
     const state = join(home, "state");
