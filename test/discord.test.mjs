@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ChannelType, Collection, MessageFlags } from "discord.js";
 import { create } from "../daemon/channels/discord.mjs";
-import { commands, slash } from "../daemon/discord-commands.mjs";
+import { commands, slash, menuNames } from "../daemon/discord-commands.mjs";
 import { card, format, messageText, preview, summary } from "../daemon/discord-format.mjs";
 import { mention, pingOnSay, publish, publishUtilisation, reconcile, renderBoard, renderUtilisation, syncCards } from "../daemon/discord-layout.mjs";
 
@@ -168,7 +168,7 @@ test("Discord owner slash interactions dispatch through core and approve once", 
         reply: save,
         deferReply: save,
         editReply: save,
-        options: { getString: (k) => ({ name: "app", id: "ab", question: "Ready?" })[k] },
+        options: { getString: (k) => ({ name: "app", id: commandName === "forget" ? "3" : "ab", question: "Ready?", time: "in 2h", text: "Call Sam" })[k] },
       },
       core,
       new Set(["owner"]),
@@ -176,7 +176,7 @@ test("Discord owner slash interactions dispatch through core and approve once", 
     );
   await run("approve", "visitor");
   assert.equal(calls.length, 0);
-  for (const c of commands()) await run(c.name);
+  for (const c of commands()) if (!menuNames().includes(c.name)) await run(c.name);
   assert.deepEqual(calls, [
     ["status", "app"],
     ["board", "app"],
@@ -184,6 +184,42 @@ test("Discord owner slash interactions dispatch through core and approve once", 
     ["app", "owner", "[The owner, on Discord]\nReady?", { via: "discord", id: "interaction" }],
     ["pause", "app"],
     ["ab", { index: 0 }, "discord"],
+    ["remind", "in 2h Call Sam"],
+    ["reminders", "app"],
+    ["forget", "3"],
+    ["resume", "app"],
+  ]);
+});
+
+test("Discord right-click message actions run remind and card add", async () => {
+  const calls = [];
+  const core = {
+    command: (...args) => {
+      calls.push(args);
+      return "ok";
+    },
+  };
+  const run = (commandName, content, author = "sam") =>
+    slash(
+      {
+        id: "interaction",
+        commandName,
+        user: { id: "owner" },
+        isAutocomplete: () => false,
+        isContextMenuCommand: () => true,
+        targetMessage: { author: { username: author }, content },
+        deferReply: save,
+        editReply: save,
+      },
+      core,
+      new Set(["owner"]),
+      "discord",
+    );
+  await run("Remind me about this", "Buy milk");
+  await run("Make a card", "Ship the release", "alice");
+  assert.deepEqual(calls, [
+    ["remind", "now Buy milk"],
+    ["add", "alice: Ship the release"],
   ]);
 });
 
@@ -449,6 +485,7 @@ test("Discord approval, typed answer and settlement retain owner checks and lega
     deferUpdate: () => events.push("ack"),
     isAutocomplete: () => false,
     isChatInputCommand: () => false,
+    isContextMenuCommand: () => false,
     isStringSelectMenu: () => false,
   };
   await handlers.interactionCreate(click);

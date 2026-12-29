@@ -17,7 +17,7 @@ import { attachment, STATE, writeJson } from "../../lib/home.mjs";
 import { redact } from "../../lib/redact.mjs";
 import { asReminder } from "../../lib/reminders.mjs";
 import { intake } from "../../lib/secrets.mjs";
-import { commands, slash } from "../discord-commands.mjs";
+import { commands, slash, menuNames } from "../discord-commands.mjs";
 import { card, format, messageText, preview, summary, timestamp } from "../discord-format.mjs";
 import { mention, pingOnSay, projectNames, reconcile, refresh } from "../discord-layout.mjs";
 
@@ -274,7 +274,7 @@ export function create(core, o, deps = {}) {
         return core.log("discord ack failed", `${Date.now() - t0}ms ${e.code ?? e.name}`);
       }
     }
-    if (i.isAutocomplete() || i.isChatInputCommand()) {
+    if (i.isAutocomplete() || i.isChatInputCommand() || i.isContextMenuCommand()) {
       try {
         return await slash(i, core, owners, NAME);
       } catch (e) {
