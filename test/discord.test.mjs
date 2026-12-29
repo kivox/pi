@@ -268,6 +268,39 @@ test("Discord formats markdown outside fences and budgets the entire component t
   assert.throws(() => card({ ...data, rows: Array(6).fill({ toJSON: () => ({ components: Array(5).fill({}) }) }) }), RangeError);
 });
 
+test("Discord renders an A2UI surface as markdown through say()", async () => {
+  const { channel, sent } = fakeDiscord();
+  const surface = [
+    {
+      version: "1.0",
+      createSurface: {
+        surfaceId: "board",
+        catalogId: "https://ui.tcp.systems/a2ui/catalog/v1",
+        components: [
+          { id: "root", component: "Column", children: ["t1", "tbl"] },
+          { id: "t1", component: "Text", text: "Live board snapshot (first 12 cards)" },
+          {
+            id: "tbl",
+            component: "DataTable",
+            columns: [{ key: "id", label: "Card" }, { key: "project", label: "Project" }, { key: "col", label: "Col" }],
+            rows: [
+              { id: 313, project: "harness", col: "doing", title: "Use the rest of the API" },
+              { id: 430, project: "suite", col: "done", title: "Mount Acumen MCP surface in gateway" },
+            ],
+          },
+        ],
+      },
+    },
+  ];
+  await channel.say("app", undefined, { surface, route: "COMMAND/results" });
+  const mt = messageText(sent[0]);
+  assert.ok(mt.includes("Live board snapshot (first 12 cards)"), mt);
+  assert.ok(mt.includes("313") && mt.includes("harness") && mt.includes("doing"), mt);
+  assert.ok(mt.includes("430") && mt.includes("suite") && mt.includes("done"), mt);
+  // Row titles are extra row data, not inline table columns (they live in the full-report attachment).
+  assert.ok(!mt.includes("Use the rest of the API"), mt);
+});
+
 function fakeDiscord() {
   const handlers = {},
     state = {},
