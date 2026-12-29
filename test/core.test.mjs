@@ -101,7 +101,6 @@ test("questions, approvals and routing through channels", async () => {
   assert.match(await core.command("status"), /working|idle/);
   assert.match(await core.command("pause", "app"), /Paused work rounds for app/);
   assert.match(await core.command("nonsense"), /Orchestrators: hq, app/);
-  setTimeout(() => process.exit(), 200).unref(); // the timers in core keep running
 });
 
 test("a pipe-joined options string splits into real options, and a button click answers with exactly one", async () => {
@@ -248,6 +247,15 @@ test("dangerous approvals are once-only, never a standing mandate", async () => 
   const qsettled = JSON.parse(readFileSync(qfile, "utf8"));
   assert.equal(qsettled.answer, "Approve once");
   assert.equal(mandates(), mBefore);
+
+  // Regression: remove/delete gerunds, long noun gap, and remove with database/data nouns are dangerous.
+  for (const t of ["Remove the production database", "Remove all customer data", "Deleting all backups", "Delete every nightly, weekly and monthly production backup", "Removing the snapshot volume", "dropping the database schema"]) {
+    toOutbox({ kind: "ask", agent: "app", text: t, approve: true });
+    await until(() => core.open().some((x) => x.question === t));
+    const qx = core.open().find((x) => x.question === t);
+    assert.deepEqual(qx.options, ["Approve once", "No"]);
+    assert.equal(qx.dangerous, true, `${t} must be dangerous`);
+  }
 
   // Regression: a plain host name alone ("restart workstation", "reboot my laptop") and a plain
   // push are NOT dangerous; "station" inside "workstation" must not match.
