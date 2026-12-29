@@ -125,9 +125,14 @@ export function createCore() {
   // and the owner still decide); the hard floor here is that clearly dangerous actions can never
   // become a standing approval.
   const DANGEROUS_APPROVAL =
-    /\b(production\s+deploy|deploy\s+(to\s+)?prod(uction)?|nomad\s+job\s+run|live\s+(db|database)|\bDNS\s+change|delete\s+(data|database|backup|snapshot|volume)|drop\s+(table|database|schema)|force[- ]push|rotate\s+(key|secret|credential|token)|\b(spend|billing|charge|invoice|payment)\b.*\b(money|budget|usd|eur|gbp|dollar)\b|\b(money|budget)\b.*\b(spend|billing|charge)\b|credential|secret\s+leak|api\s*key|anything\s+on\s+(station|o1|scaleblade)|\b(station|o1|scaleblade)\b.*\b(nomad|deploy|delete|drop|restart|reboot|wipe|destroy|rm\b|migrate|upgrade))/i;
+    /\b((?<!pre-)(?<!non-)\b(?:production|prod)[:\s]+(?:deploy|redeploy)|(?:deploy|redeploy)\w*\b.{0,1000}?(?<!pre-)(?<!non-)(?<!leave\s)(?<!not\s)(?<!skip\s)(?<!except\s)\b(?:production|prod)\b|nomad\s+job\s+run|live\s+(db|database)|dns\s+change|\b(?:add|change|update|modify|edit|remove|delete)\b.{0,40}?\bdns\b|\bdns\b.{0,40}?\b(?:change|update)\b|delete\b.{0,40}?\b(data|database|backup|snapshot|volume|customers|users|records|rows|accounts|orders|invoices|sessions|payments|audit_log|logs)\b|remove\b.{0,40}?\b(backup|backups|snapshot|snapshots)\b|drop\b.{0,40}?\b(table|database|schema)\b|truncate\b.{0,40}?\b(table|database|schema|users|orders|accounts|invoices|customers|sessions|records)\b|rm\s+(?:-[a-z]+\s+)*(?:-[a-z]*r[a-z]*|-[a-z]*f[a-z]*)(?:\s+-[a-z]+\s*)*\s+\S|rm\s+.*?--(?:recursive|force)\b.*?\s+\S|force[- ]push|\bforce\b.{0,10}\bpush\b|\bpush\b.{0,1000}?(?:--force|\s-f\b|\s\+\w)|(?:--force|\s-f\b|\s\+\w).{0,1000}?\bpush\b|rotate\b.{0,40}?\b(key|keys|secret|secrets|credential|token|tokens)\b|\b(spend|billing|charge|invoice|payment)\b.{0,60}?([$\£€]\s*\d+|money|budget|usd|eur|gbp|dollar|dollars)\b|\b(money|budget)\b.{0,60}?(spend|billing|charge)\b|credential|secret\s+leak|(?:leak|expose|rotate)\b.{0,20}?\bapi\s*key\b|(?:rm|restart|reboot|wipe|destroy|deploy|redeploy|upgrade|migrate)\b.{0,40}?\b(station|o1|scaleblade)\b|\b(station|o1|scaleblade)\b.{0,40}?\b(?:nomad|deploy|delete|drop|restart|reboot|wipe|destroy|rm|migrate|upgrade)\b)/is;
   function isDangerousApproval(text) {
     return DANGEROUS_APPROVAL.test(String(text ?? ""));
+  }
+  // A persisted question may predate the q.dangerous field; recompute from its text so old
+  // dangerous questions still keep the once-only guard and can never write a standing mandate.
+  function dangerousFlag(q) {
+    return q.dangerous ?? isDangerousApproval(q.question ?? q.text ?? "");
   }
 
   async function ask(o) {
@@ -174,6 +179,8 @@ export function createCore() {
     // never stands in for the button's standing-approval line (that boundary is the owner's alone).
     let index = a.index;
     let typedCapped = false;
+    // Compute once: dangerous status decides both the typed cap and the button-cap below.
+    const dangerous = dangerousFlag(q);
     if (a.text?.trim()) {
       const t = a.text.trim();
       // Label first (finding 6), and only a bare number counts as a number (not "2.", "7" out of range).
@@ -188,11 +195,17 @@ export function createCore() {
         if (q.approve) return "That is not one of the options; reply with its number or exact text.";
         index = undefined;
       }
-      if (q.approve && index === 1 && !q.dangerous) {
+      if (q.approve && index === 1 && !dangerous) {
         index = 0;
         typedCapped = true;
       }
-
+    }
+    // Dangerous approvals: never deliver "Always allow" as a standing permission, whether from a
+    // button click or a typed answer. Index 1 ("Always allow") is capped to index 0 ("Approve once");
+    // index 2 ("No") is left as a denial.
+    if (q.approve && index === 1 && dangerous && q.options[index] !== "No") {
+      index = 0;
+      typedCapped = Boolean(a.text?.trim());
     }
     const said = index !== undefined ? q.options[index] : a.text?.trim();
     if (!said) return a.text ? "That is not one of the options; reply with its number or exact text." : "The answer is empty.";
@@ -200,11 +213,14 @@ export function createCore() {
     writeJson(qfile(id), q);
     // Only this line, reached only by the owner's button, ever widens what is allowed without asking.
     // A typed "Always allow" is capped to approve-once above, so it cannot reach this write.
-    if (q.approve && a.index === 1 && !q.dangerous)
+    if (q.approve && a.index === 1 && !dangerous)
       fs.appendFileSync(join(HOME, "MANDATES.md"), `- ${new Date().toISOString().slice(0, 10)} ${q.agent}: ${q.question.replace(/\s+/g, " ").slice(0, 400)}\n`);
     for (const c of channels) if (q.refs?.[c.name]) c.settle?.(q, q.refs[c.name], said).catch(() => {});
     await deliver(q.agent, "owner", `[The owner answered your question ${id}]\nQuestion: ${q.question}\nAnswer: ${said}`, { via: via ?? channels[0]?.name });
-    if (typedCapped) return `Sent to ${q.agent}: ${said} — a standing approval can only be recorded from the button, so this was treated as ${q.options[0]}.`;
+    if (typedCapped)
+      return dangerous
+        ? `Sent to ${q.agent}: ${said} — dangerous actions never grant a standing approval, so this was treated as ${q.options[0]}.`
+        : `Sent to ${q.agent}: ${said} — a standing approval can only be recorded from the button, so this was treated as ${q.options[0]}.`;
     return `Sent to ${q.agent}: ${said}`;
   }
 

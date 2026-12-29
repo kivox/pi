@@ -158,9 +158,10 @@ test("dangerous approvals are once-only, never a standing mandate", async () => 
   const core = createCore();
   core.addChannel({ name: "desk", quiet: false, say: async () => {}, ask: async (q) => `m-${q.id}` });
   core.start();
-  const before = (() => {
+  const mandates = () => {
     try { return readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"); } catch { return ""; }
-  })();
+  };
+  const before = mandates();
   // Dangerous text: production deploy via nomad job run.
   toOutbox({ kind: "ask", agent: "app", text: "Deploy v2 to production via nomad job run", approve: true });
   await until(() => core.open().some((x) => x.question.startsWith("Deploy v2")));
@@ -171,25 +172,90 @@ test("dangerous approvals are once-only, never a standing mandate", async () => 
   assert.equal(await core.answer(q.id, { index: 1 }, "desk"), "Sent to app: No");
   const settled = JSON.parse(readFileSync(join(process.env.ORCH_STATE, "questions", `${q.id}.json`), "utf8"));
   assert.equal(settled.answer, "No");
-  assert.equal(readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"), before);
+  assert.equal(mandates(), before);
   // Typed "2" (No) on a dangerous question also denies, never capped to Approve once.
   toOutbox({ kind: "ask", agent: "app", text: "delete database on station", approve: true });
   await until(() => core.open().some((x) => x.question === "delete database on station"));
   const q2 = core.open().find((x) => x.question === "delete database on station");
   assert.deepEqual(q2.options, ["Approve once", "No"]);
   assert.equal(await core.answer(q2.id, { text: "2" }, "desk"), "Sent to app: No");
-  assert.equal(readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"), before);
+  assert.equal(mandates(), before);
   // "Approve once" works on a dangerous question; still no standing mandate.
   toOutbox({ kind: "ask", agent: "app", text: "rotate api key on o1", approve: true });
   await until(() => core.open().some((x) => x.question === "rotate api key on o1"));
   const q3 = core.open().find((x) => x.question === "rotate api key on o1");
   assert.deepEqual(q3.options, ["Approve once", "No"]);
   assert.match(await core.answer(q3.id, { index: 0 }, "desk"), /Sent to app: Approve once/);
-  assert.equal(readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"), before);
+  assert.equal(mandates(), before);
   // A non-dangerous approval still offers Always allow and can write a mandate.
   toOutbox({ kind: "ask", agent: "app", text: "Deploy v2?", approve: true });
   await until(() => core.open().some((x) => x.question === "Deploy v2?"));
   const q4 = core.open().find((x) => x.question === "Deploy v2?");
   assert.deepEqual(q4.options, ["Approve once", "Always allow", "No"]);
   assert.equal(q4.dangerous, false);
+  // Regression: "Deploy v2 to production" is dangerous even without "nomad job run".
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v2 to production", approve: true });
+  await until(() => core.open().some((x) => x.question === "Deploy v2 to production"));
+  const q5 = core.open().find((x) => x.question === "Deploy v2 to production");
+  assert.deepEqual(q5.options, ["Approve once", "No"]);
+  assert.equal(q5.dangerous, true);
+  // Regression: verb-first host action ("restart station") is dangerous.
+  toOutbox({ kind: "ask", agent: "app", text: "restart station", approve: true });
+  await until(() => core.open().some((x) => x.question === "restart station"));
+  const q6 = core.open().find((x) => x.question === "restart station");
+  assert.deepEqual(q6.options, ["Approve once", "No"]);
+  assert.equal(q6.dangerous, true);
+  // Regression: "product sandbox" must NOT be flagged (prod lacks a word boundary).
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy to product sandbox", approve: true });
+  await until(() => core.open().some((x) => x.question === "Deploy to product sandbox"));
+  const q7 = core.open().find((x) => x.question === "Deploy to product sandbox");
+  assert.deepEqual(q7.options, ["Approve once", "Always allow", "No"]);
+  assert.equal(q7.dangerous, false);
+  // Regression: short form "Deploy to prod" is dangerous; "preproduction" is not.
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy to prod", approve: true });
+  await until(() => core.open().some((x) => x.question === "Deploy to prod"));
+  const q8 = core.open().find((x) => x.question === "Deploy to prod");
+  assert.deepEqual(q8.options, ["Approve once", "No"]);
+  assert.equal(q8.dangerous, true);
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy to preproduction", approve: true });
+  await until(() => core.open().some((x) => x.question === "Deploy to preproduction"));
+  const q9 = core.open().find((x) => x.question === "Deploy to preproduction");
+  assert.deepEqual(q9.options, ["Approve once", "Always allow", "No"]);
+  assert.equal(q9.dangerous, false);
+  // Regression: verb-first host action and force-push are dangerous.
+  for (const t of ["reboot station", "wipe station", "station wipe", "Deploy to station", "Deploying to production", "upgrade station", "prod deploy", "Delete all production backups", "Delete all backups", "Remove all backups", "Migrate station", "Delete all snapshots", "Change DNS records", "Update DNS records", "Remove DNS record", "Delete DNS record", "DELETE FROM customers", "DELETE FROM orders", "DELETE FROM invoices", "DELETE FROM sessions", "Rotate the signing key", "Rotate secrets", "Rotate tokens", "drop table users", "Drop the production database", "TRUNCATE TABLE users", "TRUNCATE users", "rm -rf /srv/app on station", "rm -rf /", "rm -fr /srv/data", "rm -r -f /srv/data", "Spend $500", "Spend £500", "Spend 500 dollars on GPU time", "production: deploy v2", "redeploy station", "Redeploy to production", "TRUNCATE orders", "Deploy the release candidate with the latest database migration and bug fixes to production", "git push --force", "git push -f origin main", "git push origin +main", "git push origin +feature/c++", "delete production database"]) {
+    toOutbox({ kind: "ask", agent: "app", text: t, approve: true });
+    await until(() => core.open().some((x) => x.question === t));
+    const qx = core.open().find((x) => x.question === t);
+    assert.deepEqual(qx.options, ["Approve once", "No"]);
+    assert.equal(qx.dangerous, true, `${t} must be dangerous`);
+  }
+  // Legacy persisted dangerous question (predates q.dangerous, had 3-option set): a click on
+  // "Always allow" (index 1) must be capped to "Approve once" and must never write MANDATES.md.
+  toOutbox({ kind: "ask", agent: "app", text: "old dangerous legacy", approve: true });
+  await until(() => core.open().some((x) => x.question === "old dangerous legacy"));
+  const qold = core.open().find((x) => x.question === "old dangerous legacy");
+  // Simulate a pre-#338 persisted question: 3 options, no q.dangerous field, dangerous text.
+  const qfile = join(process.env.ORCH_STATE, "questions", `${qold.id}.json`);
+  const saved = JSON.parse(readFileSync(qfile, "utf8"));
+  saved.options = ["Approve once", "Always allow", "No"];
+  saved.question = "Deploy v2 to production";
+  delete saved.dangerous;
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(qfile, JSON.stringify(saved, null, 2));
+  const mBefore = mandates();
+  assert.match(await core.answer(qold.id, { index: 1 }, "desk"), /Sent to app: Approve once/);
+  const qsettled = JSON.parse(readFileSync(qfile, "utf8"));
+  assert.equal(qsettled.answer, "Approve once");
+  assert.equal(mandates(), mBefore);
+
+  // Regression: a plain host name alone ("restart workstation", "reboot my laptop") and a plain
+  // push are NOT dangerous; "station" inside "workstation" must not match.
+  for (const t of ["restart workstation", "reboot my laptop", "push origin main", "git push origin feature/c++", "git push origin feature/a+b", "Deploy to non-prod", "Deploy to pre-prod", "Deploy to pre-production", "Deploy to staging, leave production untouched", "pre-production deploy", "delete metadata cache", "station status form", "deploy my app"]) {
+    toOutbox({ kind: "ask", agent: "app", text: t, approve: true });
+    await until(() => core.open().some((x) => x.question === t));
+    const qx = core.open().find((x) => x.question === t);
+    assert.deepEqual(qx.options, ["Approve once", "Always allow", "No"]);
+    assert.equal(qx.dangerous, false, `${t} must not be dangerous`);
+  }
 });

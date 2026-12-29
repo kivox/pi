@@ -321,12 +321,20 @@ export function create(core, o, deps = {}) {
       }
     },
     async ask(q) {
-      const styles = [ButtonStyle.Success, ButtonStyle.Primary, ButtonStyle.Danger];
+      const styleFor = (x, i) => {
+        if (!q.approve) return ButtonStyle.Secondary;
+        const label = String(x).toLowerCase();
+        if (label === "no" || label.startsWith("no ")) return ButtonStyle.Danger;
+        if (label.includes("approve once")) return ButtonStyle.Success;
+        if (label.includes("always allow")) return ButtonStyle.Primary;
+        const fallback = [ButtonStyle.Success, ButtonStyle.Primary, ButtonStyle.Danger];
+        return fallback[i] ?? ButtonStyle.Secondary;
+      };
       const buttons = q.options.map((x, i) =>
         new ButtonBuilder()
           .setCustomId(`q:${q.id}:${i}`)
           .setLabel(redact(x).slice(0, 78))
-          .setStyle(q.approve ? styles[i] : ButtonStyle.Secondary),
+          .setStyle(styleFor(x, i)),
       );
       // Up to five options are buttons; more becomes a select menu (Discord caps both rows and menus at 25 entries).
       let row;
