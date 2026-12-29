@@ -21,4 +21,6 @@ Code is in the package; everything personal is in `ORCHESTRA_HOME` (default `~/o
 
 Channel modules return `name`, `quiet`, `start()`, `say(agent, text, {replyTo})`, `ask(question)`, and optionally `settle(question, ref, answer)` and `stop()`. They must check the sender against the owner's ids before calling `core.deliver` or `core.answer`: whoever passes that check controls every agent.
 
+Task-kind routing (what to use when): `~/orchestra/harness/task-routing.md`.
+
 The parts talk through files: `inbox/NAME/*.json` to an orchestrator, `outbox/*.json` from it. Write to a temporary name and rename. `loop.json` holds the work rounds, `cool/` the parked models and seats.
