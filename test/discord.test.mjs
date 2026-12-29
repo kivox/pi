@@ -4,7 +4,7 @@ import { ChannelType, Collection, MessageFlags } from "discord.js";
 import { create } from "../daemon/channels/discord.mjs";
 import { commands, slash } from "../daemon/discord-commands.mjs";
 import { card, format, messageText, preview, summary } from "../daemon/discord-format.mjs";
-import { mention, pingOnSay, publish, reconcile, renderBoard, syncCards } from "../daemon/discord-layout.mjs";
+import { mention, pingOnSay, publish, publishUtilisation, reconcile, renderBoard, renderUtilisation, syncCards } from "../daemon/discord-layout.mjs";
 
 const save = () => {};
 test("Discord migrates only scoped channels and archives and restores by ID", async () => {
@@ -197,6 +197,54 @@ test("Discord does not repost the board on transient edit failures", async () =>
     send: () => assert.fail("duplicate"),
   };
   await assert.rejects(publish(hq, { board: "42" }, save, "new"), /offline/);
+});
+test("Discord utilisation renders live/wait seats, providers and idle quota", () => {
+  const availability = {
+    generated_at: Math.round(Date.now() / 1000) - 30,
+    seats: {
+      codex1: { state: "live", windows: [{ name: "5h", used_pct: 15, resets_at: 1 }, { name: "weekly", used_pct: 12, resets_at: 2 }], checked_at: 0, ok: true },
+      claude4: { state: "live", windows: [{ name: "5h", used_pct: 0, resets_at: 3 }], checked_at: 0, ok: true },
+      agy3: { state: "wait", windows: [], checked_at: 0 },
+    },
+    providers: { acumen: { working: 1, failing: 0 }, qwencloud: { working: 0, failing: 11 } },
+  };
+  const out = renderUtilisation("live codex1 5h 85% left, resets 16:10Z | weekly 88% left\nwait agy3 weekly used up\nlive claude4 5h 100% left, resets ?", availability);
+  assert.ok(out.includes("**Utilisation**"), out);
+  assert.ok(out.includes("avail refreshed 30s ago"), out);
+  assert.ok(out.includes("**Live** 2:"), out);
+  assert.ok(out.includes("codex1 5h 85% left"), out);
+  assert.ok(out.includes("claude4 5h 100% left"), out);
+  assert.ok(out.includes("**Wait** 1:"), out);
+  assert.ok(out.includes("agy3 weekly used up"), out);
+  assert.ok(out.includes("**Providers** 1 working, 11 failing · worst: qwencloud"), out);
+  assert.ok(out.includes("**Idle quota**: claude4"), out);
+});
+test("Discord utilisation publishes once, skips unchanged, edits on change", async () => {
+  const sent = [], edits = [];
+  const hq = {
+    send: (d) => { sent.push(d.content); return { id: String(sent.length), async pin() {} }; },
+    messages: { edit: (id, d) => { edits.push([id, d.content]); return {}; }, fetch: () => {} },
+  };
+  const state = {};
+  await publishUtilisation(hq, state, save, "first");
+  await publishUtilisation(hq, state, save, "first"); // unchanged -> no send/edit
+  await publishUtilisation(hq, state, save, "second"); // changed -> edit
+  assert.equal(sent.length, 1, JSON.stringify(sent));
+  assert.equal(edits.length, 1, JSON.stringify(edits));
+  assert.equal(state.utilisation, "1");
+  assert.equal(state.utilisationContent, "second");
+});
+test("Discord utilisation resends when its pinned message is deleted", async () => {
+  const sent = [];
+  const hq = {
+    send: (d) => { sent.push(d.content); return { id: String(sent.length), async pin() {} }; },
+    messages: { edit: () => { assert.fail("no edit expected"); }, fetch: () => { throw Object.assign(new Error("deleted"), { code: 10008 }); } },
+  };
+  const state = { utilisation: "99", utilisationContent: "unchanged" };
+  await publishUtilisation(hq, state, save, "unchanged"); // content same, message gone -> resend
+  assert.equal(sent.length, 1, JSON.stringify(sent));
+  assert.equal(state.utilisationContent, "unchanged");
+  assert.notEqual(state.utilisation, "99");
 });
 test("Discord completion hides pending approvals and omission never grants one", async () => {
   const core = {

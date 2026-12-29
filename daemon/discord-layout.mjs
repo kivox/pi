@@ -204,6 +204,59 @@ export async function publish(hq, s, save, content) {
   s.board = (await hq.send({ content, flags: MessageFlags.SuppressNotifications })).id;
   save();
 }
+
+export function renderUtilisation(seatsText, availability) {
+  const avail = availability ?? readJson(join(STATE, "availability.json"), { seats: {}, providers: {}, generated_at: 0 });
+  const nowSec = Math.round(Date.now() / 1000);
+  const age = avail.generated_at ? nowSec - avail.generated_at : null;
+  const lines = ["**Utilisation**"];
+  if (age != null) lines.push(`avail refreshed ${age}s ago`);
+  const live = [], wait = [];
+  for (const line of seatsText.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    if (t.startsWith("live ")) live.push(t.slice(5));
+    else if (t.startsWith("wait ")) wait.push(t.slice(5));
+  }
+  lines.push(`**Live** ${live.length}: ${live.join(" · ")}`.slice(0, 700));
+  if (wait.length) lines.push(`**Wait** ${wait.length}: ${wait.join(" · ")}`.slice(0, 700));
+  const prov = avail.providers || {};
+  const working = Object.values(prov).reduce((a, b) => a + (b.working || 0), 0);
+  const failing = Object.values(prov).reduce((a, b) => a + (b.failing || 0), 0);
+  const bad = Object.entries(prov).filter(([, b]) => (b.failing || 0) > (b.working || 0)).map(([n]) => n);
+  lines.push(`**Providers** ${working} working, ${failing} failing${bad.length ? ` · worst: ${bad.slice(0, 4).join(", ")}` : ""}`);
+  const idle = [];
+  for (const [s, r] of Object.entries(avail.seats || {})) {
+    if (r.state !== "live") continue;
+    if (r.windows && r.windows.length && r.windows.every((w) => (w.used_pct ?? 100) === 0)) idle.push(s);
+  }
+  if (idle.length) lines.push(`**Idle quota**: ${idle.join(", ")}`);
+  return lines.filter(Boolean).join("\n").slice(0, 1990);
+}
+
+export async function publishUtilisation(hq, s, save, content) {
+  const key = "utilisation";
+  if (s[key]) {
+    try {
+      if (s[`${key}Content`] === content) {
+        await hq.messages.fetch({ message: s[key], force: true });
+        return;
+      }
+      await hq.messages.edit(s[key], { content });
+      s[`${key}Content`] = content;
+      save();
+      return;
+    } catch (e) {
+      if (e.code !== 10008) throw e;
+      delete s[key];
+    }
+  }
+  const m = await hq.send({ content, flags: MessageFlags.SuppressNotifications });
+  s[key] = m.id;
+  s[`${key}Content`] = content;
+  save();
+  try { await m.pin("Orchestra seat and provider utilisation board"); } catch { /* pin best-effort */ }
+}
 export async function refresh(core, layout, g, s, save) {
   const data = snapshot(s.cursor);
   const status = {};
@@ -233,6 +286,11 @@ export async function refresh(core, layout, g, s, save) {
     );
   } catch (e) {
     core.log("discord board", e.code ?? e.name);
+  }
+  try {
+    await publishUtilisation(layout.rooms["COMMAND/hq"], s, save, renderUtilisation(await core.command("seats")));
+  } catch (e) {
+    core.log("discord utilisation", e.code ?? e.name);
   }
   if (!data.missing) await syncCards(g, layout.projects, s, save, data);
 }
