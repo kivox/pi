@@ -75,10 +75,14 @@ const install = async (state, models, allow) => {
 
 const ctx = () => ({
   sessionManager: { getSessionId: () => "s1" },
+  // Mirror the real ModelRegistry facade (model-registry.js): it exposes getAvailable(), NOT
+  // getAvailableSnapshot() (that is on the internal runtime). Providing only getAvailable() makes
+  // these tests a regression guard: if parkProvider calls a method the facade lacks, parking does
+  // nothing and the park assertions below fail.
   modelRegistry: {
     find: (pr, id) => baseModels[`${pr}/${id}`] ?? null,
     hasConfiguredAuth: () => true,
-    getAvailableSnapshot: () => Object.values(baseModels),
+    getAvailable: () => Object.values(baseModels),
   },
 });
 const req = { model: { provider: "auto", id: "smart" }, thinkingLevel: "off", reason: "user", messages: [{ role: "user", content: "hello" }] };

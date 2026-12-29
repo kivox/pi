@@ -151,12 +151,12 @@ const logRefusal = (key: string, reason: string, est: number): void => {
 // Park every physical model of a provider so no session slips through on a sibling.
 const parkProvider = (provider: string, err: string, ctx: ExtensionContext): void => {
   try {
-    // getAvailableSnapshot is an optional runtime capability absent from the base ModelRegistry type.
-    // SAFETY: the cast only narrows to an optional zero-arg snapshot getter; the real registry implements
-    // it (runner.js), and a missing method is handled by the `?.()` fallback to an empty list.
-    const reg = ctx.modelRegistry as unknown as { getAvailableSnapshot?: () => unknown[] };
-    for (const m of reg.getAvailableSnapshot?.() ?? []) {
-      const mm = m as { provider: string; id: string };
+    // ctx.modelRegistry is the ModelRegistry facade, which exposes getAvailable(). The internal
+    // runtime's getAvailableSnapshot() is NOT on the facade — calling it returned undefined and
+    // silently parked NOTHING in the real runtime (the test mocks masked this by stubbing
+    // getAvailableSnapshot directly). Use the typed method the facade actually exposes.
+    const models = ctx.modelRegistry.getAvailable() as readonly { provider: string; id: string }[];
+    for (const mm of models) {
       if (mm.provider === provider) park(`${mm.provider}/${mm.id}`, err);
     }
   } catch {}
@@ -246,14 +246,19 @@ const refuseMetered = (
   reason = "cap-reached",
   notified?: { cap: number; scope: "daily" | "per-model"; model?: string },
 ): Candidate => {
-  parkProvider(split(candidate.key)[0], `until ${untilMidnight} UTC ${message}`, ctx);
+  const refusedProvider = split(candidate.key)[0];
+  parkProvider(refusedProvider, `until ${untilMidnight} UTC ${message}`, ctx);
   logRefusal(candidate.key, reason, est);
   // Report the effective cap that was breached, never a raw invalid value like "abc".
   if (reason === "cap-reached") {
     const n = notified ?? { cap: effCapFor(entry, CAP), scope: "daily" as const };
     notifyCapReached(n.cap, n.scope, n.model);
   }
-  const fallback = affordableFallback(pool, need, readSpend(), allowed, CAP);
+  // Exclude the refused provider explicitly (defence in depth): even if a cooldown write failed,
+  // a sibling of the refused provider must not be selectable. affordableFallback also skips parked
+  // models, but that relies on the park having been written; this does not.
+  const fallbackPool = pool.filter((c) => split(c.key)[0] !== refusedProvider);
+  const fallback = affordableFallback(fallbackPool, need, readSpend(), allowed, CAP);
   if (!fallback) throw new Error(`${message}; every model in this route is metered and refused; metered providers are refused until tomorrow 00:00 UTC`);
   return { ...fallback, rank: pool.findIndex((c) => c.key === fallback.key) };
 };
@@ -316,6 +321,27 @@ const spendGuard = async (
     const overGlobal = sp.usd + est > CAP;
     const overEntry = (sp.byModel[candidate.key] ?? 0) + est > effCap;
     if (!overGlobal && !overEntry) {
+      // Recheck parking UNDER the lock: pick checked parking before this call waited for the lock,
+      // so a concurrent session may have parked this candidate's provider in the meantime. A parked
+      // candidate must not be approved even though it is within caps — refuse and fall back instead.
+      if (parked(candidate.key)) {
+        const untilMidnight = untilMidnightUTC();
+        const fallback = refuseMetered(
+          ctx,
+          candidate,
+          est,
+          entry,
+          allowed,
+          pool,
+          need,
+          untilMidnight,
+          `${candidate.key} is parked (a concurrent session reached the spend cap); refused until tomorrow 00:00 UTC`,
+          "cap-reached",
+          { cap: CAP, scope: "daily" },
+        );
+        accountFallbackSpend(fallback, need);
+        return fallback;
+      }
       sp.usd += est;
       sp.byModel[candidate.key] = (sp.byModel[candidate.key] ?? 0) + est;
       if (!writeSpend(sp)) throw new Error(`could not record metered spend for ${candidate.key}; spending stopped`);

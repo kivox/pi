@@ -38,10 +38,11 @@ const routes = (models) => ({
 
 const ctx = () => ({
   sessionManager: { getSessionId: () => "s1" },
+  // Mirror the real ModelRegistry facade: it exposes getAvailable(), NOT getAvailableSnapshot().
   modelRegistry: {
     find: (pr, id) => baseModels[`${pr}/${id}`] ?? null,
     hasConfiguredAuth: () => true,
-    getAvailableSnapshot: () => Object.values(baseModels),
+    getAvailable: () => Object.values(baseModels),
   },
 });
 const req = { model: { provider: "auto", id: "smart" }, thinkingLevel: "off", reason: "user", messages: [{ role: "user", content: "hello" }] };
