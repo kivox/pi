@@ -65,7 +65,7 @@ export async function slash(i, core, owners, via) {
     const text = target ? `${target.author?.username ?? "?"}: ${redact(target.content ?? "(empty)")}` : "";
     let result;
     if (word === "Remind me about this") {
-      const r = await core.command("remind", `now ${target?.content ?? ""}`);
+      const r = await core.command("remind", `now ${redact(target?.content ?? "")}`);
       result = r ?? "Reminder set.";
     } else {
       const r = await core.command("add", `${text.slice(0, 80)}`);
