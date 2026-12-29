@@ -297,8 +297,23 @@ test("Discord renders an A2UI surface as markdown through say()", async () => {
   assert.ok(mt.includes("Live board snapshot (first 12 cards)"), mt);
   assert.ok(mt.includes("313") && mt.includes("harness") && mt.includes("doing"), mt);
   assert.ok(mt.includes("430") && mt.includes("suite") && mt.includes("done"), mt);
+  // Container components (root Column) render no text of their own — no "[Column]" junk line.
+  assert.ok(!mt.includes("[Column]"), mt);
+  // Table headers use author-provided labels (Card, Project, Col), not raw keys (id, project, col).
+  assert.ok(mt.includes("Card") && mt.includes("Project") && mt.includes("Col"), mt);
+  assert.ok(!mt.includes("| id |"), mt);
   // Row titles are extra row data, not inline table columns (they live in the full-report attachment).
   assert.ok(!mt.includes("Use the rest of the API"), mt);
+});
+
+test("Discord falls back to plain text when a surface renders nothing", async () => {
+  const { channel, sent } = fakeDiscord();
+  // A surface with no root renders nothing; plain text must be used instead of the "—" placeholder.
+  const surface = [{ createSurface: { surfaceId: "x", components: [] } }];
+  await channel.say("app", "hello owner", { surface, route: "COMMAND/results" });
+  const mt = messageText(sent[0]);
+  assert.ok(mt.includes("hello owner"), mt);
+  assert.ok(!mt.includes("—"), mt);
 });
 
 function fakeDiscord() {

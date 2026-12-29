@@ -114,7 +114,8 @@ export function create(core, o, deps = {}) {
     text = redact(text);
     const previous = result && state.results?.[agent];
     const raw = text || status;
-    let body = surface.length ? surfaceToMarkdown(surface) || raw : raw;
+    const rendered = surface.length ? surfaceToMarkdown(surface) : "";
+    let body = rendered ? rendered : raw;
     let payload;
     try {
       body = surface.length ? body : (format(raw, Date.now()) || status);

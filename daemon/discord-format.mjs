@@ -92,7 +92,8 @@ export function surfaceToMarkdown(messages) {
       seen.add(cid);
       const c = comps[cid];
       if (!c) return;
-      out.push(renderOne(c));
+      const rendered = renderOne(c);
+      if (rendered) out.push(rendered);
       switch (c.component) {
         case "Column": case "List": case "Row":
           (c.children || []).forEach(walk);
@@ -111,13 +112,15 @@ export function surfaceToMarkdown(messages) {
     walk(root.id);
     out.push("");
   }
-  return (out.join("\n").trimEnd() || "—");
+  return out.join("\n").trimEnd();
 }
 
 function renderOne(c) {
   const t = c.component;
   const label = (x) => (typeof x === "string" ? x : String(x ?? ""));
   switch (t) {
+    case "Column": case "List": case "Row": case "Card": case "Tabs": case "Modal":
+      return "";
     case "Text": return c.text ?? "";
     case "Divider": return "---";
     case "Button": return `**[${label(c.label ?? c.text)}]**`;
@@ -142,13 +145,15 @@ function renderOne(c) {
 }
 
 function tableMarkdown(c) {
-  const cols = (c.columns || []).map((x) => x.key ?? x.label ?? String(x));
-  if (!cols.length) return "";
-  const rows = (c.rows || []).map((r) => cols.map((k) => String(r[k] ?? "")));
-  const all = [cols, ...rows];
-  const width = cols.map((_, i) => Math.max(...all.map((row) => (row[i] || "").length)));
+  const columns = c.columns || [];
+  if (!columns.length) return "";
+  const keys = columns.map((x) => x.key ?? String(x));
+  const headers = columns.map((x, i) => x.label ?? keys[i]);
+  const rows = (c.rows || []).map((r) => keys.map((k) => String(r[k] ?? "")));
+  const all = [headers, ...rows];
+  const width = headers.map((_, i) => Math.max(...all.map((row) => (row[i] || "").length)));
   const pad = (row) => row.map((cell, i) => cell.padEnd(width[i])).join(" | ");
-  return "| " + pad(cols) + " |\n| " + cols.map((_, i) => "-".repeat(width[i])).join(" | ") + " |\n" + rows.map((r) => "| " + pad(r) + " |").join("\n");
+  return "| " + pad(headers) + " |\n| " + headers.map((_, i) => "-".repeat(width[i])).join(" | ") + " |\n" + rows.map((r) => "| " + pad(r) + " |").join("\n");
 }
 
 // Keep the next action visible even when the details belong in Full report.
