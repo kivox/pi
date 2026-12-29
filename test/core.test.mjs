@@ -153,3 +153,43 @@ test("a typed answer by number or exact label settles like the button, but never
   await core.answer(q2.id, { text: "green" }, "desk");
   assert.equal(JSON.parse(readFileSync(join(process.env.ORCH_STATE, "questions", `${q2.id}.json`), "utf8")).answer, "green");
 });
+
+test("dangerous approvals are once-only, never a standing mandate", async () => {
+  const core = createCore();
+  core.addChannel({ name: "desk", quiet: false, say: async () => {}, ask: async (q) => `m-${q.id}` });
+  core.start();
+  const before = (() => {
+    try { return readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"); } catch { return ""; }
+  })();
+  // Dangerous text: production deploy via nomad job run.
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v2 to production via nomad job run", approve: true });
+  await until(() => core.open().some((x) => x.question.startsWith("Deploy v2")));
+  const q = core.open().find((x) => x.question.startsWith("Deploy v2"));
+  assert.deepEqual(q.options, ["Approve once", "No"]);
+  assert.equal(q.dangerous, true);
+  // "No" by button denies; MANDATES untouched.
+  assert.equal(await core.answer(q.id, { index: 1 }, "desk"), "Sent to app: No");
+  const settled = JSON.parse(readFileSync(join(process.env.ORCH_STATE, "questions", `${q.id}.json`), "utf8"));
+  assert.equal(settled.answer, "No");
+  assert.equal(readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"), before);
+  // Typed "2" (No) on a dangerous question also denies, never capped to Approve once.
+  toOutbox({ kind: "ask", agent: "app", text: "delete database on station", approve: true });
+  await until(() => core.open().some((x) => x.question === "delete database on station"));
+  const q2 = core.open().find((x) => x.question === "delete database on station");
+  assert.deepEqual(q2.options, ["Approve once", "No"]);
+  assert.equal(await core.answer(q2.id, { text: "2" }, "desk"), "Sent to app: No");
+  assert.equal(readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"), before);
+  // "Approve once" works on a dangerous question; still no standing mandate.
+  toOutbox({ kind: "ask", agent: "app", text: "rotate api key on o1", approve: true });
+  await until(() => core.open().some((x) => x.question === "rotate api key on o1"));
+  const q3 = core.open().find((x) => x.question === "rotate api key on o1");
+  assert.deepEqual(q3.options, ["Approve once", "No"]);
+  assert.match(await core.answer(q3.id, { index: 0 }, "desk"), /Sent to app: Approve once/);
+  assert.equal(readFileSync(join(process.env.ORCHESTRA_HOME, "MANDATES.md"), "utf8"), before);
+  // A non-dangerous approval still offers Always allow and can write a mandate.
+  toOutbox({ kind: "ask", agent: "app", text: "Deploy v2?", approve: true });
+  await until(() => core.open().some((x) => x.question === "Deploy v2?"));
+  const q4 = core.open().find((x) => x.question === "Deploy v2?");
+  assert.deepEqual(q4.options, ["Approve once", "Always allow", "No"]);
+  assert.equal(q4.dangerous, false);
+});

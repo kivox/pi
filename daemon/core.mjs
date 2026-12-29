@@ -119,23 +119,40 @@ export function createCore() {
       .map((f) => readJson(join(STATE, "questions", f)))
       .filter((q) => q && !q.answer)
       .sort((a, b) => a.at - b.at);
+  // Dangerous actions (owner rule, card #338): these may only be approved once, never granted a
+  // standing MANDATES.md permission. Classification is code, not button order: the request text is
+  // treated as data. Unknown/ambiguous cases fall through to the normal approval flow (reviewers
+  // and the owner still decide); the hard floor here is that clearly dangerous actions can never
+  // become a standing approval.
+  const DANGEROUS_APPROVAL =
+    /\b(production\s+deploy|deploy\s+(to\s+)?prod(uction)?|nomad\s+job\s+run|live\s+(db|database)|\bDNS\s+change|delete\s+(data|database|backup|snapshot|volume)|drop\s+(table|database|schema)|force[- ]push|rotate\s+(key|secret|credential|token)|\b(spend|billing|charge|invoice|payment)\b.*\b(money|budget|usd|eur|gbp|dollar)\b|\b(money|budget)\b.*\b(spend|billing|charge)\b|credential|secret\s+leak|api\s*key|anything\s+on\s+(station|o1|scaleblade)|\b(station|o1|scaleblade)\b.*\b(nomad|deploy|delete|drop|restart|reboot|wipe|destroy|rm\b|migrate|upgrade))/i;
+  function isDangerousApproval(text) {
+    return DANGEROUS_APPROVAL.test(String(text ?? ""));
+  }
+
   async function ask(o) {
     // Callers pass options as an array or as one pipe-joined string (bin/owner splits, other callers
     // forget); a joined string as a single option makes every button click answer with all of them at
     // once — normalize before anything else.
     const raw = Array.isArray(o.options) ? o.options : String(o.options ?? "").split("|");
     const options = [...new Set(raw.map((x) => String(x).trim()).filter(Boolean))];
+    const dangerous = !!o.approve && isDangerousApproval(o.text ?? "");
+    if (dangerous) log("ask", `${o.agent}: dangerous approval, once-only (no standing mandate): ${(o.text ?? "").slice(0, 160)}`);
     const q = {
       id: randomBytes(6).toString("hex"),
       agent: o.agent,
       question: o.text,
       // The owner answers from buttons: never a question without them, even when the caller passed none.
+      // Dangerous approvals offer only Approve once / No (owner rule: no standing permission for dangerous actions).
       options: o.approve
-        ? ["Approve once", "Always allow", "No"]
+        ? dangerous
+          ? ["Approve once", "No"]
+          : ["Approve once", "Always allow", "No"]
         : options.length
           ? options.slice(0, 25)
           : (log("ask", `${o.agent}: no options given, injecting defaults`), ["Yes", "No", "Other (I'll reply)"]),
       approve: !!o.approve,
+      dangerous,
       at: Date.now(),
       refs: {},
     };
@@ -171,10 +188,11 @@ export function createCore() {
         if (q.approve) return "That is not one of the options; reply with its number or exact text.";
         index = undefined;
       }
-      if (q.approve && index === 1) {
+      if (q.approve && index === 1 && !q.dangerous) {
         index = 0;
         typedCapped = true;
       }
+
     }
     const said = index !== undefined ? q.options[index] : a.text?.trim();
     if (!said) return a.text ? "That is not one of the options; reply with its number or exact text." : "The answer is empty.";
@@ -182,7 +200,7 @@ export function createCore() {
     writeJson(qfile(id), q);
     // Only this line, reached only by the owner's button, ever widens what is allowed without asking.
     // A typed "Always allow" is capped to approve-once above, so it cannot reach this write.
-    if (q.approve && a.index === 1)
+    if (q.approve && a.index === 1 && !q.dangerous)
       fs.appendFileSync(join(HOME, "MANDATES.md"), `- ${new Date().toISOString().slice(0, 10)} ${q.agent}: ${q.question.replace(/\s+/g, " ").slice(0, 400)}\n`);
     for (const c of channels) if (q.refs?.[c.name]) c.settle?.(q, q.refs[c.name], said).catch(() => {});
     await deliver(q.agent, "owner", `[The owner answered your question ${id}]\nQuestion: ${q.question}\nAnswer: ${said}`, { via: via ?? channels[0]?.name });
