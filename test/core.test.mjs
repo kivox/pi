@@ -248,8 +248,8 @@ test("dangerous approvals are once-only, never a standing mandate", async () => 
   assert.equal(qsettled.answer, "Approve once");
   assert.equal(mandates(), mBefore);
 
-  // Regression: remove/delete gerunds, long noun gap, and remove with database/data nouns are dangerous.
-  for (const t of ["Remove the production database", "Remove all customer data", "Deleting all backups", "Delete every nightly, weekly and monthly production backup", "Removing the snapshot volume", "dropping the database schema"]) {
+  // Regression: remove/delete/truncate gerunds, long noun gap, remove+database/data nouns, plural database nouns are dangerous.
+  for (const t of ["Remove the production database", "Remove all customer data", "Deleting all backups", "Delete every nightly, weekly and monthly production backup", "Removing the snapshot volume", "dropping the database schema", "Truncating the users table", "Delete all production databases"]) {
     toOutbox({ kind: "ask", agent: "app", text: t, approve: true });
     await until(() => core.open().some((x) => x.question === t));
     const qx = core.open().find((x) => x.question === t);
