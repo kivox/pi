@@ -502,3 +502,39 @@ test("reaching exactly the cap parks the provider and alerts the owner", async (
     assert.ok(msg.includes("daily cap"), "the alert cites the daily cap");
   });
 });
+
+test("fallback reaching exactly the cap parks the fallback's provider and alerts", async () => {
+  await serial(async () => {
+    const state = join(home, "state");
+    // metered/m breaches the global cap (usd set so usd+est_m > 10), so metered/m is
+    // refused and the fallback is alt/fb (different provider). Set usd = 10 - est_fb so
+    // that after alt/fb's own estimate is recorded, usd reaches exactly 10: the fallback
+    // must be parked and the owner alerted (at the cap: parked + told).
+    // First learn est_fb by installing only alt/fb and routing once.
+    const def0 = await install(state, ["alt/fb"], [{ key: "alt/fb", capUsd: 100 }]);
+    const res0 = await def0.route(req, ctx());
+    assert.equal(res0.model.id, "fb", "alt/fb is allowlisted and under caps");
+    const estFb = JSON.parse(readFileSync(join(state, "spend.json"), "utf8")).byModel["alt/fb"];
+    assert.ok(estFb > 0, "est_fb recorded");
+    // Now install metered/m + alt/fb; set usd = 10 - estFb so metered/m is over global cap
+    // (usd + est_m > 10) and alt/fb's est lands exactly on the cap.
+    const def = await install(
+      state,
+      ["metered/m", "alt/fb"],
+      [
+        { key: "metered/m", capUsd: 5 },
+        { key: "alt/fb", capUsd: 100 },
+      ],
+    );
+    writeFileSync(join(state, "spend.json"), JSON.stringify({ day: today(), usd: 10 - estFb, byModel: {} }));
+    const res = await def.route(req, ctx());
+    assert.equal(res.model.id, "fb", "alt/fb is the fallback (metered/m over global cap)");
+    // after accounting, usd reaches exactly 10
+    const spend = JSON.parse(readFileSync(join(state, "spend.json"), "utf8"));
+    assert.equal(spend.usd, 10, "usd == CAP after fallback accounting");
+    assert.ok(spend.byModel["alt/fb"] > 0, "alt/fb's estimate recorded");
+    // the fallback's provider must now be parked and the owner alerted
+    const cool = JSON.parse(readFileSync(join(state, "cool", "model__alt_fb.json"), "utf8"));
+    assert.ok(isParkedUntilMidnight(cool.until), "the fallback's provider (alt) is parked at the cap");
+  });
+});

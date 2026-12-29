@@ -276,6 +276,26 @@ const accountFallbackSpend = (fallback: Candidate, need: number): void => {
   s.byModel[fallback.key] = (s.byModel[fallback.key] ?? 0) + fest;
   if (!writeSpend(s)) throw new Error(`could not record metered spend for ${fallback.key}; spending stopped`);
 };
+// After a metered model's spend has been recorded (primary or fallback), if it reached a cap
+// (usd >= CAP or byModel[key] >= the entry's effective cap), park the provider until midnight
+// UTC and notify the owner (scope-aware, global daily breach takes precedence).
+// Shared by the primary approval path and the fallback accounting path (removes duplication).
+const ensureAtCapParked = (ctx: ExtensionContext, key: string, allowed: Map<string, { capUsd?: number }>): void => {
+  const s = readSpend();
+  const effCap = effCapFor(allowed.get(key), CAP);
+  if (s.usd < CAP && (s.byModel[key] ?? 0) < effCap) return;
+  // at least one cap is reached
+  const scope = s.usd >= CAP ? ("daily" as const) : ("per-model" as const);
+  const cap = scope === "daily" ? CAP : effCap;
+  const untilMidnight = untilMidnightUTC();
+  const provider = split(key)[0];
+  parkProvider(
+    provider,
+    `until ${untilMidnight} UTC ${scope === "daily" ? `daily metered spend cap reached ($${CAP}/USD/day)` : `per-model cap $${cap}/USD/day for ${key} reached`}`,
+    ctx,
+  );
+  notifyCapReached(cap, scope, scope === "per-model" ? key : undefined);
+};
 
 // Refuse metered models unless allowlisted and under both caps; otherwise count the estimate live.
 // Falls back to the best healthy model in the pool that still has budget (metered or not),
@@ -316,6 +336,7 @@ const spendGuard = async (
         "unknown price",
       );
       accountFallbackSpend(fallback, need);
+      ensureAtCapParked(ctx, fallback.key, allowed);
       return fallback;
     }
     const overGlobal = sp.usd + est > CAP;
@@ -341,24 +362,15 @@ const spendGuard = async (
         if (!fallback)
           throw new Error(`${candidate.key} is parked (${parkReason(candidate.key) ?? "cooldown active"}); every model in this route is metered and refused`);
         accountFallbackSpend(fallback, need);
+        ensureAtCapParked(ctx, fallback.key, allowed);
         return fallback;
       }
       sp.usd += est;
       sp.byModel[candidate.key] = (sp.byModel[candidate.key] ?? 0) + est;
       if (!writeSpend(sp)) throw new Error(`could not record metered spend for ${candidate.key}; spending stopped`);
-      // At the cap: the call is allowed (it fits), but the provider must now be parked and the
-      // owner told — "at the cap the provider is parked and the owner told".
-      const atCap = sp.usd >= CAP || (sp.byModel[candidate.key] ?? 0) >= effCap;
-      if (atCap) {
-        const untilMidnight = untilMidnightUTC();
-        const scope = sp.usd >= CAP ? ("daily" as const) : ("per-model" as const);
-        parkProvider(
-          split(candidate.key)[0],
-          `until ${untilMidnight} UTC ${scope === "daily" ? `daily metered spend cap reached ($${CAP}/USD/day)` : `per-model cap $${effCap}/USD/day for ${candidate.key} reached`}`,
-          ctx,
-        );
-        notifyCapReached(scope === "daily" ? CAP : effCap, scope, scope === "daily" ? undefined : candidate.key);
-      }
+      // At the cap: the call is allowed (it fits), but the provider must now be parked and
+      // the owner told — "at the cap the provider is parked and the owner told".
+      ensureAtCapParked(ctx, candidate.key, allowed);
       return candidate;
     }
     // Park until tomorrow 00:00 UTC, so a capped provider stays refused across sessions until the UTC day rolls.
@@ -382,6 +394,7 @@ const spendGuard = async (
       overGlobal ? { cap: CAP, scope: "daily" as const } : { cap: effCap, scope: "per-model" as const, model: candidate.key },
     );
     accountFallbackSpend(fallback, need);
+    ensureAtCapParked(ctx, fallback.key, allowed);
     return fallback;
   });
 };
