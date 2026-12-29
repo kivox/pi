@@ -2,6 +2,8 @@
 # kb - shared memory for all orchestrators, on an OpenViking server (needs the ov command).
 #   kb ask "question"            what is known, as one digest with viking:// sources
 #   kb find "words" [N]          ranked hits      kb read URI      print one document
+#                                (falls back to resources-only when the unscoped top N is
+#                                 all memories — see #504; --resource skips that step)
 #   kb add TITLE [FILE]          save a note from FILE or stdin (decision, root cause, measurement, how-to)
 #   kb sync                      push changed charters, states and field guides (run by orchestra-models.timer)
 set -euo pipefail
@@ -25,11 +27,25 @@ clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1
   fi; }
 case ${1:-} in
   ask) timeout 30 ov search "${2:?question}" --mode context;;
-  find) timeout 30 ov find "${2:?words}" -n "${3:-8}";;
+  find) KB_N="${3:-8}"; KB_Q="${2:?words}"; KB_FLAG="${4:-}"
+       # `|| true` so a failed ov (set -e) still prints its own diagnostic instead of
+       # vanishing with the assignment's exit status.
+       KB_OUT=$(timeout 30 ov find "$KB_Q" -n "$KB_N" 2>&1) || KB_RC=$?
+       printf '%s\n' "$KB_OUT"
+       # Memories often fill every top-N slot for a project-fact question, hiding the
+       # research file that answers it (measured 28 Dec: 7 of 10 harness questions had
+       # 1-7 memory hits; scoping to resources lifted 3/10 -> 5/10). Retry scoped when
+       # the unscoped pass found no resource at all. `kb ask` is still the memory path.
+       # Here-string, not a pipe: `grep -q` exits on the first match, SIGPIPEs printf,
+       # and under pipefail that read as "no resource" and fired a bogus retry.
+       if [ "$KB_FLAG" != "--resource" ] && [ -z "${KB_RC:-}" ] && ! grep -q 'resource ·' <<<"$KB_OUT"; then
+         printf '\n[kb: no resources in the top %s, retrying scoped to resources]\n' "$KB_N" >&2
+         timeout 30 ov find "$KB_Q" -n "$KB_N" --context-type resource 2>&1
+       fi;;
   read) timeout 30 ov read "${2:?uri}";;
   add) t=$(mktemp -p "$HOME/.cache/orchestra/tmp"); trap 'rm -f "$t"' EXIT; { printf '# %s\n\n%s, by %s\n\n' "${2:?title}" "$(date -u +%F)" "${OPENVIKING_PEER_ID:-$(whoami)}"; cat -- "${3:-/dev/stdin}"; } > "$t"; clean "$t"
        u="$B/notes/$(date -u +%Y%m%d)-$(slug "$2").md"; put "$t" "$u"; echo "$u";;
   sync) mkdir -p "$M"; cd "${ORCHESTRA_HOME:-$HOME/orchestra}"; n=0
        for f in AGENTS.md */AGENTS.md */STATE.md */GROUNDING.md library/DECISIONS.md library/skills/*/SKILL.md library/RESEARCH-INDEX.md library/RESEARCH-STANDARD.md */research/*.md */reports/*.md; do h=$(sha256sum < "$f" 2>/dev/null | cut -c1-64); k="$M/$(tr / _ <<<"$f")"; [ "$(cat "$k" 2>/dev/null)" = "$h" ] && continue; clean "$f" || continue; if put "$f" "$B/$f"; then echo "$h" > "$k"; n=$((n+1)); fi; done; echo "kb: $n documents updated";;
-  *) sed -n '2,6p' "$0" >&2; exit 2;;
+  *) sed -n '2,8p' "$0" >&2; exit 2;;
 esac
