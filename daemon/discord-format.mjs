@@ -84,7 +84,7 @@ export function surfaceToMarkdown(messages) {
     if (!body || !Array.isArray(body.components)) continue;
     const comps = Object.create(null);
     for (const c of body.components) if (c && typeof c.id === "string") comps[c.id] = c;
-    const root = comps["root"];
+    const root = comps.root;
     if (!root) continue;
     const seen = new Set();
     const walk = (cid) => {
@@ -95,14 +95,16 @@ export function surfaceToMarkdown(messages) {
       const rendered = renderOne(c);
       if (rendered) out.push(rendered);
       switch (c.component) {
-        case "Column": case "List": case "Row":
+        case "Column":
+        case "List":
+        case "Row":
           (c.children || []).forEach(walk);
           break;
         case "Card":
           walk(c.child);
           break;
         case "Tabs":
-          (c.tabs || []).forEach((t) => walk(t.child));
+          for (const t of c.tabs || []) walk(t.child);
           break;
         case "Modal":
           walk(c.content);
@@ -119,28 +121,53 @@ function renderOne(c) {
   const t = c.component;
   const label = (x) => (typeof x === "string" ? x : String(x ?? ""));
   switch (t) {
-    case "Column": case "List": case "Row": case "Card": case "Tabs": case "Modal":
+    case "Column":
+    case "List":
+    case "Row":
+    case "Card":
+    case "Tabs":
+    case "Modal":
       return "";
-    case "Text": return c.text ?? "";
-    case "Divider": return "---";
-    case "Button": return `**[${label(c.label ?? c.text)}]**`;
-    case "ChoicePicker": return (c.options || []).map((o) => `- ${label(typeof o === "string" ? o : o.label)}`).join("\n");
-    case "DataTable": return tableMarkdown(c);
-    case "StatusBadge": return `(${label(c.label)})`;
-    case "Code": return "```\n" + (c.code ?? "") + "\n```";
-    case "Diff": return "```diff\n" + ((c.before ?? "") + "\n" + (c.after ?? "")).trimEnd() + "\n```";
-    case "Chart": return `${label(c.kind)} chart: ${(c.series || []).map((s) => label(s.name)).join(", ")}`;
-    case "RunTimeline": return `timeline: ${(c.runs || []).map((r) => label(r.name ?? r)).join(" → ")}`;
-    case "DescriptionList": return (c.items || []).map((i) => `**${label(i.term)}**: ${label(i.value)}`).join("\n");
-    case "Image": return `![${label(c.alt ?? c.name)}](${label(c.url)})`;
-    case "Icon": return `:${label(c.name)}:`;
-    case "Video": return `video: ${label(c.url)}`;
-    case "AudioPlayer": return `audio: ${label(c.url)}`;
-    case "TextField": return `**${label(c.label)}**: ${label(c.value)}`;
-    case "CheckBox": return `${c.value ? "[x]" : "[ ]"} ${label(c.label)}`;
-    case "Slider": return `slider ${label(c.value)}/${label(c.max)}`;
-    case "DateTimeInput": return `datetime: ${label(c.value)}`;
-    default: return typeof c.text === "string" ? c.text : `[${t}]`;
+    case "Text":
+      return c.text ?? "";
+    case "Divider":
+      return "---";
+    case "Button":
+      return `**[${label(c.label ?? c.text)}]**`;
+    case "ChoicePicker":
+      return (c.options || []).map((o) => `- ${label(typeof o === "string" ? o : o.label)}`).join("\n");
+    case "DataTable":
+      return tableMarkdown(c);
+    case "StatusBadge":
+      return `(${label(c.label)})`;
+    case "Code":
+      return "```\n" + (c.code ?? "") + "\n```";
+    case "Diff":
+      return "```diff\n" + ((c.before ?? "") + "\n" + (c.after ?? "")).trimEnd() + "\n```";
+    case "Chart":
+      return `${label(c.kind)} chart: ${(c.series || []).map((s) => label(s.name)).join(", ")}`;
+    case "RunTimeline":
+      return `timeline: ${(c.runs || []).map((r) => label(r.name ?? r)).join(" → ")}`;
+    case "DescriptionList":
+      return (c.items || []).map((i) => `**${label(i.term)}**: ${label(i.value)}`).join("\n");
+    case "Image":
+      return `![${label(c.alt ?? c.name)}](${label(c.url)})`;
+    case "Icon":
+      return `:${label(c.name)}:`;
+    case "Video":
+      return `video: ${label(c.url)}`;
+    case "AudioPlayer":
+      return `audio: ${label(c.url)}`;
+    case "TextField":
+      return `**${label(c.label)}**: ${label(c.value)}`;
+    case "CheckBox":
+      return `${c.value ? "[x]" : "[ ]"} ${label(c.label)}`;
+    case "Slider":
+      return `slider ${label(c.value)}/${label(c.max)}`;
+    case "DateTimeInput":
+      return `datetime: ${label(c.value)}`;
+    default:
+      return typeof c.text === "string" ? c.text : `[${t}]`;
   }
 }
 

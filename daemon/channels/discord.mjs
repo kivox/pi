@@ -114,11 +114,9 @@ export function create(core, o, deps = {}) {
     text = redact(text);
     const previous = result && state.results?.[agent];
     const raw = text || status;
-    const rendered = surface.length ? surfaceToMarkdown(surface) : "";
-    let body = rendered ? rendered : raw;
+    let body = surface.length ? surfaceToMarkdown(surface) || raw : format(raw, Date.now()) || status;
     let payload;
     try {
-      body = surface.length ? body : (format(raw, Date.now()) || status);
       if (result) body = summary(body);
       const options = { agent: agent || "Reminder", status, body, footer, rows, files: attachments, ping: ping?.prefix };
       payload = card(options);
@@ -384,11 +382,12 @@ export function create(core, o, deps = {}) {
       // Only what needs the owner's action or answer pings them (ask/approve, or an explicit mention):
       // round reports, progress and plain says must not. pingOnSay holds the rule; the tests pin it.
       const needsOwner = pingOnSay({ mention: pingOwner, loud, route, replyTo });
+      const sendOpts = { target, replyTo, files, surface, needsOwner };
       try {
-        return await send(agent, text, { target, replyTo, files, surface, needsOwner });
+        return await send(agent, text, sendOpts);
       } catch (e) {
         if (!files?.length) throw e;
-        return send(agent, `${text}\n[files not attached here: ${redact(e.message)}]`, { target, replyTo, surface, needsOwner });
+        return send(agent, `${text}\n[files not attached here: ${redact(e.message)}]`, sendOpts);
       }
     },
     async ask(q) {

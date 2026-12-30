@@ -282,7 +282,11 @@ test("Discord renders an A2UI surface as markdown through say()", async () => {
           {
             id: "tbl",
             component: "DataTable",
-            columns: [{ key: "id", label: "Card" }, { key: "project", label: "Project" }, { key: "col", label: "Col" }],
+            columns: [
+              { key: "id", label: "Card" },
+              { key: "project", label: "Project" },
+              { key: "col", label: "Col" },
+            ],
             rows: [
               { id: 313, project: "harness", col: "doing", title: "Use the rest of the API" },
               { id: 430, project: "suite", col: "done", title: "Mount Acumen MCP surface in gateway" },
@@ -572,12 +576,43 @@ test("a question containing U+2063 is not truncated by the answer block", async 
 
 test("a click whose answer throws shows the redacted error to the owner, ephemerally", async () => {
   const handlers2 = {},
-      answers2 = [];
-  const client2 = { on: (n, cb) => { handlers2[n] = cb; }, once() {} };
+    answers2 = [];
+  const client2 = {
+    on: (n, cb) => {
+      handlers2[n] = cb;
+    },
+    once() {},
+  };
   let nextId2 = 0;
-  const room2 = { id: "results", isThread: () => false, sendTyping: async () => {}, messages: { async fetch() { throw Object.assign(new Error("deleted"), { code: 10008 }); } }, async send(d) { nextId2++; return { id: String(nextId2), flags: { has: () => false } }; } };
-  const core2 = { log() {}, remember() {}, answer: () => { throw new Error("sk-live_51abcdef0123456789"); }, origin: () => "app", names: () => ["app"], deliver: () => {} };
-  const channel2 = create(core2, { guild: "g", owners: ["owner"] }, { client: client2, rooms: { "COMMAND/results": room2, "COMMAND/approvals": room2 }, state: {}, save: () => {} });
+  const room2 = {
+    id: "results",
+    isThread: () => false,
+    sendTyping: async () => {},
+    messages: {
+      async fetch() {
+        throw Object.assign(new Error("deleted"), { code: 10008 });
+      },
+    },
+    async send(d) {
+      nextId2++;
+      return { id: String(nextId2), flags: { has: () => false } };
+    },
+  };
+  const core2 = {
+    log() {},
+    remember() {},
+    answer: () => {
+      throw new Error("sk-live_51abcdef0123456789");
+    },
+    origin: () => "app",
+    names: () => ["app"],
+    deliver: () => {},
+  };
+  const channel2 = create(
+    core2,
+    { guild: "g", owners: ["owner"] },
+    { client: client2, rooms: { "COMMAND/results": room2, "COMMAND/approvals": room2 }, state: {}, save: () => {} },
+  );
   const q = { id: "abc", agent: "app", question: "Approve?", options: ["Yes", "No"] };
   await channel2.ask(q);
   let last;
@@ -587,8 +622,12 @@ test("a click whose answer throws shows the redacted error to the owner, ephemer
     isButton: () => true,
     customId: "q:abc:0",
     deferUpdate: () => {},
-    followUp: async (x) => { last = x; },
-    reply: async (x) => { last = x; },
+    followUp: async (x) => {
+      last = x;
+    },
+    reply: async (x) => {
+      last = x;
+    },
     isAutocomplete: () => false,
     isChatInputCommand: () => false,
     isStringSelectMenu: () => false,
