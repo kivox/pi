@@ -15,23 +15,25 @@ known() { if [ -f "$R/$1/AGENTS.md" ] && names | grep -qx -- "$1"; then return 0
 # Up means it has its identity and reads its inbox. A name that is merely online is not enough: herdr restores tabs with a plain "pi".
 is_up() { local p; p=$(jq -r 'select(.up)|.pid' "$S/live/$1.json" 2>/dev/null) && [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = pi ]; }
 HC="${HC_BIN:-$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc")}"
-pi_bin() { # absolute pi binary: PI_BIN, then PATH, then the tcpsystems tools install (the hc server PATH lacks its node bin dir)
+pi_path() { # absolute path of the pi executable (for its mtime); PI_BIN, then PATH, then ~/.local/bin/pi or the tcpsystems tools install
   local c
   if [ -n "${PI_BIN:-}" ]; then printf '%s\n' "$PI_BIN"; return 0; fi
   c=$(command -v pi 2>/dev/null || true)
-  if [ -z "$c" ]; then
-    for c in "$HOME/.local/bin/pi" "$HOME/.local/share/tcpsystems/tools"/node-*/bin/pi; do
-      [ -x "$c" ] && break
-      c=""
-    done
-  fi
-  [ -n "$c" ] || return 1
-  printf '%s\n' "$c"
+  case "$c" in /*) printf '%s\n' "$c"; return 0;; esac
+  for c in "$HOME/.local/bin/pi" "$HOME/.local/share/tcpsystems/tools"/node-*/bin/pi; do
+    [ -x "$c" ] && { printf '%s\n' "$c"; return 0; }
+  done
+  return 1
 }
-node_dir() { # directory of the node that runs pi, so a launch never depends on the hc server PATH
+pi_bin() { # pi to exec: PI_BIN, else `pi` when it is on PATH, else the absolute path in ~/.local/bin or the tcpsystems tools install (the hc server PATH lacks it)
+  if [ -n "${PI_BIN:-}" ]; then printf '%s\n' "$PI_BIN"; return 0; fi
+  if command -v pi >/dev/null 2>&1; then printf 'pi\n'; return 0; fi
+  pi_path
+}
+node_dir() { # directory of the node that runs pi, only when node is not already on PATH (the hc server PATH may lack it)
   local c
   c=$(command -v node 2>/dev/null || true)
-  if [ -n "$c" ]; then printf '%s\n' "${c%/*}"; return 0; fi
+  if [ -n "$c" ]; then return 0; fi
   for c in "$HOME/.local/share/tcpsystems/tools"/node-*/bin/node "$HOME/.local/bin/node"; do
     if [ -x "$c" ]; then printf '%s\n' "${c%/*}"; return 0; fi
   done
@@ -168,7 +170,7 @@ case "${1:-hq}" in
     done
     "${PIO%/*}/avail" | head -1; "${PIO%/*}/seat" status | tail -1;;
   heal) # Recycle only an idle orchestrator older than pi binary (or still on legacy herdr when ORCH_TERM=hc). Busy ones keep running.
-    bin=$(pi_bin) || { echo "pio: pi not found; cannot compare orchestrator age to pi" >&2; exit 1; }
+    bin=$(pi_path) || { echo "pio: pi not found; cannot compare orchestrator age to pi" >&2; exit 1; }
     bin_m=$(stat -c %Y "$bin"); rc=0
     hc_live=""
     if [ "$TERM_BACKEND" = hc ]; then
