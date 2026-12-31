@@ -245,6 +245,81 @@ test("a limit with a parsed reset cools the account until that reset", () => {
   assert.doesNotMatch(c.reason, /reset unknown/);
 });
 
+test("a Claude weekly limit with a dated clock reset cools until that reset", () => {
+  // Claude Code prints: "You've hit your weekly limit · resets Jan 3, 2027, 2pm (Europe/London) · out of usage credits".
+  // The wall-clock time with date and IANA zone must become the real epoch, not the blind 30 minutes.
+  const t = setup({});
+  const fail = join(t.dir, "claude-weekly");
+  fs.writeFileSync(
+    fail,
+    `#!/usr/bin/env bash\ncat >/dev/null\ncat <<'EOF'\n{"type":"result","subtype":"error_during_execution","is_error":true,"result":"You've hit your weekly limit · resets Jan 3, 2099, 2pm (Europe/London) · out of usage credits"}\nEOF\nexit 1\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    join(t.home, "seats.json"),
+    JSON.stringify({
+      limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 },
+      seats: { claude1: { vendor: "anthropic", kind: "claude", bin: fail, account: "claude-plan", max: 1, classes: { research: { rank: 1 } } } },
+    }),
+  );
+  const r = runSeat(t, "claude1");
+  assert.equal(r.status, 75, r.stderr);
+  const c = JSON.parse(fs.readFileSync(join(t.state, "cool", "claude1.json"), "utf8"));
+  assert.equal(c.until, Date.UTC(2099, 0, 3, 14, 0, 0) / 1000, "cooled until 2pm Europe/London on Jan 3 2099");
+  assert.doesNotMatch(c.reason, /reset unknown/);
+  assert.match(c.reason, /hit your weekly limit/);
+});
+
+test("a Claude 5-hour limit with a clock-only reset cools until the next occurrence of that time", () => {
+  const t = setup({});
+  const fail = join(t.dir, "claude-5h");
+  fs.writeFileSync(
+    fail,
+    `#!/usr/bin/env bash\ncat >/dev/null\ncat <<'EOF'\n{"type":"result","subtype":"error_during_execution","is_error":true,"result":"You've hit your 5-hour limit · resets 4:10pm (Europe/London) · out of usage credits"}\nEOF\nexit 1\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    join(t.home, "seats.json"),
+    JSON.stringify({
+      limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 },
+      seats: { claude1: { vendor: "anthropic", kind: "claude", bin: fail, account: "claude-plan", max: 1, classes: { research: { rank: 1 } } } },
+    }),
+  );
+  const r = runSeat(t, "claude1");
+  assert.equal(r.status, 75, r.stderr);
+  const c = JSON.parse(fs.readFileSync(join(t.state, "cool", "claude1.json"), "utf8"));
+  const delta = c.until - Date.now() / 1000;
+  assert.ok(delta > 0 && delta <= 24 * 3600, `cooled until the next 4:10pm Europe/London (delta ${delta}s)`);
+  const london = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(
+    new Date(c.until * 1000),
+  );
+  assert.equal(london, "16:10");
+  assert.doesNotMatch(c.reason, /reset unknown/);
+});
+
+test("codex token refresh failure is classified as signed out", () => {
+  const t = setup({});
+  const fail = join(t.dir, "codex-auth");
+  fs.writeFileSync(
+    fail,
+    `#!/usr/bin/env bash\nprintf '%s' "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again." >&2\nexit 1\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    join(t.home, "seats.json"),
+    JSON.stringify({
+      limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 },
+      seats: { c1: { vendor: "openai", kind: "print", bin: fail, account: "codex-a", max: 1, classes: { research: { rank: 1 } } } },
+    }),
+  );
+  const r = runSeat(t, "c1");
+  assert.equal(r.status, 75, r.stderr);
+  const c = JSON.parse(fs.readFileSync(join(t.state, "cool", "c1.json"), "utf8"));
+  assert.equal(c.reason, "signed out");
+  assert.ok(c.until > Date.now() / 1000 + 5 * 3600, "cooled for 6 hours");
+  assert.equal(ledger(t)[0].outcome, "auth");
+});
+
 test("read-mode jail keeps zcode and goose state writable and secrets hidden", () => {
   const src = fs.readFileSync(seatBin, "utf8");
   const rw = /const RW = \[(.*)\];/.exec(src)?.[1];

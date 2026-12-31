@@ -281,7 +281,10 @@ def show():
         if not r:
             print(f"  {'wait' if c else 'open'}  {s:<22}" + (f"{c['reason']}, back {when(c['until'])}" if c else "no quota readout"))
             continue
-        w = " | ".join(f"{x['name']} {max(0, 100 - x['used_pct']):.0f}% left, resets {when(x['resets_at'])}" for x in r["windows"] if (x["resets_at"] or now() + 1) > now())
+        # A probe state of "unknown" means its numbers are not trusted (stale cache, no rate-limit
+        # reading); show the note instead of printing stale percentages as current.
+        trusted = r.get("state") != "unknown"
+        w = " | ".join(f"{x['name']} {max(0, 100 - x['used_pct']):.0f}% left, resets {when(x['resets_at'])}" for x in r["windows"] if (x["resets_at"] or now() + 1) > now()) if trusted else ""
         why = c["reason"] + ", back " + when(c["until"]) if c else r["note"]
         print(f"  {'live' if ok(s, r) else 'wait'}  {s:<22}{w}{'  ' + why if why and not (ok(s, r) and w) else ''}")
     for name, r in ROUTES.items():

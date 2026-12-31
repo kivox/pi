@@ -107,9 +107,52 @@ async function acquire(o, skip) {
 
 // ---------- outcome classification ----------
 const LIMIT = /usage limit|rate.?limit(ed|s? (reached|exceeded))?|too many requests|\b429\b|quota (exceeded|exhausted|reached)|exceeded your .{0,30}quota|resource.?exhausted|limit reached|hit your .{0,20}limit|weekly limit|5-hour limit|insufficient (balance|credit|quota)|out of credits|no credits|all_cooling/i;
-const AUTH = /not logged in|please (run )?.{0,20}log ?in|authentication required|unauthori[sz]ed|\b401\b|invalid api key|token (has )?expired|oauth token/i;
+const AUTH = /not logged in|please (?:run )?.{0,20}(?:log|sign) ?in|authentication required|unauthori[sz]ed|\b401\b|invalid api key|token (?:has |is )?expired|could not be refreshed|oauth token/i;
 // Some agents deliver the limit notice as a normal answer. Only a short notice with no work done counts.
 const NOTICE = /^\W{0,6}(third-party |individual |your |you(?:'|’)ve |you have )?.{0,40}\b(quota|limits?)\b.{0,12}(reached|exceeded|exhausted|used up)/i;
+const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+// A wall-clock time in an IANA timezone (Claude Code prints e.g. "resets Jan 3, 2027, 2pm (Europe/London)");
+// Intl does the DST arithmetic so the parsed epoch is right in winter and summer alike.
+function zonedEpoch(y, mo, d, h, mi, tz) {
+  const wall = Date.UTC(y, mo - 1, d, h, mi, 0);
+  if (!tz) return Math.floor(wall / 1000);
+  try {
+    const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+    const offset = (t) => {
+      const p = Object.fromEntries(fmt.formatToParts(new Date(t)).map((x) => [x.type, x.value]));
+      return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - t;
+    };
+    let t = wall - offset(wall);
+    t = wall - offset(t);
+    return Math.floor(t / 1000);
+  } catch {
+    return Math.floor(wall / 1000);
+  }
+}
+// "resets 4:10pm (Europe/London)", "resets Jan 3, 2027, 2pm (Europe/London)", "resets 2pm".
+// Without a date the next occurrence of that clock time is used; without a year the next year if already past.
+function clockReset(text) {
+  const m = /\bresets?\s+(?:on\s+|at\s+)?(?:([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?,?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?/i.exec(text);
+  if (!m || (!m[6] && m[1] === undefined && !m[5])) return undefined;
+  const tz = m[7]?.trim() || undefined;
+  const hour = m[6] ? (+m[4] % 12) + (m[6].toLowerCase() === "pm" ? 12 : 0) : +m[4];
+  const min = +(m[5] ?? 0);
+  if (hour > 23 || min > 59) return undefined;
+  const t = now();
+  const today = tz
+    ? Object.fromEntries(new Intl.DateTimeFormat("en-GB", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(t * 1000)).map((x) => [x.type, x.value]))
+    : (() => { const d = new Date(t * 1000); return { year: String(d.getUTCFullYear()), month: String(d.getUTCMonth() + 1), day: String(d.getUTCDate()) }; })();
+  const mo = m[1] ? MONTHS[m[1].toLowerCase()] : +today.month;
+  if (!mo) return undefined;
+  const y = m[3] ? +m[3] : +today.year;
+  const d = m[2] ? +m[2] : +today.day;
+  let e = zonedEpoch(y, mo, d, hour, min, tz);
+  if (e <= t) {
+    if (m[1] && !m[3]) e = zonedEpoch(y + 1, mo, d, hour, min, tz);
+    else if (!m[1]) e = zonedEpoch(y, mo, d + 1, hour, min, tz);
+  }
+  return e > t ? e : undefined;
+}
 function resetFrom(text) {
   const t = String(text); let m;
   if ((m = /reset[^\n]{0,40}?(\d{4}-\d\d-\d\dT[\d:.]+Z?)/i.exec(t))) return Math.floor(Date.parse(m[1]) / 1000);
@@ -118,6 +161,8 @@ function resetFrom(text) {
     let s = 0; for (const [, n, u] of m[1].matchAll(/(\d+)\s*(d|h|m|s)/gi)) s += +n * { d: 86400, h: 3600, m: 60, s: 1 }[u.toLowerCase()];
     if (s) return now() + s;
   }
+  const clock = clockReset(t);
+  if (clock) return clock;
   if ((m = /retryAfterMs"?\s*[:=]\s*(\d+)/.exec(t))) return now() + Math.floor(+m[1] / 1000);
   if ((m = /retry_after"?\s*[:=]\s*(\d+)/i.exec(t))) return now() + +m[1];
 }
