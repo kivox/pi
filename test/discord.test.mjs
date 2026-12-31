@@ -268,6 +268,58 @@ test("Discord formats markdown outside fences and budgets the entire component t
   assert.throws(() => card({ ...data, rows: Array(6).fill({ toJSON: () => ({ components: Array(5).fill({}) }) }) }), RangeError);
 });
 
+test("Discord renders an A2UI surface as markdown through say()", async () => {
+  const { channel, sent } = fakeDiscord();
+  const surface = [
+    {
+      version: "1.0",
+      createSurface: {
+        surfaceId: "board",
+        catalogId: "https://ui.tcp.systems/a2ui/catalog/v1",
+        components: [
+          { id: "root", component: "Column", children: ["t1", "tbl"] },
+          { id: "t1", component: "Text", text: "Live board snapshot (first 12 cards)" },
+          {
+            id: "tbl",
+            component: "DataTable",
+            columns: [
+              { key: "id", label: "Card" },
+              { key: "project", label: "Project" },
+              { key: "col", label: "Col" },
+            ],
+            rows: [
+              { id: 313, project: "harness", col: "doing", title: "Use the rest of the API" },
+              { id: 430, project: "suite", col: "done", title: "Mount Acumen MCP surface in gateway" },
+            ],
+          },
+        ],
+      },
+    },
+  ];
+  await channel.say("app", undefined, { surface, route: "COMMAND/results" });
+  const mt = messageText(sent[0]);
+  assert.ok(mt.includes("Live board snapshot (first 12 cards)"), mt);
+  assert.ok(mt.includes("313") && mt.includes("harness") && mt.includes("doing"), mt);
+  assert.ok(mt.includes("430") && mt.includes("suite") && mt.includes("done"), mt);
+  // Container components (root Column) render no text of their own — no "[Column]" junk line.
+  assert.ok(!mt.includes("[Column]"), mt);
+  // Table headers use author-provided labels (Card, Project, Col), not raw keys (id, project, col).
+  assert.ok(mt.includes("Card") && mt.includes("Project") && mt.includes("Col"), mt);
+  assert.ok(!mt.includes("| id |"), mt);
+  // Row titles are extra row data, not inline table columns (they live in the full-report attachment).
+  assert.ok(!mt.includes("Use the rest of the API"), mt);
+});
+
+test("Discord falls back to plain text when a surface renders nothing", async () => {
+  const { channel, sent } = fakeDiscord();
+  // A surface with no root renders nothing; plain text must be used instead of the "—" placeholder.
+  const surface = [{ createSurface: { surfaceId: "x", components: [] } }];
+  await channel.say("app", "hello owner", { surface, route: "COMMAND/results" });
+  const mt = messageText(sent[0]);
+  assert.ok(mt.includes("hello owner"), mt);
+  assert.ok(!mt.includes("—"), mt);
+});
+
 function fakeDiscord() {
   const handlers = {},
     state = {},
@@ -524,12 +576,43 @@ test("a question containing U+2063 is not truncated by the answer block", async 
 
 test("a click whose answer throws shows the redacted error to the owner, ephemerally", async () => {
   const handlers2 = {},
-      answers2 = [];
-  const client2 = { on: (n, cb) => { handlers2[n] = cb; }, once() {} };
+    answers2 = [];
+  const client2 = {
+    on: (n, cb) => {
+      handlers2[n] = cb;
+    },
+    once() {},
+  };
   let nextId2 = 0;
-  const room2 = { id: "results", isThread: () => false, sendTyping: async () => {}, messages: { async fetch() { throw Object.assign(new Error("deleted"), { code: 10008 }); } }, async send(d) { nextId2++; return { id: String(nextId2), flags: { has: () => false } }; } };
-  const core2 = { log() {}, remember() {}, answer: () => { throw new Error("sk-live_51abcdef0123456789"); }, origin: () => "app", names: () => ["app"], deliver: () => {} };
-  const channel2 = create(core2, { guild: "g", owners: ["owner"] }, { client: client2, rooms: { "COMMAND/results": room2, "COMMAND/approvals": room2 }, state: {}, save: () => {} });
+  const room2 = {
+    id: "results",
+    isThread: () => false,
+    sendTyping: async () => {},
+    messages: {
+      async fetch() {
+        throw Object.assign(new Error("deleted"), { code: 10008 });
+      },
+    },
+    async send(d) {
+      nextId2++;
+      return { id: String(nextId2), flags: { has: () => false } };
+    },
+  };
+  const core2 = {
+    log() {},
+    remember() {},
+    answer: () => {
+      throw new Error("sk-live_51abcdef0123456789");
+    },
+    origin: () => "app",
+    names: () => ["app"],
+    deliver: () => {},
+  };
+  const channel2 = create(
+    core2,
+    { guild: "g", owners: ["owner"] },
+    { client: client2, rooms: { "COMMAND/results": room2, "COMMAND/approvals": room2 }, state: {}, save: () => {} },
+  );
   const q = { id: "abc", agent: "app", question: "Approve?", options: ["Yes", "No"] };
   await channel2.ask(q);
   let last;
@@ -539,8 +622,12 @@ test("a click whose answer throws shows the redacted error to the owner, ephemer
     isButton: () => true,
     customId: "q:abc:0",
     deferUpdate: () => {},
-    followUp: async (x) => { last = x; },
-    reply: async (x) => { last = x; },
+    followUp: async (x) => {
+      last = x;
+    },
+    reply: async (x) => {
+      last = x;
+    },
     isAutocomplete: () => false,
     isChatInputCommand: () => false,
     isStringSelectMenu: () => false,

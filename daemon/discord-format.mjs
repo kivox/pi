@@ -72,6 +72,117 @@ export function preview(text, limit) {
   return (safe || text.split(/^\s*(?:```|~~~)/m)[0].slice(0, limit - 1)).trimEnd() + "…";
 }
 
+// Render one A2UI surface (version 1.0) to Discord-flavoured markdown.
+// Every component becomes text; interactive ones (buttons, pickers) render
+// as their label so Discord shows the same content the web page shows.
+// Unknown components degrade to a plain-text label. The result feeds
+// format() and card() and doubles as the plain-text fallback.
+export function surfaceToMarkdown(messages) {
+  const out = [];
+  for (const m of messages) {
+    const body = m.createSurface || m.updateComponents || {};
+    if (!body || !Array.isArray(body.components)) continue;
+    const comps = Object.create(null);
+    for (const c of body.components) if (c && typeof c.id === "string") comps[c.id] = c;
+    const root = comps.root;
+    if (!root) continue;
+    const seen = new Set();
+    const walk = (cid) => {
+      if (!cid || seen.has(cid)) return;
+      seen.add(cid);
+      const c = comps[cid];
+      if (!c) return;
+      const rendered = renderOne(c);
+      if (rendered) out.push(rendered);
+      switch (c.component) {
+        case "Column":
+        case "List":
+        case "Row":
+          (c.children || []).forEach(walk);
+          break;
+        case "Card":
+          walk(c.child);
+          break;
+        case "Tabs":
+          for (const t of c.tabs || []) walk(t.child);
+          break;
+        case "Modal":
+          walk(c.content);
+          break;
+      }
+    };
+    walk(root.id);
+    out.push("");
+  }
+  return out.join("\n").trimEnd();
+}
+
+function renderOne(c) {
+  const t = c.component;
+  const label = (x) => (typeof x === "string" ? x : String(x ?? ""));
+  switch (t) {
+    case "Column":
+    case "List":
+    case "Row":
+    case "Card":
+    case "Tabs":
+    case "Modal":
+      return "";
+    case "Text":
+      return c.text ?? "";
+    case "Divider":
+      return "---";
+    case "Button":
+      return `**[${label(c.label ?? c.text)}]**`;
+    case "ChoicePicker":
+      return (c.options || []).map((o) => `- ${label(typeof o === "string" ? o : o.label)}`).join("\n");
+    case "DataTable":
+      return tableMarkdown(c);
+    case "StatusBadge":
+      return `(${label(c.label)})`;
+    case "Code":
+      return "```\n" + (c.code ?? "") + "\n```";
+    case "Diff":
+      return "```diff\n" + ((c.before ?? "") + "\n" + (c.after ?? "")).trimEnd() + "\n```";
+    case "Chart":
+      return `${label(c.kind)} chart: ${(c.series || []).map((s) => label(s.name)).join(", ")}`;
+    case "RunTimeline":
+      return `timeline: ${(c.runs || []).map((r) => label(r.name ?? r)).join(" → ")}`;
+    case "DescriptionList":
+      return (c.items || []).map((i) => `**${label(i.term)}**: ${label(i.value)}`).join("\n");
+    case "Image":
+      return `![${label(c.alt ?? c.name)}](${label(c.url)})`;
+    case "Icon":
+      return `:${label(c.name)}:`;
+    case "Video":
+      return `video: ${label(c.url)}`;
+    case "AudioPlayer":
+      return `audio: ${label(c.url)}`;
+    case "TextField":
+      return `**${label(c.label)}**: ${label(c.value)}`;
+    case "CheckBox":
+      return `${c.value ? "[x]" : "[ ]"} ${label(c.label)}`;
+    case "Slider":
+      return `slider ${label(c.value)}/${label(c.max)}`;
+    case "DateTimeInput":
+      return `datetime: ${label(c.value)}`;
+    default:
+      return typeof c.text === "string" ? c.text : `[${t}]`;
+  }
+}
+
+function tableMarkdown(c) {
+  const columns = c.columns || [];
+  if (!columns.length) return "";
+  const keys = columns.map((x) => x.key ?? String(x));
+  const headers = columns.map((x, i) => x.label ?? keys[i]);
+  const rows = (c.rows || []).map((r) => keys.map((k) => String(r[k] ?? "")));
+  const all = [headers, ...rows];
+  const width = headers.map((_, i) => Math.max(...all.map((row) => (row[i] || "").length)));
+  const pad = (row) => row.map((cell, i) => cell.padEnd(width[i])).join(" | ");
+  return "| " + pad(headers) + " |\n| " + headers.map((_, i) => "-".repeat(width[i])).join(" | ") + " |\n" + rows.map((r) => "| " + pad(r) + " |").join("\n");
+}
+
 // Keep the next action visible even when the details belong in Full report.
 export function summary(body) {
   if (body.length <= 750) return body;

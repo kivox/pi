@@ -18,7 +18,7 @@ import { redact } from "../../lib/redact.mjs";
 import { asReminder } from "../../lib/reminders.mjs";
 import { intake } from "../../lib/secrets.mjs";
 import { commands, slash } from "../discord-commands.mjs";
-import { card, format, messageText, preview, summary, timestamp } from "../discord-format.mjs";
+import { card, format, messageText, preview, summary, surfaceToMarkdown, timestamp } from "../discord-format.mjs";
 import { mention, pingOnSay, projectNames, reconcile, refresh } from "../discord-layout.mjs";
 
 export function create(core, o, deps = {}) {
@@ -100,7 +100,7 @@ export function create(core, o, deps = {}) {
   async function send(
     agent,
     text,
-    { target, rows = [], replyTo, files = [], needsOwner = false, status = needsOwner ? "needs you" : "done", footer = "Orchestra", result } = {},
+    { target, rows = [], replyTo, files = [], surface = [], needsOwner = false, status = needsOwner ? "needs you" : "done", footer = "Orchestra", result } = {},
   ) {
     const c = target ?? replies.get(replyTo) ?? channels[agent] ?? rooms["COMMAND/hq"];
     if (!c) throw new Error("discord is not connected");
@@ -114,10 +114,9 @@ export function create(core, o, deps = {}) {
     text = redact(text);
     const previous = result && state.results?.[agent];
     const raw = text || status;
-    let body = raw;
+    let body = surface.length ? surfaceToMarkdown(surface) || raw : format(raw, Date.now()) || status;
     let payload;
     try {
-      body = format(raw, Date.now()) || status;
       if (result) body = summary(body);
       const options = { agent: agent || "Reminder", status, body, footer, rows, files: attachments, ping: ping?.prefix };
       payload = card(options);
@@ -368,7 +367,7 @@ export function create(core, o, deps = {}) {
   return {
     name: NAME,
     quiet: o.quiet ?? false,
-    async say(agent, text, { replyTo, files, loud, route, result, mention: pingOwner = false } = {}) {
+    async say(agent, text, { replyTo, files, surface, loud, route, result, mention: pingOwner = false } = {}) {
       const target = rooms[route ?? (loud ? "COMMAND/alerts" : "")];
       if (result) {
         const row = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId("report").setLabel("Full report").setStyle(ButtonStyle.Secondary));
@@ -383,11 +382,12 @@ export function create(core, o, deps = {}) {
       // Only what needs the owner's action or answer pings them (ask/approve, or an explicit mention):
       // round reports, progress and plain says must not. pingOnSay holds the rule; the tests pin it.
       const needsOwner = pingOnSay({ mention: pingOwner, loud, route, replyTo });
+      const sendOpts = { target, replyTo, files, surface, needsOwner };
       try {
-        return await send(agent, text, { target, replyTo, files, needsOwner });
+        return await send(agent, text, sendOpts);
       } catch (e) {
         if (!files?.length) throw e;
-        return send(agent, `${text}\n[files not attached here: ${redact(e.message)}]`, { target, replyTo, needsOwner });
+        return send(agent, `${text}\n[files not attached here: ${redact(e.message)}]`, sendOpts);
       }
     },
     async ask(q) {
