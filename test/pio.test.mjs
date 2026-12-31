@@ -179,13 +179,13 @@ test("pio status, read and down follow the ORCH_NAME terminal and not a stale hc
   assert.match(down.stdout, /app stopped/);
   assert.match(hcLog(t), /hc kill t1/);
 
-  // A restored plain pi terminal named app (no ORCH_NAME in its env) is NOT the orchestrator: status says herdr.
+  // A restored plain pi terminal named app (no ORCH_NAME in its env) is NOT the orchestrator: status says not in hc.
   const stale = sleeper(t.dir, {});
   writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: stale, busy: false }));
   writeFileSync(join(t.dir, "hc-get.json"), JSON.stringify({ pid: stale }));
   const staleStatus = run(env, ["status"]);
   assert.equal(staleStatus.status, 0, staleStatus.stderr);
-  assert.match(staleStatus.stdout, /up {4}app {2}\(herdr\)/);
+  assert.match(staleStatus.stdout, /up {4}app {2}\(not in hc\)/);
 });
 
 test("pio heal recycles an orchestrator whose hc terminal is a restored plain pi (no ORCH_NAME)", () => {

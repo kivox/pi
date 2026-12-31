@@ -219,14 +219,18 @@ def runtime():
     if pi:
         rc, text, err = run_cmd([pi, "--version"], probe_timeout(8))
         out["pi"] = {"ok": rc == 0 and text.strip().startswith("1.12."), "note": (text or err).strip()[:40]}
-    herdr = shutil.which("herdr")
-    if herdr:
-        rc, text, err = run_cmd([herdr, "pane", "list"], probe_timeout(8))
+    hc = shutil.which("hc")
+    if hc:
+        for _ in range(2):  # a busy hc core can miss one call under load; retry before calling it down
+            rc, text, err = run_cmd([hc, "ls", "--json"], probe_timeout(8))
+            if rc == 0:
+                break
         try:
-            panes = json.loads(text)["result"]["panes"]
-            out["herdr"] = {"ok": rc == 0, "note": f"{len(panes)} panes"}
+            terms = json.loads(text)["terminals"]
+            live = sum(1 for t in terms if t.get("state") == "live")
+            out["hc"] = {"ok": rc == 0, "note": f"{live} live terminal{'s' if live != 1 else ''}"}
         except (ValueError, KeyError, TypeError):
-            out["herdr"] = {"ok": False, "note": "pane list failed" if rc is not None else err}
+            out["hc"] = {"ok": False, "note": "hc ls failed" if rc is not None else err}
     grok = shutil.which("grok")
     if grok:
         rc, text, err = run_cmd([grok, "models"], probe_timeout(12))

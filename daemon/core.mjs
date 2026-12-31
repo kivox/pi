@@ -551,9 +551,11 @@ export function createCore() {
         saveLoop();
         log("round lost", n, `try ${b.fails}`);
         if (b.fails === 3)
-          await say(n, `${n} did not start for three work rounds. Look at its tab in herdr.`, { loud: true, route: "PLATFORM/daemon", mention: true }).catch(
-            () => {},
-          );
+          await say(n, `${n} did not start for three work rounds. Look at it in hc (hc ls, or pio attach ${n}).`, {
+            loud: true,
+            route: "PLATFORM/daemon",
+            mention: true,
+          }).catch(() => {});
         continue;
       }
       // A card or message is waiting for one that sleeps: wake it now.
@@ -583,7 +585,7 @@ export function createCore() {
         log("restart", n, `try ${tries} ${started.ok ? "issued" : "failed"}`);
         await say(n, `${n} was down; restart ${started.ok ? "issued" : "failed"} (try ${tries}).`, { route: "PLATFORM/daemon" }).catch(() => {});
         if (tries >= 2 && !started.ok)
-          await say(n, `${n} failed to come back after ${tries} restarts. Look at its tab in herdr.`, {
+          await say(n, `${n} failed to come back after ${tries} restarts. Look at it in hc (hc ls, or pio attach ${n}).`, {
             loud: true,
             route: "PLATFORM/daemon",
             mention: true,
@@ -639,7 +641,7 @@ export function createCore() {
         log("silent", n);
         await say(
           n,
-          `${n} has been busy for ${Math.round((Date.now() - stamp) / 60_000)} min without a single tool call — it may be stuck. Look at its tab in herdr, or stop ${n}.`,
+          `${n} has been busy for ${Math.round((Date.now() - stamp) / 60_000)} min without a single tool call — it may be stuck. Look at it in hc (pio attach ${n}), or stop ${n}.`,
         ).catch(() => {});
       } else if (silentSaid.has(n)) silentSaid.delete(n);
     }
