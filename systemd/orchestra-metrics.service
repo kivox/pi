@@ -5,4 +5,4 @@ Description=Orchestra: publish harness gauges to VictoriaMetrics
 Type=oneshot
 Environment=PATH={{PATH}}
 ExecStart={{PACKAGE}}/bin/metrics push
-TimeoutStartSec=30
+TimeoutStartSec=120
