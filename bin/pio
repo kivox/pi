@@ -41,16 +41,21 @@ node_dir() { # directory of the node that runs pi, only when node is not already
 }
 hc_map() { # prints ORCH_NAME<tab>ADDRESS for live hc terminals whose process really carries ORCH_NAME (a restored plain pi does not); fails when hc is unreachable
   [ -x "$HC" ] || return 1
-  local raw addr out pid orch
-  for _ in 1 2 3; do # a busy hc core can miss one call under load; retry before treating hc as unreachable
-    if out=$("$HC" ls --json 2>&1) && printf '%s' "$out" | jq -e '.terminals | type == "array"' >/dev/null 2>&1; then raw=$out; break; fi
+  local raw addr out pid orch tries got=""
+  for tries in 1 2 3 4 5; do # a busy hc core can miss a call under load; retry before treating hc as unreachable
+    if out=$(timeout 30 "$HC" ls --json 2>&1) && printf '%s' "$out" | jq -e '.terminals | type == "array"' >/dev/null 2>&1; then raw=$out; break; fi
     sleep 1
   done
   [ -n "${raw:-}" ] || { echo "pio: hc ls --json failed: $(printf '%s' "${out:-}" | head -c 160)" >&2; return 1; }
   while read -r addr; do
     [ -n "$addr" ] || continue
     case "$addr" in */*) continue;; esac # remote machine terminal: /proc is not here
-    out=$("$HC" get "$addr" 2>&1) || { echo "pio: hc get $addr failed: $(printf '%s' "$out" | head -c 160)" >&2; return 1; }
+    got=""
+    for tries in 1 2 3; do # one slow or failed hc get under load must not fail the whole map
+      if out=$(timeout 30 "$HC" get "$addr" 2>&1); then got=1; break; fi
+      [ "$tries" = 3 ] || sleep 1
+    done
+    [ -n "$got" ] || { echo "pio: hc get $addr failed: $(printf '%s' "$out" | head -c 160)" >&2; return 1; }
     pid=$(printf '%s' "$out" | jq -r '(.foreground.pid // .pid) // empty' 2>/dev/null) || { echo "pio: hc get $addr returned unreadable JSON" >&2; return 1; }
     [ -n "$pid" ] || { echo "pio: hc get $addr has no pid" >&2; return 1; }
     orch=""
@@ -181,12 +186,19 @@ case "${1:-hq}" in
     bin_m=$(stat -L -c %Y "$bin"); rc=0
     hc_live=""
     if [ "$TERM_BACKEND" = hc ]; then
-      hc_live=$(hc_map) || { echo "pio: hc is not reachable; not recycling any orchestrator" >&2; exit 1; }
+      hc_ok=false
+      for _ in 1 2 3; do # under load hc can miss calls: retry the whole map before giving up
+        if hc_live=$(hc_map); then hc_ok=true; break; fi
+        sleep 2
+      done
+      [ "$hc_ok" = true ] || { echo "pio: hc is not reachable; not recycling any orchestrator" >&2; exit 1; }
     fi
     for n in $(names); do
       is_up "$n" || continue
-      pid=$(jq -r .pid "$S/live/$n.json"); busy=$(jq -r '.busy // false' "$S/live/$n.json")
-      start=$(stat -c %Y "/proc/$pid")
+      pid=$(jq -r '.pid // empty' "$S/live/$n.json" 2>/dev/null) || pid=""
+      if [ -z "$pid" ] || [ ! -d "/proc/$pid" ]; then echo "gone $n"; continue; fi
+      busy=$(jq -r '.busy // false' "$S/live/$n.json" 2>/dev/null) || busy=false
+      start=$(stat -c %Y "/proc/$pid" 2>/dev/null) || { echo "gone $n"; continue; }
       in_hc=$(printf '%s\n' "$hc_live" | awk -F '\t' -v k="$n" '$1==k {print $2; exit}'); needs_migrate=false
       [ "$TERM_BACKEND" = hc ] && [ -z "$in_hc" ] && needs_migrate=true
       if [ "$start" -ge "$bin_m" ] && [ "$needs_migrate" = false ]; then echo "fresh $n"; continue; fi
