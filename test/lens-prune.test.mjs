@@ -66,16 +66,23 @@ test("lens-prune removes dead child rows of live instances and keeps live ones a
         lspChildren: [{ pid: dead, serverId: "typescript" }],
         lspChildCount: 1,
       },
+      {
+        pid: process.pid,
+        processStart: "1@00000000-0000-0000-0000-000000000000",
+        projectRoot: "/tmp/reused-instance-pid",
+        lspChildren: [{ pid: dead, serverId: "safe-spawn:git" }],
+        lspChildCount: 1,
+      },
     ],
   };
   writeFileSync(file, JSON.stringify(data));
 
   const dry = execFileSync(process.execPath, [bin, "--file", file, "--dry-run"], { encoding: "utf8" });
-  assert.match(dry, /2 instances, 6 child rows, 3 dead removed, 3 kept, 1 unknown kept, 1 dead instances skipped \[dry-run\]/);
+  assert.match(dry, /3 instances, 7 child rows, 3 dead removed, 4 kept, 1 unknown kept, 2 dead instances skipped \[dry-run\]/);
   assert.equal(JSON.parse(readFileSync(file, "utf8")).instances[0].lspChildren.length, 5, "dry run changes nothing");
 
   const out = execFileSync(process.execPath, [bin, "--file", file], { encoding: "utf8" });
-  assert.match(out, /2 instances, 6 child rows, 3 dead removed, 3 kept, 1 unknown kept, 1 dead instances skipped/);
+  assert.match(out, /3 instances, 7 child rows, 3 dead removed, 4 kept, 1 unknown kept, 2 dead instances skipped/);
   const after = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(
     after.instances[0].lspChildren.map((c) => c.serverId),
@@ -88,6 +95,11 @@ test("lens-prune removes dead child rows of live instances and keeps live ones a
     ["typescript"],
   );
   assert.equal(after.instances[1].lspChildCount, 1);
+  // An instance whose pid was reused by another process (mismatching processStart) is skipped too.
+  assert.deepEqual(
+    after.instances[2].lspChildren.map((c) => c.serverId),
+    ["safe-spawn:git"],
+  );
 
   // The pi-lens generation lock was used and released, and the legacy lock file was removed.
   const locks = readdirSync(`${file}.locks`);
@@ -96,7 +108,7 @@ test("lens-prune removes dead child rows of live instances and keeps live ones a
   assert.ok(!existsSync(`${file}.lock`), "legacy lock file released");
 
   const again = execFileSync(process.execPath, [bin, "--file", file], { encoding: "utf8" });
-  assert.match(again, /2 instances, 3 child rows, 0 dead removed, 3 kept, 1 unknown kept, 1 dead instances skipped \[unchanged\]/);
+  assert.match(again, /3 instances, 4 child rows, 0 dead removed, 4 kept, 1 unknown kept, 2 dead instances skipped \[unchanged\]/);
 });
 
 test("lens-prune --file without a value exits 2", () => {
