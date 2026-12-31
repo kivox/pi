@@ -14,13 +14,51 @@ names() { jq -r '.orchestrators|keys_unsorted[]' "$R/projects.json"; }
 known() { if [ -f "$R/$1/AGENTS.md" ] && names | grep -qx -- "$1"; then return 0; fi; { echo "pio: no orchestrator '$1'. One of: $(names | tr '\n' ' ')" >&2; exit 2; }; }
 # Up means it has its identity and reads its inbox. A name that is merely online is not enough: herdr restores tabs with a plain "pi".
 is_up() { local p; p=$(jq -r 'select(.up)|.pid' "$S/live/$1.json" 2>/dev/null) && [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = pi ]; }
-hc_find() { # NAME: returns live hc terminal address carrying orch=NAME or name==NAME
-  command -v hc >/dev/null 2>&1 || return 1
-  hc ls --json 2>/dev/null | jq -r --arg n "$1" '.terminals[] | select(.state=="live" and ((.labels.orch // "")==$n or .name==$n)) | .address' | head -1
+HC="${HC_BIN:-$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc")}"
+pi_bin() { # absolute pi binary: PI_BIN, then PATH, then the tcpsystems tools install (the hc server PATH lacks its node bin dir)
+  local c
+  if [ -n "${PI_BIN:-}" ]; then printf '%s\n' "$PI_BIN"; return 0; fi
+  c=$(command -v pi 2>/dev/null || true)
+  if [ -z "$c" ]; then
+    for c in "$HOME/.local/bin/pi" "$HOME/.local/share/tcpsystems/tools"/node-*/bin/pi; do
+      [ -x "$c" ] && break
+      c=""
+    done
+  fi
+  [ -n "$c" ] || return 1
+  printf '%s\n' "$c"
+}
+node_dir() { # directory of the node that runs pi, so a launch never depends on the hc server PATH
+  local c
+  c=$(command -v node 2>/dev/null || true)
+  if [ -n "$c" ]; then printf '%s\n' "${c%/*}"; return 0; fi
+  for c in "$HOME/.local/share/tcpsystems/tools"/node-*/bin/node "$HOME/.local/bin/node"; do
+    if [ -x "$c" ]; then printf '%s\n' "${c%/*}"; return 0; fi
+  done
+  return 1
+}
+hc_map() { # prints ORCH_NAME<tab>ADDRESS for live hc terminals whose process really carries ORCH_NAME (a restored plain pi does not)
+  [ -x "$HC" ] || return 0
+  local addr pid orch
+  while read -r addr; do
+    [ -n "$addr" ] || continue
+    pid=$("$HC" get "$addr" 2>/dev/null | jq -r '(.foreground.pid // .pid) // empty' 2>/dev/null)
+    [ -n "$pid" ] || continue
+    orch=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^ORCH_NAME=//p' | head -1)
+    [ -n "$orch" ] && printf '%s\t%s\n' "$orch" "$addr"
+  done < <("$HC" ls --json 2>/dev/null | jq -r '.terminals[] | select(.state=="live") | .address' 2>/dev/null || true)
+}
+hc_find() { # NAME: address of the live hc terminal that really runs NAME (ORCH_NAME=NAME); a stale terminal is not this orchestrator
+  [ -x "$HC" ] || return 1
+  hc_map | awk -F '\t' -v n="$1" '$1==n {print $2; exit}' | grep . || return 1
+}
+hc_find_any() { # NAME: any live hc terminal for NAME (by name or orch label), including a stale restored plain pi
+  [ -x "$HC" ] || return 1
+  "$HC" ls --json 2>/dev/null | jq -r --arg n "$1" '.terminals[] | select(.state=="live" and ((.labels.orch // "")==$n or .name==$n)) | .address' 2>/dev/null | head -1 | grep . || return 1
 }
 hc_clear_stale() { # NAME: kill any live hc terminal for NAME when it is not up
-  local t; t=$(hc_find "$1" || true)
-  [ -n "$t" ] && hc kill "$t" >/dev/null 2>&1 || true
+  local t; t=$(hc_find_any "$1" || true)
+  [ -n "$t" ] && "$HC" kill "$t" >/dev/null 2>&1 || true
 }
 clear_restored() { # NAME WORKSPACE: closes tabs of NAME that run without the identity
   command -v herdr >/dev/null 2>&1 || return 0
@@ -29,12 +67,14 @@ clear_restored() { # NAME WORKSPACE: closes tabs of NAME that run without the id
 launch() { # NAME [pi args]: runs pi in the foreground as that orchestrator
   local n=$1; shift; known "$n"; cd "$R/$n"
   while IFS='=' read -r k v; do [ -n "$k" ] && export "$k=$v"; done < <(jq -r --arg n "$n" '.orchestrators[$n].env // {} | to_entries[] | "\(.key)=\(.value)"' "$R/projects.json")
+  local pibin nd; pibin=$(pi_bin) || { echo "pio: pi not found (set PI_BIN or install under ~/.local/share/tcpsystems/tools/node-*/bin/pi)" >&2; exit 127; }
+  nd=$(node_dir || true); [ -z "$nd" ] || export PATH="$nd:$PATH"
   export ORCH_NAME=$n ORCH_AGENT=$n OPENVIKING_PEER_ID=$n TMPDIR="$HOME/.cache/orchestra/tmp"; mkdir -p "$TMPDIR" "$S/up"; export PATH="${PIO%/bin/pio}/shims:$PATH"; echo $$ > "$S/up/$n"  # pi replaces this shell, so the pid stays right
   local fixed=(); mapfile -t fixed < <(jq -r --arg n "$n" '.orchestrators[$n].args // [] | .[]' "$R/projects.json")  # limits such as --tools apply to every start
   local box=() dir; while read -r dir; do [ -d "$dir" ] && box+=(--tmpfs "$dir"); done < <(jq -r --arg n "$n" --arg h "$HOME" '.orchestrators[$n].hide // [] | .[] | sub("^~"; $h)' "$R/projects.json")
   if [ ${#box[@]} -gt 0 ]; then box=(bwrap --dev-bind / / "${box[@]}"); fi  # hidden folders are empty for pi and everything it starts; without bwrap it does not start
-  if [ $# -eq 0 ] && compgen -G "$HOME/.pi/agent/sessions/$(printf -- '--%s--' "$(pwd | sed 's#^/##; s#/#-#g')")/*.jsonl" >/dev/null; then exec "${box[@]}" pi "${fixed[@]}" --continue; fi
-  exec "${box[@]}" pi "${fixed[@]}" "$@"
+  if [ $# -eq 0 ] && compgen -G "$HOME/.pi/agent/sessions/$(printf -- '--%s--' "$(pwd | sed 's#^/##; s#/#-#g')")/*.jsonl" >/dev/null; then exec "${box[@]}" "$pibin" "${fixed[@]}" --continue; fi
+  exec "${box[@]}" "$pibin" "${fixed[@]}" "$@"
 }
 start() { # NAME [fresh]: starts it in hc (default) or a legacy herdr tab and waits until it can be messaged; fresh launches without --continue
   local n=$1 fresh=${2-} ws out pane pane_cmd; known "$n"; if [ -n "$fresh" ]; then is_up "$n" && { echo "pio: $n is still running; no fresh start" >&2; return 1; }; elif is_up "$n"; then return 0; fi
@@ -42,15 +82,15 @@ start() { # NAME [fresh]: starts it in hc (default) or a legacy herdr tab and wa
   local free; free=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
   [ "$free" -ge 1500 ] || { echo "pio: only ${free} MB of memory free, not starting $n" >&2; return 1; }
   if [ "$TERM_BACKEND" = hc ]; then
-    command -v hc >/dev/null 2>&1 || { echo "pio: hc not found on PATH (set ORCH_TERM=herdr for legacy fallback)" >&2; exec 9>&-; return 1; }
+    [ -x "$HC" ] || { echo "pio: hc not found on PATH (set HC_BIN or ORCH_TERM=herdr for legacy fallback)" >&2; exec 9>&-; return 1; }
     hc_clear_stale "$n"
     if command -v herdr >/dev/null 2>&1; then
-      ws=$(herdr workspace list 2>/dev/null | jq -r --arg l "$WS" '.result.workspaces[]|select(.label==$l)|.workspace_id' | head -1)
+      ws=$(herdr workspace list 2>/dev/null | jq -r --arg l "$WS" '.result.workspaces[]|select(.label==$l)|.workspace_id' | head -1 || true)
       [ -z "$ws" ] || clear_restored "$n" "$ws"
     fi
     local run_args=("$PIO" run "$n")
     [ -n "$fresh" ] && run_args+=(--name "$n")
-    if ! hc run --bg --keep --no-parent --no-notify --outlive-parent \
+    if ! "$HC" run --bg --keep --no-parent --no-notify --outlive-parent \
       --name "$n" --cwd "$R/$n" \
       --label "orch=$n" --label "role=orchestrator" \
       "${run_args[@]}" >/dev/null; then
@@ -87,15 +127,15 @@ case "${1:-hq}" in
   ask) n=${2:?name}; t=${3:?text}; start "$n" >&2; exec "${IC[@]}" ask --name "${PIO_FROM:-$(whoami)}" --to "$n" --text "$t" --timeout-ms 300000;;
   read)
     n=${2:?name}; lines=${3:-60}; t=$(hc_find "$n" || true)
-    if [ -n "$t" ]; then exec hc read "$t" --lines "$lines"; fi
+    if [ -n "$t" ]; then exec "$HC" read "$t" --lines "$lines"; fi
     herdr pane read "$(herdr pane list | jq -r --arg n "$n" --arg d "$R/$n" '.result.panes[]|select(.label==$n or .name==$n or .cwd==$d)|.pane_id' | head -1)" --source recent-unwrapped --lines "$lines";;
   attach)
     n=${2:?name}; t=$(hc_find "$n" || true)
-    if [ -n "$t" ]; then exec hc attach "$t"; fi
+    if [ -n "$t" ]; then exec "$HC" attach "$t"; fi
     echo "pio: $n is not running in hc" >&2; exit 1;;
-  down) shift; for n in "$@"; do known "$n"; t=$(hc_find "$n" || true); if is_up "$n" || [ -n "$t" ]; then
+  down) shift; for n in "$@"; do known "$n"; t=$(hc_find_any "$n" || true); if is_up "$n" || [ -n "$t" ]; then
     if [ -n "$t" ]; then
-      hc kill "$t" >/dev/null 2>&1 || true
+      "$HC" kill "$t" >/dev/null 2>&1 || true
       w=0; while [ "$w" -lt 10 ] && is_up "$n"; do sleep 0.5; w=$((w+1)); done
     fi
     if is_up "$n"; then
@@ -105,22 +145,24 @@ case "${1:-hq}" in
     echo "$n stopped"
   else echo "$n is not running"; fi; done;;
   status)
-    hc_map=""
-    command -v hc >/dev/null 2>&1 && hc_map=$(hc ls --json 2>/dev/null | jq -r '.terminals[] | select(.state=="live") | ((.labels.orch // .name // "") + ":" + .address)' 2>/dev/null || true)
+    hc_live=""
+    [ -x "$HC" ] && hc_live=$(hc_map 2>/dev/null || true)
     for n in $(names); do
       if is_up "$n"; then
-        addr=$(printf '%s\n' "$hc_map" | awk -F: -v k="$n" '$1==k {print $2; exit}')
+        addr=$(printf '%s\n' "$hc_live" | awk -F '\t' -v k="$n" '$1==k {print $2; exit}')
         if [ -n "$addr" ]; then echo "up    $n  ($addr)"; else echo "up    $n  (herdr)"; fi
       else echo "      $n"; fi
     done
     "${PIO%/*}/avail" | head -1; "${PIO%/*}/seat" status | tail -1;;
   heal) # Recycle only an idle orchestrator older than pi binary (or still on legacy herdr when ORCH_TERM=hc). Busy ones keep running.
-    bin=$(command -v pi); bin_m=$(stat -c %Y "$bin"); rc=0
+    bin=$(pi_bin) || { echo "pio: pi not found; cannot compare orchestrator age to pi" >&2; exit 1; }
+    bin_m=$(stat -c %Y "$bin"); rc=0
+    hc_live=""; [ -x "$HC" ] && hc_live=$(hc_map 2>/dev/null || true)
     for n in $(names); do
       is_up "$n" || continue
       pid=$(jq -r .pid "$S/live/$n.json"); busy=$(jq -r '.busy // false' "$S/live/$n.json")
       start=$(stat -c %Y "/proc/$pid")
-      in_hc=$(hc_find "$n" || true); needs_migrate=false
+      in_hc=$(printf '%s\n' "$hc_live" | awk -F '\t' -v k="$n" '$1==k {print $2; exit}'); needs_migrate=false
       [ "$TERM_BACKEND" = hc ] && [ -z "$in_hc" ] && needs_migrate=true
       if [ "$start" -ge "$bin_m" ] && [ "$needs_migrate" = false ]; then echo "fresh $n"; continue; fi
       if [ "$busy" = true ]; then echo "stale-busy $n"; continue; fi
