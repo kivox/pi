@@ -12,8 +12,6 @@ KB_SELF="$(readlink -f "${BASH_SOURCE[0]:-$0}")"
 GITLEAKS_CONFIG="$(dirname "$(dirname "$KB_SELF")")/.gitleaks.toml"
 export GITLEAKS_CONFIG
 B=viking://resources/orchestra; M="${ORCH_STATE:-$HOME/.local/state/orchestra}/kb-sync"; slug() { tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g' | cut -c1-80; }
-# ov 0.5.9 accepts neither `-e` nor `--` before the pattern, so refuse a leading dash instead of letting it be parsed as an option.
-nonopt() { case "$1" in -*) echo "kb: pattern must not start with - (ov has no -- or -e)" >&2; exit 2;; esac; }
 put() { ov write "$2" --from-file "$1" --mode replace "${@:3}" >/dev/null 2>&1 || ov write "$2" --from-file "$1" --mode create "${@:3}" >/dev/null; }
 clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1; then
     # gitleaks 8.x has no NVIDIA rule; additionally reject known NVIDIA key shapes
@@ -29,10 +27,11 @@ clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1
     echo "kb: this looks like it contains a secret, or gitleaks failed; not saved" >&2; return 1
   fi; }
 case ${1:-} in
-  ask) timeout 60 ov search "${2:?question}" --mode context -n "${3:-20}";;
-  find) timeout 60 ov find "${2:?words}" -n "${3:-20}" --context-type resource -L 2;;
-  grep) nonopt "${2:?pattern}"; timeout 60 ov grep "${2}" -i -u "${3:-$B}" -n "${4:-20}";;
-  glob) nonopt "${2:?pattern}"; timeout 60 ov glob "${2}" -u "${3:-$B}" -n "${4:-50}" -s;;
+  ask) timeout 60 ov search --mode context -n "${3:-20}" -- "${2:?question}";;
+  find) timeout 60 ov find -n "${3:-20}" --context-type resource -L 2 -- "${2:?words}";;
+  # ov needs options before `--`; the `--` keeps a pattern that starts with - from being read as an option.
+  grep) timeout 60 ov grep -i -u "${3:-$B}" -n "${4:-20}" -- "${2:?pattern}";;
+  glob) timeout 60 ov glob -u "${3:-$B}" -n "${4:-50}" -s -- "${2:?pattern}";;
   read) timeout 30 ov read "${2:?uri}";;
   add) t=$(mktemp -p "$HOME/.cache/orchestra/tmp"); trap 'rm -f "$t"' EXIT; { printf '# %s\n\n%s, by %s\n\n' "${2:?title}" "$(date -u +%F)" "${OPENVIKING_PEER_ID:-$(whoami)}"; cat -- "${3:-/dev/stdin}"; } > "$t"; clean "$t"
        u="$B/notes/$(date -u +%Y%m%d)-$(slug "$2").md"; put "$t" "$u"; echo "$u";;
