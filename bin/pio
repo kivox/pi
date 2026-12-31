@@ -82,6 +82,7 @@ launch() { # NAME [pi args]: runs pi in the foreground as that orchestrator
   local pibin nd; pibin=$(pi_bin) || { echo "pio: pi not found (set PI_BIN or install under ~/.local/share/tcpsystems/tools/node-*/bin/pi)" >&2; exit 127; }
   nd=$(node_dir || true); [ -z "$nd" ] || export PATH="$nd:$PATH"
   export ORCH_NAME=$n ORCH_AGENT=$n OPENVIKING_PEER_ID=$n TMPDIR="$HOME/.cache/orchestra/tmp"; mkdir -p "$TMPDIR" "$S/up"; export PATH="${PIO%/bin/pio}/shims:$PATH"; echo $$ > "$S/up/$n"  # pi replaces this shell, so the pid stays right
+  export PI_LENS_LSP_IDLE_EVICT_MS="${PI_LENS_LSP_IDLE_EVICT_MS:-300000}"  # idle language servers (ts/py/md) exit after 5 min, not 20; they restart on the next request
   local fixed=(); mapfile -t fixed < <(jq -r --arg n "$n" '.orchestrators[$n].args // [] | .[]' "$R/projects.json")  # limits such as --tools apply to every start
   local box=() dir; while read -r dir; do [ -d "$dir" ] && box+=(--tmpfs "$dir"); done < <(jq -r --arg n "$n" --arg h "$HOME" '.orchestrators[$n].hide // [] | .[] | sub("^~"; $h)' "$R/projects.json")
   if [ ${#box[@]} -gt 0 ]; then box=(bwrap --dev-bind / / "${box[@]}"); fi  # hidden folders are empty for pi and everything it starts; without bwrap it does not start
