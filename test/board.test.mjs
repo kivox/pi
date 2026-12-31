@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 
 process.env.ORCH_STATE = mkdtempSync(join(tmpdir(), "orch-"));
-const { openBoard, render, retryLocked } = await import("../lib/board.mjs");
+const { dur, openBoard, render, retryLocked } = await import("../lib/board.mjs");
 const known = () => ["hq", "app", "fleet"];
 const board = (me, file, sent = []) => openBoard({ me, file, known, notify: (to, m) => sent.push([to, m.text]) });
 const file = () => join(mkdtempSync(join(tmpdir(), "board-")), "b.db");
@@ -61,6 +61,25 @@ test("health reports columns, oldest doing, stale leases and repeats", () => {
   assert.equal(h.staleDoing, 2);
   assert.ok(h.oldestDoing && h.oldestDoing.id === d.id);
   assert.equal(h.byCol.ready, 0);
+});
+
+test("health oldest_doing age is a duration, and dur formats it (not a timestamp)", () => {
+  const f = file();
+  const now = Math.floor(Date.now() / 1000);
+  const b = board("app", f);
+  const d = b.add({ title: "Old", ready: true }).card;
+  b.take(d.id, "openai");
+  const db = new DatabaseSync(f);
+  db.prepare("UPDATE card SET updated=? WHERE id=?").run(now - 1000, d.id);
+  db.close();
+  const h = b.health();
+  // regression: health() returns age = now - updated (a duration), so the CLI must format it with dur();
+  // passing this duration to ago() produced ~20815d (ago(duration) = now - duration = epoch of updated).
+  assert.ok(h.oldestDoing.age >= 999 && h.oldestDoing.age < 1050, String(h.oldestDoing.age));
+  assert.equal(dur(h.oldestDoing.age), "17m");
+  assert.equal(dur(0), "0m");
+  assert.equal(dur(60 * 60), "1h");
+  assert.equal(dur(2 * 24 * 60 * 60), "2d");
 });
 
 test("health counts repeated failures as holds", () => {

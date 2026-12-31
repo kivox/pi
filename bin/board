@@ -10,7 +10,7 @@
 // Finishing a card frees the cards that waited for it, and tells whoever asked for it.
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { ago, COLUMNS, line, openBoard, render } from "../lib/board.mjs";
+import { ago, COLUMNS, dur, line, openBoard, render } from "../lib/board.mjs";
 import { names } from "../lib/home.mjs";
 
 const [cmd = "", ...argv] = process.argv.slice(2);
@@ -80,7 +80,7 @@ try {
         .map(([col, n]) => `${col}=${n}`)
         .join(" ");
       console.log(`col ${byCol}`);
-      if (h.oldestDoing) console.log(`oldest_doing #${h.oldestDoing.id} ${ago(h.oldestDoing.age)} ${h.oldestDoing.title}`);
+      if (h.oldestDoing) console.log(`oldest_doing #${h.oldestDoing.id} ${dur(h.oldestDoing.age)} ${h.oldestDoing.title}`);
       console.log(`stale_doing ${h.staleDoing} retried ${h.retried} max_attempt ${h.highestAttempt}`);
       console.log(`blocked_with_dep ${h.holds} blocked_no_dep ${h.holdsNoDep} repeat_fails ${h.repeatFails}`);
       break;
