@@ -37,20 +37,25 @@ node_dir() { # directory of the node that runs pi, so a launch never depends on 
   done
   return 1
 }
-hc_map() { # prints ORCH_NAME<tab>ADDRESS for live hc terminals whose process really carries ORCH_NAME (a restored plain pi does not)
-  [ -x "$HC" ] || return 0
-  local addr pid orch
+hc_map() { # prints ORCH_NAME<tab>ADDRESS for live hc terminals whose process really carries ORCH_NAME (a restored plain pi does not); fails when hc is unreachable
+  [ -x "$HC" ] || return 1
+  local raw addr out pid orch
+  raw=$("$HC" ls --json 2>/dev/null) || return 1
+  printf '%s' "$raw" | jq -e '.terminals | type == "array"' >/dev/null 2>&1 || return 1
   while read -r addr; do
     [ -n "$addr" ] || continue
-    pid=$("$HC" get "$addr" 2>/dev/null | jq -r '(.foreground.pid // .pid) // empty' 2>/dev/null)
+    out=$("$HC" get "$addr" 2>/dev/null) || { echo "pio: hc get $addr failed" >&2; return 1; }
+    pid=$(printf '%s' "$out" | jq -r '(.foreground.pid // .pid) // empty' 2>/dev/null)
     [ -n "$pid" ] || continue
     orch=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^ORCH_NAME=//p' | head -1)
     [ -n "$orch" ] && printf '%s\t%s\n' "$orch" "$addr"
-  done < <("$HC" ls --json 2>/dev/null | jq -r '.terminals[] | select(.state=="live") | .address' 2>/dev/null || true)
+  done < <(printf '%s' "$raw" | jq -r '.terminals[] | select(.state=="live") | .address' 2>/dev/null || true)
+  return 0
 }
 hc_find() { # NAME: address of the live hc terminal that really runs NAME (ORCH_NAME=NAME); a stale terminal is not this orchestrator
-  [ -x "$HC" ] || return 1
-  hc_map | awk -F '\t' -v n="$1" '$1==n {print $2; exit}' | grep . || return 1
+  local map
+  map=$(hc_map) || return 1
+  printf '%s\n' "$map" | awk -F '\t' -v n="$1" '$1==n {print $2; exit}' | grep . || return 1
 }
 hc_find_any() { # NAME: any live hc terminal for NAME (by name or orch label), including a stale restored plain pi
   [ -x "$HC" ] || return 1
@@ -128,12 +133,17 @@ case "${1:-hq}" in
   read)
     n=${2:?name}; lines=${3:-60}; t=$(hc_find "$n" || true)
     if [ -n "$t" ]; then exec "$HC" read "$t" --lines "$lines"; fi
-    herdr pane read "$(herdr pane list | jq -r --arg n "$n" --arg d "$R/$n" '.result.panes[]|select(.label==$n or .name==$n or .cwd==$d)|.pane_id' | head -1)" --source recent-unwrapped --lines "$lines";;
+    pane=""
+    if command -v herdr >/dev/null 2>&1; then
+      pane=$(herdr pane list 2>/dev/null | jq -r --arg n "$n" --arg d "$R/$n" '.result.panes[]|select(.label==$n or .name==$n or .cwd==$d)|.pane_id' 2>/dev/null | head -1 || true)
+    fi
+    if [ -n "$pane" ]; then exec herdr pane read "$pane" --source recent-unwrapped --lines "$lines"; fi
+    echo "pio: $n is not running in hc or herdr" >&2; exit 1;;
   attach)
     n=${2:?name}; t=$(hc_find "$n" || true)
     if [ -n "$t" ]; then exec "$HC" attach "$t"; fi
     echo "pio: $n is not running in hc" >&2; exit 1;;
-  down) shift; for n in "$@"; do known "$n"; t=$(hc_find_any "$n" || true); if is_up "$n" || [ -n "$t" ]; then
+  down) shift; rc=0; for n in "$@"; do known "$n"; t=$(hc_find_any "$n" || true); if is_up "$n" || [ -n "$t" ]; then
     if [ -n "$t" ]; then
       "$HC" kill "$t" >/dev/null 2>&1 || true
       w=0; while [ "$w" -lt 10 ] && is_up "$n"; do sleep 0.5; w=$((w+1)); done
@@ -142,22 +152,25 @@ case "${1:-hq}" in
       kill "$(jq -r .pid "$S/live/$n.json")" 2>/dev/null || true
       w=0; while [ "$w" -lt 16 ] && is_up "$n"; do sleep 0.5; w=$((w+1)); done
     fi
-    echo "$n stopped"
-  else echo "$n is not running"; fi; done;;
+    if is_up "$n"; then echo "$n is still running" >&2; rc=1; else echo "$n stopped"; fi
+  else echo "$n is not running"; fi; done; exit $rc;;
   status)
-    hc_live=""
-    [ -x "$HC" ] && hc_live=$(hc_map 2>/dev/null || true)
+    hc_live=""; hc_ok=true
+    if [ -x "$HC" ]; then hc_live=$(hc_map 2>/dev/null) || hc_ok=false; else hc_ok=false; fi
     for n in $(names); do
       if is_up "$n"; then
         addr=$(printf '%s\n' "$hc_live" | awk -F '\t' -v k="$n" '$1==k {print $2; exit}')
-        if [ -n "$addr" ]; then echo "up    $n  ($addr)"; else echo "up    $n  (herdr)"; fi
+        if [ -n "$addr" ]; then echo "up    $n  ($addr)"; elif [ "$hc_ok" = true ]; then echo "up    $n  (herdr)"; else echo "up    $n  (hc unavailable)"; fi
       else echo "      $n"; fi
     done
     "${PIO%/*}/avail" | head -1; "${PIO%/*}/seat" status | tail -1;;
   heal) # Recycle only an idle orchestrator older than pi binary (or still on legacy herdr when ORCH_TERM=hc). Busy ones keep running.
     bin=$(pi_bin) || { echo "pio: pi not found; cannot compare orchestrator age to pi" >&2; exit 1; }
     bin_m=$(stat -c %Y "$bin"); rc=0
-    hc_live=""; [ -x "$HC" ] && hc_live=$(hc_map 2>/dev/null || true)
+    hc_live=""
+    if [ "$TERM_BACKEND" = hc ]; then
+      hc_live=$(hc_map) || { echo "pio: hc is not reachable; not recycling any orchestrator" >&2; exit 1; }
+    fi
     for n in $(names); do
       is_up "$n" || continue
       pid=$(jq -r .pid "$S/live/$n.json"); busy=$(jq -r '.busy // false' "$S/live/$n.json")

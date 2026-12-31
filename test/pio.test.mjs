@@ -184,6 +184,41 @@ test("pio heal recycles an orchestrator whose hc terminal is a restored plain pi
   assert.match(log, /hc run .*--name app/);
 });
 
+test("pio heal recycles nothing when hc is unreachable or missing", () => {
+  for (const hc of ["fail", "missing"]) {
+    const t = setup();
+    writeScript(join(t.bin, "hc"), hc === "fail" ? "exit 1" : "exit 0");
+    writeScript(join(t.bin, "pi"), "exit 0");
+    const pi = sleeper(t.dir, { ORCH_NAME: "app" });
+    writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: pi, busy: false }));
+    const env = hcEnv(t, hc === "missing" ? { HC_BIN: join(t.dir, "no-such-hc") } : {});
+    const r = run(env, ["heal"]);
+    assert.notEqual(r.status, 0, `${hc}: heal should fail when hc cannot be read`);
+    assert.match(r.stderr, /hc is not reachable/);
+    assert.doesNotMatch(r.stdout, /recycle app/);
+    assert.doesNotThrow(() => process.kill(pi, 0), `${hc}: the orchestrator must still be running`);
+    if (hc === "fail") {
+      const st = run(env, ["status"]);
+      assert.equal(st.status, 0, st.stderr);
+      assert.match(st.stdout, /up {4}app {2}\(hc unavailable\)/);
+    }
+  }
+});
+
+test("pio read reports when the orchestrator is in neither hc nor herdr", () => {
+  const t = setup();
+  writeScript(join(t.bin, "hc"), HC_STUB);
+  writeScript(join(t.bin, "herdr"), "exit 1"); // herdr-server stopped
+  writeScript(join(t.bin, "pi"), "exit 0");
+  const stale = sleeper(t.dir, {});
+  writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: stale, busy: false }));
+  writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t1", name: "app", state: "live" }] }));
+  writeFileSync(join(t.dir, "hc-get.json"), JSON.stringify({ pid: stale })); // no ORCH_NAME: not verified as the orchestrator
+  const r = run(hcEnv(t), ["read", "app"]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /not running in hc or herdr/);
+});
+
 test("pio heal keeps a verified hc orchestrator as fresh", async () => {
   const t = setup();
   writeScript(join(t.bin, "hc"), HC_STUB);
