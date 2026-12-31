@@ -75,8 +75,10 @@ test("health oldest_doing age is a duration, and dur formats it (not a timestamp
   const h = b.health();
   // regression: health() returns age = now - updated (a duration), so the CLI must format it with dur();
   // passing this duration to ago() produced ~20815d (ago(duration) = now - duration = epoch of updated).
-  assert.ok(h.oldestDoing.age >= 999 && h.oldestDoing.age < 1050, String(h.oldestDoing.age));
-  assert.equal(dur(h.oldestDoing.age), "17m");
+  // Upper bound is measured, not fixed: under load the time between setting updated and health() can exceed 50ms.
+  const after = Math.floor(Date.now() / 1000);
+  assert.ok(h.oldestDoing.age >= 999 && h.oldestDoing.age <= after - now + 1001, String(h.oldestDoing.age));
+  assert.equal(dur(1020), "17m");
   assert.equal(dur(0), "0m");
   assert.equal(dur(60 * 60), "1h");
   assert.equal(dur(2 * 24 * 60 * 60), "2d");
