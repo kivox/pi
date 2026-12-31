@@ -221,11 +221,14 @@ def runtime():
         out["pi"] = {"ok": rc == 0 and text.strip().startswith("1.12."), "note": (text or err).strip()[:40]}
     hc = shutil.which("hc")
     if hc:
-        rc, text, err = run_cmd([hc, "ls", "--json"], probe_timeout(8))
+        for _ in range(2):  # a busy hc core can miss one call under load; retry before calling it down
+            rc, text, err = run_cmd([hc, "ls", "--json"], probe_timeout(8))
+            if rc == 0:
+                break
         try:
             terms = json.loads(text)["terminals"]
             live = sum(1 for t in terms if t.get("state") == "live")
-            out["hc"] = {"ok": rc == 0, "note": f"{live} live terminals"}
+            out["hc"] = {"ok": rc == 0, "note": f"{live} live terminal{'s' if live != 1 else ''}"}
         except (ValueError, KeyError, TypeError):
             out["hc"] = {"ok": False, "note": "hc ls failed" if rc is not None else err}
     grok = shutil.which("grok")

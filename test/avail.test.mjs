@@ -82,3 +82,23 @@ test("avail runtime reports hc live terminals from hc ls --json", () => {
   assert.equal(data.runtime.herdr, undefined, "the legacy herdr row is gone");
   rmSync(h, { recursive: true, force: true });
 });
+
+test("avail retries the hc probe once when hc ls fails", () => {
+  const h = mkdtempSync(join(tmpdir(), "orch-avail-hc-retry-"));
+  mkdirSync(join(h, "bin"), { recursive: true });
+  writeFileSync(join(h, "seats.json"), JSON.stringify({ seats: {} }));
+  writeFileSync(join(h, "routes.json"), JSON.stringify({ routes: {} }));
+  writeFileSync(join(h, "bin", "pi"), "#!/bin/sh\necho 1.12.0\n", { mode: 0o755 });
+  writeFileSync(join(h, "bin", "grok"), "#!/bin/sh\necho 'You are logged in with cursor.com.'\n", { mode: 0o755 });
+  // The first hc ls fails (busy hc core under load), the second answers.
+  writeFileSync(
+    join(h, "bin", "hc"),
+    `#!/bin/sh\nif [ ! -f "${h}/first" ]; then touch "${h}/first"; exit 1; fi\necho '{"terminals":[{"address":"t1","state":"live"}]}'\n`,
+    { mode: 0o755 },
+  );
+  const env = { ...process.env, ORCHESTRA_HOME: h, ORCH_STATE: join(h, "state"), PATH: `${join(h, "bin")}:${process.env.PATH}` };
+  execFileSync("python3", [join(root, "bin", "avail"), "refresh", "--all"], { encoding: "utf8", env });
+  const data = JSON.parse(readFileSync(join(h, "state", "availability.json"), "utf8"));
+  assert.deepEqual(data.runtime.hc, { ok: true, note: "1 live terminal" });
+  rmSync(h, { recursive: true, force: true });
+});
