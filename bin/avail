@@ -178,6 +178,8 @@ def tell(back, rows):
     line = "; ".join(f"{s} ({', '.join(f'{w['name']} {100 - w['used_pct']:.0f}% left' for w in rows[s]['windows']) or 'quota unknown'})" for s in seats)
     msg = f"Quota is back on {line}. If your backlog has work that fits, delegate it with the seat-* agents now."
     print(msg)
+    if os.environ.get("AVAIL_NO_NOTIFY"):
+        return
     cli = H / ".pi/agent/npm/node_modules/pi-intercom/cli.mjs"
     try:
         subprocess.run(["node", str(cli), "send", "--name", "availability", "--to", "hq", "--text", msg], capture_output=True, timeout=20)

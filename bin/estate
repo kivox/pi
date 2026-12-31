@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // estate - write down what can be used right now, from live data, as a skill every orchestrator can read.
-// Reads STATE/availability.json and STATE/cool, ORCHESTRA_HOME/config.json and hosts.json.
+// Reads `seat status --json` (seats.json + availability.json + cool), ORCHESTRA_HOME/config.json and hosts.json.
 // Writes ORCHESTRA_HOME/library/skills/estate/SKILL.md and STATE/estate.txt (the short form added to work rounds).
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
-import { config, HOME, readJson, STATE } from "../lib/home.mjs";
+import { config, HOME, PACKAGE, readJson, STATE } from "../lib/home.mjs";
 
 const now = Math.floor(Date.now() / 1000);
 const when = (t) => new Date(t * 1000).toISOString().slice(5, 16).replace("T", " ") + "Z";
@@ -17,21 +18,46 @@ const cool = (() => {
 })();
 const spent = new Map(cool.filter(([k]) => !k.startsWith("model__")).map(([k, c]) => [k, c.until]));
 const reg = readJson(join(HOME, "seats.json"), {}).seats ?? {};
-const seats = Object.entries(readJson(join(STATE, "availability.json"), {}).seats ?? {}).map(([id, s]) => {
+const avail = readJson(join(STATE, "availability.json"), {});
+function rowFromAvail(id, s) {
   const windows = (s.windows ?? []).filter((w) => w.used_pct != null);
   const tight = windows.sort((a, b) => b.used_pct - a.used_pct)[0];
   const until = Math.max(spent.get(id) ?? 0, s.state === "limited" || s.state === "unknown" ? (s.until ?? 0) : 0);
   const long = windows.find((w) => w.name === "weekly");
   const left = tight ? 100 - tight.used_pct : null;
   const off = reg[id]?.off;
-  return { id, until, left, expires: long?.resets_at, off, ok: !off && s.state === "live" && until <= now && left !== 0 };
-});
+  return { id, until, left, expires: long?.resets_at, off, why: "", ok: !off && s.state === "live" && until <= now && left !== 0 };
+}
+// seat status is the authority on whether a seat can be used: it applies seats.json "off",
+// cooldowns, 5h caps and quota windows. Reading its JSON keeps estate and seat status in agreement.
+let status = [];
+try {
+  const r = spawnSync(join(PACKAGE, "bin/seat"), ["status", "--json"], { encoding: "utf8", timeout: 15000 });
+  if (r.status === 0) status = JSON.parse(r.stdout).seats ?? [];
+} catch {
+  status = [];
+}
+const seats = status.length
+  ? status.map((r) => {
+      const s = avail.seats?.[r.id] ?? {};
+      const windows = (r.windows ?? []).filter((w) => w.used_pct != null);
+      const tight = [...windows].sort((a, b) => b.used_pct - a.used_pct)[0];
+      const long = windows.find((w) => w.name === "weekly");
+      const left = tight ? 100 - tight.used_pct : null;
+      const off = reg[r.id]?.off;
+      const until = Math.max(r.until ?? 0, spent.get(r.id) ?? 0, s.until ?? 0);
+      return { id: r.id, until, left, expires: long?.resets_at, off, why: r.why ?? "", ok: r.ok === true };
+    })
+  : Object.entries(avail.seats ?? {}).map(([id, s]) => rowFromAvail(id, s));
+const known = new Set(seats.map((s) => s.id));
+for (const [id, s] of Object.entries(avail.seats ?? {})) if (!known.has(id)) seats.push(rowFromAvail(id, s));
 const usable = seats.filter((s) => s.ok);
 const soon = usable.filter((s) => s.expires && s.expires - now < 48 * 3600 && s.left > 10);
 const list = (a) => a.map((s) => (s.left == null ? s.id : `${s.id} ${Math.round(s.left)}%`)).join(", ") || "none";
 const hosts = Object.entries(readJson(join(HOME, "hosts.json"), {}));
 const parked = cool.filter(([k]) => k.startsWith("model__")).map(([, c]) => `${c.model} until ${when(c.until)}`);
-const runtime = Object.entries(readJson(join(STATE, "availability.json"), {}).runtime ?? {});
+const runtime = Object.entries(avail.runtime ?? {});
+const stateOf = (s) => (s.ok ? "usable" : s.off ? `off: ${s.off}` : s.until > now ? `spent until ${when(s.until)}` : s.why || "not usable");
 
 const summary = [
   `Seats usable now: ${list(usable)}.`,
@@ -53,7 +79,7 @@ ${summary.join("\n")}
 ## Seats (\`seat run --class code|review|research|bulk\`)
 | seat | left | state |
 |---|---|---|
-${seats.map((s) => `| ${s.id} | ${s.left == null ? "?" : `${Math.round(s.left)}%`} | ${s.ok ? "usable" : s.off ? `off: ${s.off}` : s.until > now ? `spent until ${when(s.until)}` : "not signed in or unknown"} |`).join("\n")}
+${seats.map((s) => `| ${s.id} | ${s.left == null ? "?" : `${Math.round(s.left)}%`} | ${stateOf(s)} |`).join("\n")}
 
 ## Models parked after errors
 ${parked.slice(0, 20).join("\n") || "none"}

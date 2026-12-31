@@ -133,6 +133,12 @@ test("seats marked off in seats.json are not usable, never announced as back, an
   mkdirSync(join(h, "bin"), { recursive: true });
   mkdirSync(join(h, "lib"), { recursive: true });
   mkdirSync(join(h, "state"), { recursive: true });
+  mkdirSync(join(h, ".pi/agent/npm/node_modules/pi-intercom"), { recursive: true });
+  // If tell() ever tries to send, it hits this fake CLI in the temp HOME, never the real hq intercom.
+  writeFileSync(
+    join(h, ".pi/agent/npm/node_modules/pi-intercom/cli.mjs"),
+    `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(join(h, "intercom-sent"))}, "sent");`,
+  );
   const future = new Date(Date.now() + 3600 * 1000).toISOString();
   const offReason = "Claude outside the Claude Code plan";
   writeFileSync(
@@ -165,11 +171,19 @@ test("seats marked off in seats.json are not usable, never announced as back, an
       `    r = {"seat": "agy1-gemini", "state": "live", "windows": [{"name": "gemini/weekly", "used_pct": 10, "resets_at": "${future}"}, {"name": "claude/weekly", "used_pct": 10, "resets_at": "${future}"}], "source": "stub", "checked_at": "2026-12-31T00:00:00Z", "note": ""}\n` +
       '    return {"agy1": ("agy", lambda: r, ["agy1-gemini", "agy1-claude"])}\n',
   );
-  const env = { ...process.env, ORCHESTRA_HOME: h, ORCH_STATE: join(h, "state"), PATH: `${join(h, "bin")}:${process.env.PATH}` };
+  const env = {
+    ...process.env,
+    HOME: h,
+    ORCHESTRA_HOME: h,
+    ORCH_STATE: join(h, "state"),
+    AVAIL_NO_NOTIFY: "1",
+    PATH: `${join(h, "bin")}:${process.env.PATH}`,
+  };
 
   const out = execFileSync("python3", [join(root, "bin", "avail"), "refresh", "--all"], { encoding: "utf8", env });
-  assert.match(out, /Quota is back on agy1-gemini/, "the usable seat is still announced");
+  assert.match(out, /Quota is back on agy1-gemini/, "the usable seat is still announced on stdout");
   assert.doesNotMatch(out, /Quota is back on .*agy1-claude/, "an off seat is never announced as back");
+  assert.equal(existsSync(join(h, "intercom-sent")), false, "AVAIL_NO_NOTIFY suppresses the intercom send");
 
   const data = JSON.parse(readFileSync(join(h, "state", "availability.json"), "utf8"));
   assert.equal(data.seats["agy1-claude"].ok, false, "off seat row is not ok");
