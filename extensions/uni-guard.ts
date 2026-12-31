@@ -19,7 +19,8 @@ export default function (pi: ExtensionAPI) {
     if (CANVAS_HOST_RE.test(command) && CANVAS_WRITE_RE.test(command)) {
       return {
         block: true as const,
-        reason: "Blocked write/upload request targeting herts.instructure.com (Canvas portals and APIs are strictly read-only). University portals are read-only per UPR AS14 academic integrity policy.",
+        reason:
+          "Blocked write/upload request targeting herts.instructure.com (Canvas portals and APIs are strictly read-only). University portals are read-only per UPR AS14 academic integrity policy.",
       };
     }
 
