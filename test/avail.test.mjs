@@ -102,3 +102,28 @@ test("avail retries the hc probe once when hc ls fails", () => {
   assert.deepEqual(data.runtime.hc, { ok: true, note: "1 live terminal" });
   rmSync(h, { recursive: true, force: true });
 });
+
+test("avail runtime reuses the grok seat probe instead of calling grok models again", () => {
+  const h = mkdtempSync(join(tmpdir(), "orch-avail-grok-"));
+  mkdirSync(join(h, "bin"), { recursive: true });
+  mkdirSync(join(h, "lib"), { recursive: true });
+  writeFileSync(join(h, "seats.json"), JSON.stringify({ seats: { grok: { vendor: "xai", kind: "acp", bin: "grok", account: "grok", max: 1, classes: {} } } }));
+  writeFileSync(join(h, "routes.json"), JSON.stringify({ routes: {} }));
+  writeFileSync(join(h, "bin", "pi"), "#!/bin/sh\necho 1.12.0\n", { mode: 0o755 });
+  writeFileSync(join(h, "bin", "hc"), "#!/bin/sh\necho '{\"terminals\":[]}'\n", { mode: 0o755 });
+  // The grok probe answers 'signed in'; if runtime calls grok instead of reusing the probe, this marker appears.
+  writeFileSync(join(h, "bin", "grok"), `#!/bin/sh\ntouch "${h}/grok-called"\nexit 1\n`, { mode: 0o755 });
+  writeFileSync(
+    join(h, "lib", "probes.py"),
+    'EVERY = {}\n' +
+      'def jobs(REG):\n' +
+      '    return {"grok": ("grok", lambda: {"seat": "grok", "state": "unknown", "windows": [], "source": "stub", "checked_at": "2026-12-31T00:00:00Z", "note": "signed in; CLI exposes no quota/reset read"}, ["grok"])}\n',
+  );
+  const env = { ...process.env, ORCHESTRA_HOME: h, ORCH_STATE: join(h, "state"), PATH: `${join(h, "bin")}:${process.env.PATH}` };
+  execFileSync("python3", [join(root, "bin", "avail"), "refresh", "--all"], { encoding: "utf8", env });
+  const data = JSON.parse(readFileSync(join(h, "state", "availability.json"), "utf8"));
+  assert.equal(existsSync(join(h, "grok-called")), false, "runtime did not call grok models again");
+  assert.deepEqual(data.runtime.grok, { ok: true, note: "signed in" });
+  assert.equal(data.seats.grok.note, "signed in");
+  rmSync(h, { recursive: true, force: true });
+});
