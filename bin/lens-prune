@@ -6,10 +6,13 @@
 // typescript, ... rows for as long as the pi process lives (340 of 349 rows dead on core 2026-12-31).
 //   lens-prune [--dry-run] [--file PATH] [--quiet]
 // Only rows whose pid is gone, or whose pid now belongs to a different process (processStart differs),
-// are removed. Live instances and their live children are kept as they are.
+// are removed. Live instances and their live children are kept as they are, and dead instances are left
+// alone because pi-lens's orphan sweep uses their child rows.
+// The read-modify-write runs under pi-lens's own generation lock (<file>.locks + <file>.lock), so it
+// is mutually exclusive with pi-lens's registry writers.
 import * as fs from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const args = process.argv.slice(2);
 let dry = false;
@@ -19,8 +22,14 @@ for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a === "--dry-run") dry = true;
   else if (a === "--quiet") quiet = true;
-  else if (a === "--file") file = args[++i];
-  else {
+  else if (a === "--file") {
+    const value = args[++i];
+    if (!value) {
+      console.error("lens-prune: --file needs a path");
+      process.exit(2);
+    }
+    file = value;
+  } else {
     console.error(`lens-prune: unknown argument ${a}`);
     process.exit(2);
   }
@@ -28,6 +37,13 @@ for (let i = 0; i < args.length; i++) {
 
 const USER_HZ = 100;
 const NSEC_PER_TICK = 1e9 / USER_HZ;
+const START_RE = /^\d+@[0-9a-f-]{36}$/;
+// pi-lens's generation lock (dist/clients/instance-registry-lock.js in pi-lens 4.9.0).
+const GENERATION = /^lock\.(\d+)(\.released)?$/;
+const LOCK_STALE_MS = 5000;
+const LOCK_WAIT_MS = 2000;
+const LOCK_MIN_BACKOFF_MS = 5;
+const LOCK_MAX_BACKOFF_MS = 25;
 
 function readProcessStart(pid) {
   try {
@@ -61,11 +77,139 @@ function isAlive(pid, processStart) {
   } catch (err) {
     if (err?.code === "ESRCH") return false;
   }
-  if (processStart) {
+  // Only compare identities we can parse; an unknown stored format means "cannot tell" -> keep.
+  if (processStart && START_RE.test(processStart)) {
     const actual = readProcessStart(pid);
     if (actual !== undefined && actual !== processStart) return false;
   }
   return true;
+}
+
+function topGeneration(entries) {
+  let top = 0;
+  for (const name of entries) {
+    const m = GENERATION.exec(name);
+    if (m && !m[2]) top = Math.max(top, Number(m[1]));
+  }
+  return top;
+}
+
+function pidFileOwner(path) {
+  try {
+    const pid = Number(fs.readFileSync(path, "utf8").trim().split(/\s+/)[0]);
+    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function pidFileIsStale(path) {
+  try {
+    const stat = fs.statSync(path);
+    if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) return true;
+    const pid = pidFileOwner(path);
+    if (pid === undefined) return false;
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (err) {
+      return err?.code === "ESRCH";
+    }
+  } catch {
+    return false;
+  }
+}
+
+function tryAcquireGeneration(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const listed = fs.readdirSync(dir);
+  const top = topGeneration(listed);
+  const free = top === 0 || listed.includes(`lock.${top}.released`);
+  if (!free && !pidFileIsStale(join(dir, `lock.${top}`))) return undefined;
+  const generation = top + 1;
+  try {
+    fs.writeFileSync(join(dir, `lock.${generation}`), `${process.pid} ${Date.now()}\n`, { flag: "wx" });
+  } catch (err) {
+    if (err?.code === "EEXIST" || err?.code === "EPERM" || err?.code === "EBUSY") return undefined;
+    throw err;
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (err) {
+    releaseGeneration({ dir, generation });
+    throw err;
+  }
+  if (topGeneration(entries) > generation) {
+    releaseGeneration({ dir, generation });
+    return undefined;
+  }
+  for (const name of entries) {
+    const m = GENERATION.exec(name);
+    if (!m || Number(m[1]) + 1 >= generation) continue;
+    try {
+      fs.unlinkSync(join(dir, name));
+    } catch {}
+  }
+  return { dir, generation };
+}
+
+function releaseGeneration(hold) {
+  try {
+    fs.writeFileSync(join(hold.dir, `lock.${hold.generation}.released`), "", { flag: "wx" });
+  } catch {}
+}
+
+function createLegacyLock(lock) {
+  try {
+    fs.writeFileSync(lock, `${process.pid} ${Date.now()}\n`, { flag: "wx" });
+    return true;
+  } catch (err) {
+    if (err?.code === "EEXIST" || err?.code === "EPERM" || err?.code === "EBUSY") return false;
+    throw err;
+  }
+}
+
+function takeLegacyLock(lock) {
+  if (createLegacyLock(lock)) return true;
+  if (!pidFileIsStale(lock)) return false;
+  try {
+    fs.unlinkSync(lock);
+  } catch {}
+  return createLegacyLock(lock);
+}
+
+function releaseLegacyLock(lock) {
+  if (pidFileOwner(lock) !== process.pid) return;
+  try {
+    fs.unlinkSync(lock);
+  } catch {}
+}
+
+function tryAcquire(target) {
+  const dir = `${target}.locks`;
+  const hold = tryAcquireGeneration(dir);
+  if (!hold) return undefined;
+  const legacy = `${target}.lock`;
+  if (takeLegacyLock(legacy)) return { hold, legacy };
+  releaseGeneration(hold);
+  return undefined;
+}
+
+function releaseLock(lock) {
+  releaseLegacyLock(lock.legacy);
+  releaseGeneration(lock.hold);
+}
+
+function acquireLock(target) {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  do {
+    const lock = tryAcquire(target);
+    if (lock) return lock;
+    const wait = LOCK_MIN_BACKOFF_MS + Math.floor(Math.random() * (LOCK_MAX_BACKOFF_MS - LOCK_MIN_BACKOFF_MS + 1));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(wait, Math.max(1, deadline - Date.now())));
+  } while (Date.now() <= deadline);
+  return undefined;
 }
 
 function readRegistry(path) {
@@ -78,12 +222,16 @@ function readRegistry(path) {
 function prune(data) {
   let totalChildren = 0;
   let removedChildren = 0;
+  let unknownChildren = 0;
   let changedInstances = 0;
   for (const inst of data.instances) {
     if (!inst || !Array.isArray(inst.lspChildren)) continue;
     totalChildren += inst.lspChildren.length;
     const kept = inst.lspChildren.filter((child) => {
-      if (!child || typeof child.pid !== "number" || !Number.isInteger(child.pid) || child.pid <= 0) return false;
+      if (!child || typeof child.pid !== "number" || !Number.isInteger(child.pid) || child.pid <= 0) {
+        unknownChildren++;
+        return true;
+      }
       return isAlive(child.pid, child.processStart);
     });
     const removed = inst.lspChildren.length - kept.length;
@@ -97,13 +245,25 @@ function prune(data) {
       changedInstances++;
     }
   }
-  return { totalChildren, removedChildren, changedInstances };
+  return { instances: data.instances.length, totalChildren, removedChildren, unknownChildren, changedInstances };
 }
 
 if (!fs.existsSync(file)) {
   console.log(`lens-prune: ${file} does not exist`);
   process.exit(0);
 }
+
+// Remove temp files a killed earlier run may have left beside the registry.
+try {
+  const base = file.split("/").pop();
+  for (const name of fs.readdirSync(dirname(file))) {
+    if (!name.startsWith(`${base}.lens-prune.`) || !name.endsWith(".tmp")) continue;
+    const p = join(dirname(file), name);
+    try {
+      if (Date.now() - fs.statSync(p).mtimeMs > 3600000) fs.unlinkSync(p);
+    } catch {}
+  }
+} catch {}
 
 let registry;
 try {
@@ -118,39 +278,37 @@ let unchanged = false;
 if (dry) {
   stats = prune(registry.data);
 } else {
-  stats = undefined;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const before = readRegistry(file);
-    const result = prune(before.data);
-    if (result.removedChildren === 0 && result.changedInstances === 0) {
-      stats = result;
-      unchanged = true;
-      break;
-    }
-    // Do not overwrite a concurrent pi-lens write: if the file changed since we read it, try again.
-    if (fs.readFileSync(file, "utf8") !== before.text) continue;
-    const tmp = `${file}.lens-prune.${process.pid}.tmp`;
-    const mode = fs.statSync(file).mode & 0o777;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(before.data), { mode });
-      fs.renameSync(tmp, file);
-      stats = result;
-      break;
-    } catch {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {}
-    }
-  }
-  if (stats === undefined) {
-    console.error(`lens-prune: could not write ${file} (changed under us 5 times or write failed)`);
+  const lock = acquireLock(file);
+  if (!lock) {
+    console.error(`lens-prune: could not acquire ${file}.locks within ${LOCK_WAIT_MS} ms`);
     process.exit(1);
+  }
+  try {
+    registry = readRegistry(file);
+    stats = prune(registry.data);
+    unchanged = stats.removedChildren === 0 && stats.changedInstances === 0;
+    if (!unchanged) {
+      const tmp = `${file}.lens-prune.${process.pid}.tmp`;
+      const mode = fs.statSync(file).mode & 0o777;
+      fs.writeFileSync(tmp, JSON.stringify(registry.data));
+      fs.chmodSync(tmp, mode);
+      try {
+        fs.renameSync(tmp, file);
+      } catch (err) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {}
+        throw err;
+      }
+    }
+  } finally {
+    releaseLock(lock);
   }
 }
 
 if (!quiet) {
   console.log(
-    `lens-prune: ${file}: ${registry.data.instances.length} instances, ${stats.totalChildren} child rows, ${stats.removedChildren} dead removed, ${stats.totalChildren - stats.removedChildren} kept${dry ? " [dry-run]" : unchanged ? " [unchanged]" : ""}`,
+    `lens-prune: ${file}: ${stats.instances} instances, ${stats.totalChildren} child rows, ${stats.removedChildren} dead removed, ${stats.totalChildren - stats.removedChildren} kept${stats.unknownChildren > 0 ? `, ${stats.unknownChildren} unknown kept` : ""}${dry ? " [dry-run]" : unchanged ? " [unchanged]" : ""}`,
   );
 }
 process.exit(0);
