@@ -5,7 +5,7 @@
 # appear in prose after "keyed," as generic-api-key. That is a false
 # positive: the value is a local model name, not a credential.
 # Example (hq/STATE.md line 8): "llama-brief :8095 keyed,
-# qwen3-4b-instruct-2507 via door 10.90.0.4:8099".
+# qwen3-4b-instruct-2507 via door <mesh-ip>:8099".
 #
 # Convention: default ruleset stays on; this allowlist only waives the
 # "keyed, <model-id>" match shape. Real credentials are still detected.

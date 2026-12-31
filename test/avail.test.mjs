@@ -115,8 +115,8 @@ test("avail runtime reuses the grok seat probe instead of calling grok models ag
   writeFileSync(join(h, "bin", "grok"), `#!/bin/sh\ntouch "${h}/grok-called"\nexit 1\n`, { mode: 0o755 });
   writeFileSync(
     join(h, "lib", "probes.py"),
-    'EVERY = {}\n' +
-      'def jobs(REG):\n' +
+    "EVERY = {}\n" +
+      "def jobs(REG):\n" +
       '    return {"grok": ("grok", lambda: {"seat": "grok", "state": "unknown", "windows": [], "source": "stub", "checked_at": "2026-12-31T00:00:00Z", "note": "signed in; CLI exposes no quota/reset read"}, ["grok"])}\n',
   );
   const env = { ...process.env, ORCHESTRA_HOME: h, ORCH_STATE: join(h, "state"), PATH: `${join(h, "bin")}:${process.env.PATH}` };

@@ -74,7 +74,7 @@ hc_find_any() { # NAME: any live local hc terminal for NAME (by name or orch lab
 }
 hc_clear_stale() { # NAME: kill any live hc terminal for NAME when it is not up
   local t; t=$(hc_find_any "$1" || true)
-  [ -n "$t" ] && "$HC" kill "$t" >/dev/null 2>&1 || true
+  [ -n "$t" ] && { "$HC" kill "$t" >/dev/null 2>&1 || true; }
 }
 clear_restored() { # NAME WORKSPACE: closes tabs of NAME that run without the identity
   command -v herdr >/dev/null 2>&1 || return 0
