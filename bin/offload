@@ -24,7 +24,7 @@ id=$(basename "$root")-$(printf %s "$root" | sha1sum | cut -c1-8); far=.cache/of
 exec 8>"${ORCH_STATE:-$HOME/.local/state/orchestra}/.offload-$m-$id"; flock -w 600 8 || { echo "offload: the same repository is still running on $m" >&2; exit 75; }
 "${S[@]}" "$m" "mkdir -p $far"
 W=$(mktemp -d -p "$HOME/.cache/orchestra/tmp"); trap 'rm -rf "$W"' EXIT; cd "$root"
-pick() { while IFS= read -r -d '' f; do case ${f##*/} in .env*|*.env|id_ecdsa*|id_dsa*|.git-credentials|.pgpass|*.jks|kubeconfig|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|.npmrc|.netrc|*.tfvars|credentials*.json|*service-account*.json) ;; *) if [ -f "$f" ] && [ ! -L "$f" ]; then printf '%s\0' "$f"; fi;; esac; done; }
+pick() { while IFS= read -r -d '' f; do case ${f##*/} in .env.example|.env.sample|.env.template) ;; .env*|*.env|id_ecdsa*|id_dsa*|.git-credentials|.pgpass|*.jks|kubeconfig|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|.npmrc|.netrc|*.tfvars|credentials*.json|*service-account*.json) continue;; esac; if [ -f "$f" ] && [ ! -L "$f" ]; then printf '%s\0' "$f"; fi; done; }
 git ls-files -z -c | pick > "$W/tracked"; { git ls-files -z -o --exclude-standard; git diff --cached --name-only -z --no-renames; git diff --name-only -z --no-renames; } | sort -zu | pick > "$W/new"
 # Uncommitted files were never reviewed, so look for secrets in them before they leave this machine. No scan, no copy.
 if [ -s "$W/new" ]; then mkdir "$W/scan"; rsync -a --from0 --files-from="$W/new" ./ "$W/scan/"
