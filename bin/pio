@@ -163,7 +163,7 @@ case "${1:-hq}" in
     for n in $(names); do
       if is_up "$n"; then
         addr=$(printf '%s\n' "$hc_live" | awk -F '\t' -v k="$n" '$1==k {print $2; exit}')
-        if [ -n "$addr" ]; then echo "up    $n  ($addr)"; elif [ "$hc_ok" = true ]; then echo "up    $n  (herdr)"; else echo "up    $n  (hc unavailable)"; fi
+        if [ -n "$addr" ]; then echo "up    $n  ($addr)"; elif [ "$hc_ok" = true ]; then echo "up    $n  (not in hc)"; else echo "up    $n  (hc unavailable)"; fi
       else echo "      $n"; fi
     done
     "${PIO%/*}/avail" | head -1; "${PIO%/*}/seat" status | tail -1;;
