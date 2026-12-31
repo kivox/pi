@@ -36,13 +36,13 @@ test("avail moves non-cooldown state out of cool/ instead of crashing", () => {
   rmSync(home, { recursive: true, force: true });
 });
 
-test("a slow pi/herdr/grok probe does not fail the refresh", () => {
+test("a slow pi/hc/grok probe does not fail the refresh", () => {
   const slow = mkdtempSync(join(tmpdir(), "orch-avail-slow-"));
   mkdirSync(join(slow, "bin"), { recursive: true });
   writeFileSync(join(slow, "seats.json"), JSON.stringify({ seats: {} }));
   writeFileSync(join(slow, "routes.json"), JSON.stringify({ routes: {} }));
   // The runtime probes hang past their timeout (AVAIL_PROBE_TIMEOUT shortens them for this test).
-  for (const name of ["pi", "herdr", "grok"]) {
+  for (const name of ["pi", "hc", "grok"]) {
     writeFileSync(join(slow, "bin", name), "#!/bin/sh\nsleep 5\n", { mode: 0o755 });
   }
   const env = {
@@ -54,9 +54,51 @@ test("a slow pi/herdr/grok probe does not fail the refresh", () => {
   };
   execFileSync("python3", [join(root, "bin", "avail"), "refresh", "--all"], { encoding: "utf8", env });
   const data = JSON.parse(readFileSync(join(slow, "state", "availability.json"), "utf8"));
-  for (const name of ["pi", "herdr", "grok"]) {
+  for (const name of ["pi", "hc", "grok"]) {
     assert.equal(data.runtime[name].ok, false, `${name} is reported down, not crashed`);
     assert.match(data.runtime[name].note, /timed out/, `${name} note says it timed out`);
   }
   rmSync(slow, { recursive: true, force: true });
+});
+
+test("avail runtime reports hc live terminals from hc ls --json", () => {
+  const h = mkdtempSync(join(tmpdir(), "orch-avail-hc-"));
+  mkdirSync(join(h, "bin"), { recursive: true });
+  writeFileSync(join(h, "seats.json"), JSON.stringify({ seats: {} }));
+  writeFileSync(join(h, "routes.json"), JSON.stringify({ routes: {} }));
+  writeFileSync(join(h, "bin", "pi"), "#!/bin/sh\necho 1.12.0\n", { mode: 0o755 });
+  writeFileSync(join(h, "bin", "grok"), "#!/bin/sh\necho 'You are logged in with cursor.com.'\n", { mode: 0o755 });
+  writeFileSync(
+    join(h, "bin", "hc"),
+    '#!/bin/sh\necho \'{"terminals":[{"address":"t1","state":"live"},{"address":"t2","state":"live"},{"address":"t3","state":"closed"}]}\'\n',
+    { mode: 0o755 },
+  );
+  const env = { ...process.env, ORCHESTRA_HOME: h, ORCH_STATE: join(h, "state"), PATH: `${join(h, "bin")}:${process.env.PATH}` };
+  execFileSync("python3", [join(root, "bin", "avail"), "refresh", "--all"], { encoding: "utf8", env });
+  const data = JSON.parse(readFileSync(join(h, "state", "availability.json"), "utf8"));
+  assert.deepEqual(data.runtime.hc, { ok: true, note: "2 live terminals" });
+  assert.equal(data.runtime.pi.ok, true);
+  assert.equal(data.runtime.grok.ok, true);
+  assert.equal(data.runtime.herdr, undefined, "the legacy herdr row is gone");
+  rmSync(h, { recursive: true, force: true });
+});
+
+test("avail retries the hc probe once when hc ls fails", () => {
+  const h = mkdtempSync(join(tmpdir(), "orch-avail-hc-retry-"));
+  mkdirSync(join(h, "bin"), { recursive: true });
+  writeFileSync(join(h, "seats.json"), JSON.stringify({ seats: {} }));
+  writeFileSync(join(h, "routes.json"), JSON.stringify({ routes: {} }));
+  writeFileSync(join(h, "bin", "pi"), "#!/bin/sh\necho 1.12.0\n", { mode: 0o755 });
+  writeFileSync(join(h, "bin", "grok"), "#!/bin/sh\necho 'You are logged in with cursor.com.'\n", { mode: 0o755 });
+  // The first hc ls fails (busy hc core under load), the second answers.
+  writeFileSync(
+    join(h, "bin", "hc"),
+    `#!/bin/sh\nif [ ! -f "${h}/first" ]; then touch "${h}/first"; exit 1; fi\necho '{"terminals":[{"address":"t1","state":"live"}]}'\n`,
+    { mode: 0o755 },
+  );
+  const env = { ...process.env, ORCHESTRA_HOME: h, ORCH_STATE: join(h, "state"), PATH: `${join(h, "bin")}:${process.env.PATH}` };
+  execFileSync("python3", [join(root, "bin", "avail"), "refresh", "--all"], { encoding: "utf8", env });
+  const data = JSON.parse(readFileSync(join(h, "state", "availability.json"), "utf8"));
+  assert.deepEqual(data.runtime.hc, { ok: true, note: "1 live terminal" });
+  rmSync(h, { recursive: true, force: true });
 });

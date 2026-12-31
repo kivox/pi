@@ -281,3 +281,59 @@ test("read-mode jail keeps zcode and goose state writable and secrets hidden", (
     fs.rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+test("read mode refuses hc commands and allows a plain command", () => {
+  const t = setup({});
+  const bin = join(t.dir, "fake-acp.mjs");
+  fs.writeFileSync(
+    bin,
+    `#!${process.execPath}
+import fs from "node:fs";
+import readline from "node:readline";
+let nextId = 1000;
+const pending = new Map();
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const call = (method, params) => new Promise((resolve) => { const id = nextId++; pending.set(id, resolve); send({ jsonrpc: "2.0", id, method, params }); });
+const opts = [
+  { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+  { optionId: "allow-always", name: "Allow always", kind: "allow_always" },
+  { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
+  { optionId: "reject-always", name: "Reject always", kind: "reject_always" },
+];
+const ask = (toolCallId, title, command) => call("session/request_permission", { sessionId: "acp-sess-1", toolCall: { toolCallId, title, kind: "execute", rawInput: { command }, status: "pending" }, options: opts });
+readline.createInterface({ input: process.stdin }).on("line", async (line) => {
+  let m; try { m = JSON.parse(line); } catch { return; }
+  if (m.id !== undefined && pending.has(m.id)) { pending.get(m.id)(m.result); pending.delete(m.id); return; }
+  if (m.method === "initialize") return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, capabilities: {}, agentInfo: { name: "fake-acp", version: "1" } } });
+  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "acp-sess-1", models: { availableModels: [{ modelId: "m1" }] }, modes: { availableModes: [{ id: "auto" }] } } });
+  if (m.method === "session/set_mode") return send({ jsonrpc: "2.0", id: m.id, result: {} });
+  if (m.method === "session/prompt") {
+    const killed = await ask("tc1", "hc kill t1", "hc kill t1");
+    const ran = await ask("tc2", "hc run t1 ls", "hc run t1 ls");
+    const plain = await ask("tc3", "ls", "ls -la");
+    fs.writeFileSync(process.env.SEAT_TEST_OUT, JSON.stringify({ killed, ran, plain }));
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "acp answer" } } } });
+    return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    join(t.home, "seats.json"),
+    JSON.stringify({
+      limits: { minFreeMb: 1, maxHostSeats: 8, waitS: 5 },
+      seats: { acp1: { vendor: "test", kind: "acp", bin, args: ["acp"], account: "a1", max: 1, classes: { research: { rank: 1 } } } },
+    }),
+  );
+  const out = join(t.state, "runs", "hc-permissions.json");
+  t.env.SEAT_TEST_OUT = out;
+  const r = runSeat(t, "acp1");
+  assert.equal(r.status, 0, r.stderr);
+  const got = JSON.parse(fs.readFileSync(out, "utf8"));
+  const rejected = { outcome: { outcome: "selected", optionId: "reject-once" } };
+  const allowed = { outcome: { outcome: "selected", optionId: "allow-once" } };
+  assert.deepEqual(got.killed, rejected, "hc kill is refused in read mode");
+  assert.deepEqual(got.ran, rejected, "hc run is refused in read mode");
+  assert.deepEqual(got.plain, allowed, "a plain command is allowed in read mode");
+});
