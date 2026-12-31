@@ -110,12 +110,20 @@ function hcLog(t) {
 
 test("pio run resolves pi and its node without the hc server PATH", () => {
   const t = setup();
-  writeScript(join(t.home, ".local", "bin", "pi"), 'echo "PI:$ORCH_NAME:$ORCH_AGENT:$*"\necho "NODE=$(command -v node || true)"');
+  writeScript(
+    join(t.home, ".local", "bin", "pi"),
+    'echo "PI:$ORCH_NAME:$ORCH_AGENT:$*"\necho "NODE=$(command -v node || true)"\necho "LENS=${PI_LENS_LSP_IDLE_EVICT_MS:-}"',
+  );
   const node = writeScript(join(t.home, ".local", "share", "tcpsystems", "tools", "node-26.12.1-linux-x64", "bin", "node"), 'echo "fake node"');
-  const r = run({ HOME: t.home, PATH: "/usr/bin:/bin", ORCHESTRA_HOME: t.R, ORCH_STATE: t.S }, ["run", "app"]);
+  const env = { HOME: t.home, PATH: "/usr/bin:/bin", ORCHESTRA_HOME: t.R, ORCH_STATE: t.S };
+  const r = run(env, ["run", "app"]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /PI:app:app:/);
   assert.ok(r.stdout.includes(`NODE=${node}`), r.stdout);
+  assert.match(r.stdout, /LENS=300000/);
+  const kept = run({ ...env, PI_LENS_LSP_IDLE_EVICT_MS: "60000" }, ["run", "app"]);
+  assert.equal(kept.status, 0, kept.stderr);
+  assert.match(kept.stdout, /LENS=60000/);
 });
 
 test("pio up starts a terminal through hc even when herdr-server is down", () => {
