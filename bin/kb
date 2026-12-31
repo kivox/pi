@@ -24,8 +24,8 @@ clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1
     echo "kb: this looks like it contains a secret, or gitleaks failed; not saved" >&2; return 1
   fi; }
 case ${1:-} in
-  ask) timeout 30 ov search "${2:?question}" --mode context -n "${3:-20}";;
-  find) timeout 30 ov find "${2:?words}" -n "${3:-20}" --context-type resource -L 2;;
+  ask) timeout 60 ov search "${2:?question}" --mode context -n "${3:-20}";;
+  find) timeout 60 ov find "${2:?words}" -n "${3:-20}" --context-type resource -L 2;;
   read) timeout 30 ov read "${2:?uri}";;
   add) t=$(mktemp -p "$HOME/.cache/orchestra/tmp"); trap 'rm -f "$t"' EXIT; { printf '# %s\n\n%s, by %s\n\n' "${2:?title}" "$(date -u +%F)" "${OPENVIKING_PEER_ID:-$(whoami)}"; cat -- "${3:-/dev/stdin}"; } > "$t"; clean "$t"
        u="$B/notes/$(date -u +%Y%m%d)-$(slug "$2").md"; put "$t" "$u"; echo "$u";;
