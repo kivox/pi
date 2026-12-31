@@ -6,10 +6,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { withBrief, workerBrief } from "../lib/fill.mjs";
 
-const fill = readFileSync(join(import.meta.dirname, "..", "bin", "fill"), "utf8");
+const root = join(import.meta.dirname, "..");
+const fill = readFileSync(join(root, "bin", "fill"), "utf8");
+const fillLib = readFileSync(join(root, "lib", "fill.mjs"), "utf8");
 
-test("bin/fill carries no private worker brief path", () => {
-  assert.doesNotMatch(fill, /~\/src\/|\/home\//);
+test("bin/fill and lib/fill.mjs carry no private worker brief path", () => {
+  for (const src of [fill, fillLib]) assert.doesNotMatch(src, /~\/src\/|\/home\//);
   assert.match(fill, /workerBrief\(process\.env, config\(\)\)/);
 });
 
