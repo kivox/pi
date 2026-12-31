@@ -16,13 +16,15 @@ const cool = (() => {
   }
 })();
 const spent = new Map(cool.filter(([k]) => !k.startsWith("model__")).map(([k, c]) => [k, c.until]));
+const reg = readJson(join(HOME, "seats.json"), {}).seats ?? {};
 const seats = Object.entries(readJson(join(STATE, "availability.json"), {}).seats ?? {}).map(([id, s]) => {
   const windows = (s.windows ?? []).filter((w) => w.used_pct != null);
   const tight = windows.sort((a, b) => b.used_pct - a.used_pct)[0];
   const until = Math.max(spent.get(id) ?? 0, s.state === "limited" || s.state === "unknown" ? (s.until ?? 0) : 0);
   const long = windows.find((w) => w.name === "weekly");
   const left = tight ? 100 - tight.used_pct : null;
-  return { id, until, left, expires: long?.resets_at, ok: s.state === "live" && until <= now && left !== 0 };
+  const off = reg[id]?.off;
+  return { id, until, left, expires: long?.resets_at, off, ok: !off && s.state === "live" && until <= now && left !== 0 };
 });
 const usable = seats.filter((s) => s.ok);
 const soon = usable.filter((s) => s.expires && s.expires - now < 48 * 3600 && s.left > 10);
@@ -51,7 +53,7 @@ ${summary.join("\n")}
 ## Seats (\`seat run --class code|review|research|bulk\`)
 | seat | left | state |
 |---|---|---|
-${seats.map((s) => `| ${s.id} | ${s.left == null ? "?" : `${Math.round(s.left)}%`} | ${s.ok ? "usable" : s.until > now ? `spent until ${when(s.until)}` : "not signed in or unknown"} |`).join("\n")}
+${seats.map((s) => `| ${s.id} | ${s.left == null ? "?" : `${Math.round(s.left)}%`} | ${s.ok ? "usable" : s.off ? `off: ${s.off}` : s.until > now ? `spent until ${when(s.until)}` : "not signed in or unknown"} |`).join("\n")}
 
 ## Models parked after errors
 ${parked.slice(0, 20).join("\n") || "none"}

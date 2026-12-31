@@ -127,3 +127,66 @@ test("avail runtime reuses the grok seat probe instead of calling grok models ag
   assert.equal(data.seats.grok.note, "signed in");
   rmSync(h, { recursive: true, force: true });
 });
+
+test("seats marked off in seats.json are not usable, never announced as back, and excluded from estate", () => {
+  const h = mkdtempSync(join(tmpdir(), "orch-avail-off-"));
+  mkdirSync(join(h, "bin"), { recursive: true });
+  mkdirSync(join(h, "lib"), { recursive: true });
+  mkdirSync(join(h, "state"), { recursive: true });
+  const future = new Date(Date.now() + 3600 * 1000).toISOString();
+  const offReason = "Claude outside the Claude Code plan";
+  writeFileSync(
+    join(h, "seats.json"),
+    JSON.stringify({
+      seats: {
+        "agy1-claude": { vendor: "google", kind: "acp", bin: "agy", account: "a1", max: 1, classes: {}, pool: "claude", off: offReason },
+        "agy1-gemini": { vendor: "google", kind: "acp", bin: "agy", account: "a1", max: 1, classes: {}, pool: "gemini" },
+      },
+    }),
+  );
+  writeFileSync(join(h, "routes.json"), JSON.stringify({ routes: {} }));
+  writeFileSync(join(h, "config.json"), JSON.stringify({ offload: { hosts: [] } }));
+  writeFileSync(join(h, "hosts.json"), JSON.stringify({}));
+  // Both seats were previously not ok, so a refresh without the off check would announce "Quota is back" for both.
+  writeFileSync(
+    join(h, "state", "availability.json"),
+    JSON.stringify({
+      generated_at: 0,
+      seats: {
+        "agy1-claude": { state: "dead", windows: [], source: "stub", checked_at: 0, note: "", ok: false },
+        "agy1-gemini": { state: "dead", windows: [], source: "stub", checked_at: 0, note: "", ok: false },
+      },
+    }),
+  );
+  writeFileSync(
+    join(h, "lib", "probes.py"),
+    "EVERY = {}\n" +
+      "def jobs(REG):\n" +
+      `    r = {"seat": "agy1-gemini", "state": "live", "windows": [{"name": "gemini/weekly", "used_pct": 10, "resets_at": "${future}"}, {"name": "claude/weekly", "used_pct": 10, "resets_at": "${future}"}], "source": "stub", "checked_at": "2026-12-31T00:00:00Z", "note": ""}\n` +
+      '    return {"agy1": ("agy", lambda: r, ["agy1-gemini", "agy1-claude"])}\n',
+  );
+  const env = { ...process.env, ORCHESTRA_HOME: h, ORCH_STATE: join(h, "state"), PATH: `${join(h, "bin")}:${process.env.PATH}` };
+
+  const out = execFileSync("python3", [join(root, "bin", "avail"), "refresh", "--all"], { encoding: "utf8", env });
+  assert.match(out, /Quota is back on agy1-gemini/, "the usable seat is still announced");
+  assert.doesNotMatch(out, /Quota is back on .*agy1-claude/, "an off seat is never announced as back");
+
+  const data = JSON.parse(readFileSync(join(h, "state", "availability.json"), "utf8"));
+  assert.equal(data.seats["agy1-claude"].ok, false, "off seat row is not ok");
+  assert.equal(data.seats["agy1-gemini"].ok, true, "usable seat row is ok");
+
+  const show = execFileSync("python3", [join(root, "bin", "avail"), "show"], { encoding: "utf8", env });
+  assert.match(show, new RegExp(`off\\s+agy1-claude\\s+.*off: ${offReason}`), "avail show labels the seat off with its reason");
+  assert.doesNotMatch(show, /live\s+agy1-claude/, "avail show never calls an off seat live");
+
+  const estateOut = execFileSync(process.execPath, [join(root, "bin", "estate")], { encoding: "utf8", env });
+  const estate = readFileSync(join(h, "library", "skills", "estate", "SKILL.md"), "utf8");
+  const usable = estate.split("\n").find((l) => l.startsWith("Seats usable now:")) ?? "";
+  assert.match(estateOut, /Seats usable now: agy1-gemini/, "estate prints the usable seat");
+  assert.match(usable, /agy1-gemini/, "estate lists the usable seat");
+  assert.doesNotMatch(usable, /agy1-claude/, "estate does not list an off seat as usable");
+  assert.match(estate, new RegExp(`\\| agy1-claude \\| .* \\| off: ${offReason} \\|`), "estate table keeps the off reason visible");
+  assert.doesNotMatch(estate, /\| agy1-claude \| .* \| usable \|/, "estate never marks an off seat usable");
+
+  rmSync(h, { recursive: true, force: true });
+});
