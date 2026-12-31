@@ -163,6 +163,25 @@ test("retryLocked does not retry other errors and stops after attempts", () => {
   assert.equal(calls, 3, "retries stop after attempts");
 });
 
+test("openBoard does not need a write lock when the schema is current", () => {
+  // Before, openBoard always ran BEGIN IMMEDIATE for the migration check, so every open contended
+  // with writers (and could wait the full busy timeout). It must open while another connection holds
+  // the write lock once the schema is current.
+  const f = file();
+  board("app", f).close();
+  const holder = new DatabaseSync(f, { timeout: 1000 });
+  holder.exec("BEGIN IMMEDIATE");
+  try {
+    const t0 = Date.now();
+    const b = board("app", f);
+    b.close();
+    assert.ok(Date.now() - t0 < 2000, `openBoard waited ${Date.now() - t0} ms for a writer lock`);
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+});
+
 test("many parallel writers never see the database locked", async () => {
   const f = file();
   board("app", f).add({ title: "Seed", ready: true });
