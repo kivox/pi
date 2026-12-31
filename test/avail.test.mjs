@@ -35,3 +35,28 @@ test("avail moves non-cooldown state out of cool/ instead of crashing", () => {
   assert.ok(existsSync(join(cool, "model__a_one.json")), "live model cooldowns survive");
   rmSync(home, { recursive: true, force: true });
 });
+
+test("a slow pi/herdr/grok probe does not fail the refresh", () => {
+  const slow = mkdtempSync(join(tmpdir(), "orch-avail-slow-"));
+  mkdirSync(join(slow, "bin"), { recursive: true });
+  writeFileSync(join(slow, "seats.json"), JSON.stringify({ seats: {} }));
+  writeFileSync(join(slow, "routes.json"), JSON.stringify({ routes: {} }));
+  // The runtime probes hang past their timeout (AVAIL_PROBE_TIMEOUT shortens them for this test).
+  for (const name of ["pi", "herdr", "grok"]) {
+    writeFileSync(join(slow, "bin", name), "#!/bin/sh\nsleep 5\n", { mode: 0o755 });
+  }
+  const env = {
+    ...process.env,
+    ORCHESTRA_HOME: slow,
+    ORCH_STATE: join(slow, "state"),
+    PATH: `${join(slow, "bin")}:${process.env.PATH}`,
+    AVAIL_PROBE_TIMEOUT: "0.5",
+  };
+  execFileSync("python3", [join(root, "bin", "avail"), "refresh", "--all"], { encoding: "utf8", env });
+  const data = JSON.parse(readFileSync(join(slow, "state", "availability.json"), "utf8"));
+  for (const name of ["pi", "herdr", "grok"]) {
+    assert.equal(data.runtime[name].ok, false, `${name} is reported down, not crashed`);
+    assert.match(data.runtime[name].note, /timed out/, `${name} note says it timed out`);
+  }
+  rmSync(slow, { recursive: true, force: true });
+});

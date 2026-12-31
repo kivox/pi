@@ -151,9 +151,12 @@ def refresh(everything):
     save(F, {"generated_at": int(now()), "seats": rows, "providers": providers, "providers_at": reg.get("generated_at"), "runtime": runtime()})
     back = [s for s, r in rows.items() if ok(s, r) and was.get(s) is False and r["state"] != "unknown"]
     print(f"checked {len(todo)} accounts")
-    d = subprocess.run([str(PKG / "bin/seat"), "dispatch"], capture_output=True, text=True, timeout=60)
-    if d.stdout.strip():
-        print(d.stdout.strip())
+    try:
+        d = subprocess.run([str(PKG / "bin/seat"), "dispatch"], capture_output=True, text=True, timeout=60)
+        if d.stdout.strip():
+            print(d.stdout.strip())
+    except (subprocess.TimeoutExpired, OSError) as e:  # the state above is saved; a slow dispatch must not fail the service
+        print(f"seat dispatch failed: {type(e).__name__}", file=sys.stderr)
     if back:
         tell(back, rows)
 
@@ -174,7 +177,10 @@ def tell(back, rows):
     msg = f"Quota is back on {line}. If your backlog has work that fits, delegate it with the seat-* agents now."
     print(msg)
     cli = H / ".pi/agent/npm/node_modules/pi-intercom/cli.mjs"
-    subprocess.run(["node", str(cli), "send", "--name", "availability", "--to", "hq", "--text", msg], capture_output=True, timeout=20)
+    try:
+        subprocess.run(["node", str(cli), "send", "--name", "availability", "--to", "hq", "--text", msg], capture_output=True, timeout=20)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"availability notice failed: {type(e).__name__}", file=sys.stderr)
 
 
 def probe_http(url, timeout=4):
@@ -186,28 +192,46 @@ def probe_http(url, timeout=4):
         return getattr(e, "code", 0) or 0
 
 
+def run_cmd(cmd, timeout):
+    """Run one probe command. A slow or missing binary is reported as a note; it never fails the refresh."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout or "", p.stderr or ""
+    except subprocess.TimeoutExpired:
+        return None, "", f"timed out after {timeout:g}s"
+    except OSError as e:
+        return None, "", str(e)[:80]
+
+
+def probe_timeout(default):
+    """Short probe timeouts; AVAIL_PROBE_TIMEOUT (seconds) shortens them in tests."""
+    try:
+        return float(os.environ["AVAIL_PROBE_TIMEOUT"]) if os.environ.get("AVAIL_PROBE_TIMEOUT") else default
+    except ValueError:
+        return default
+
+
 def runtime():
     """Harness and observability sinks. Names and status only; no credentials."""
     import shutil
-    import subprocess as sp
     out = {}
     pi = shutil.which("pi")
     if pi:
-        p = sp.run([pi, "--version"], capture_output=True, text=True, timeout=8)
-        out["pi"] = {"ok": p.returncode == 0 and p.stdout.strip().startswith("1.12."), "note": (p.stdout or p.stderr).strip()[:40]}
+        rc, text, err = run_cmd([pi, "--version"], probe_timeout(8))
+        out["pi"] = {"ok": rc == 0 and text.strip().startswith("1.12."), "note": (text or err).strip()[:40]}
     herdr = shutil.which("herdr")
     if herdr:
-        p = sp.run([herdr, "pane", "list"], capture_output=True, text=True, timeout=8)
+        rc, text, err = run_cmd([herdr, "pane", "list"], probe_timeout(8))
         try:
-            panes = json.loads(p.stdout)["result"]["panes"]
-            out["herdr"] = {"ok": p.returncode == 0, "note": f"{len(panes)} panes"}
+            panes = json.loads(text)["result"]["panes"]
+            out["herdr"] = {"ok": rc == 0, "note": f"{len(panes)} panes"}
         except (ValueError, KeyError, TypeError):
-            out["herdr"] = {"ok": False, "note": "pane list failed"}
+            out["herdr"] = {"ok": False, "note": "pane list failed" if rc is not None else err}
     grok = shutil.which("grok")
     if grok:
-        p = sp.run([grok, "models"], capture_output=True, text=True, timeout=12)
-        text = (p.stdout or "") + (p.stderr or "")
-        out["grok"] = {"ok": "logged in" in text.lower(), "note": "signed in" if "logged in" in text.lower() else "not signed in"}
+        rc, text, err = run_cmd([grok, "models"], probe_timeout(12))
+        body = (text + err).lower()
+        out["grok"] = {"ok": "logged in" in body, "note": "signed in" if "logged in" in body else ("not signed in" if rc is not None else err)}
     observe = load(ROOT / "config.json", {}).get("observe") or {}
     sinks = {}
     if observe.get("victoriametrics"):
