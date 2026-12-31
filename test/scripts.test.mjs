@@ -41,15 +41,30 @@ test("offload scans changed and staged files, skips credentials and links, and r
   put("src/changed", "edited");
   put("src/staged");
   git("-C", "src", "add", "staged");
-  for (const f of ["new", "local.env", "id_ecdsa", "id_dsa", ".git-credentials", ".pgpass", "key.jks", "kubeconfig"]) put(`src/${f}`);
+  for (const f of ["new", "local.env", ".env", ".env.local", "id_ecdsa", "id_dsa", ".git-credentials", ".pgpass", "key.jks", "kubeconfig"]) put(`src/${f}`);
   symlinkSync("new", join(dir, "src/link"));
   run(`${root}bin/offload`, "-C", "src", "-m", "fake", "-g", "dist/", "--", "true");
   assert.equal(readFileSync(join(dir, "scanned"), "utf8"), "changed\nnew\nstaged\n");
   assert.match(readFileSync(join(dir, "copies"), "utf8"), /\/dist /);
   // Non-secret .env templates (for example a tracked core/.env.example read by tests) are copied; every other .env* stays home.
-  const copied = readFileSync(join(dir, "copied"), "utf8");
-  for (const f of [".env.example", ".env.sample", ".env.template"]) assert.ok(copied.includes(`${f}\0`), `${f} is copied`);
-  assert.ok(!copied.includes("local.env"), "local.env is not copied");
+  const copied = readFileSync(join(dir, "copied"), "utf8").split("\0");
+  for (const f of [".env.example", ".env.sample", ".env.template"]) assert.ok(copied.includes(f), `${f} is copied`);
+  for (const f of ["local.env", ".env", ".env.local"]) assert.ok(!copied.includes(f), `${f} is not copied`);
+});
+
+test("an uncommitted .env.example is still scanned for secrets before it is copied", (t) => {
+  const { dir, run, git, put } = fixture(t);
+  mkdirSync(join(dir, ".cache/orchestra/tmp"), { recursive: true });
+  put("config.json", '{"offload":{"hosts":["fake"]}}');
+  put("ssh", "#!/bin/bash\nexit 0");
+  put("rsync", '#!/bin/bash\nfor last do :; done; case $last in */scan/) exec /usr/bin/rsync "$@";; esac');
+  put("gitleaks", '#!/bin/bash\nls -1A "$2" > "$HOME/scanned"');
+  put("src/tracked");
+  git("-C", "src", "add", ".");
+  git("-C", "src", "commit", "-qm", "base");
+  put("src/.env.example", "PORT=1");
+  run(`${root}bin/offload`, "-C", "src", "-m", "fake", "--", "true");
+  assert.equal(readFileSync(join(dir, "scanned"), "utf8"), ".env.example\n");
 });
 
 test("Go builds with explicit output stay local", (t) => {
