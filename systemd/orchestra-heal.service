@@ -1,5 +1,5 @@
 [Unit]
-Description=Orchestra: recycle idle orchestrators older than the pi binary
+Description=Orchestra: recycle idle orchestrators older than the pi binary or the MCP config
 
 [Service]
 Type=oneshot
