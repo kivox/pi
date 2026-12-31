@@ -149,6 +149,22 @@ test("pio run resolves pi and its node without the hc server PATH", () => {
   assert.match(kept.stdout, /LENS=60000/);
 });
 
+test("pio run binds a user-owned ssh_config over /etc/ssh/ssh_config when hide runs it under bwrap", () => {
+  // In bwrap's user namespace root-owned ssh config files appear as nobody and OpenSSH refuses them
+  // ("Bad owner or permissions"), which breaks ssh/offload in an orchestrator with a hide list.
+  const t = setup({ app: { args: [], env: {}, hide: ["~/secret"] } });
+  mkdirSync(join(t.home, "secret"), { recursive: true });
+  writeScript(join(t.home, ".local", "bin", "pi"), 'echo "PI:$*"');
+  writeScript(join(t.bin, "bwrap"), 'printf "BWRAP:%s\\n" "$*"');
+  const env = { HOME: t.home, PATH: `${t.bin}:/usr/bin:/bin`, ORCHESTRA_HOME: t.R, ORCH_STATE: t.S };
+  const r = run(env, ["run", "app"]);
+  assert.equal(r.status, 0, r.stderr);
+  const line = r.stdout.split("\n").find((l) => l.startsWith("BWRAP:")) ?? "";
+  assert.ok(line.includes(`--ro-bind ${join(t.S, "ssh_config")} /etc/ssh/ssh_config`), line);
+  assert.ok(line.includes(`--tmpfs ${join(t.home, "secret")}`), line);
+  assert.ok(existsSync(join(t.S, "ssh_config")), "user-owned ssh_config is created");
+});
+
 test("pio up starts a terminal through hc even when herdr-server is down", () => {
   const t = setup();
   writeScript(join(t.bin, "hc"), HC_STUB);

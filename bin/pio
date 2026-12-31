@@ -94,7 +94,14 @@ launch() { # NAME [pi args]: runs pi in the foreground as that orchestrator
   export PI_LENS_LSP_IDLE_EVICT_MS="${PI_LENS_LSP_IDLE_EVICT_MS:-300000}"  # idle language servers (ts/py/md) exit after 5 min, not 20; they restart on the next request
   local fixed=(); mapfile -t fixed < <(jq -r --arg n "$n" '.orchestrators[$n].args // [] | .[]' "$R/projects.json")  # limits such as --tools apply to every start
   local box=() dir; while read -r dir; do [ -d "$dir" ] && box+=(--tmpfs "$dir"); done < <(jq -r --arg n "$n" --arg h "$HOME" '.orchestrators[$n].hide // [] | .[] | sub("^~"; $h)' "$R/projects.json")
-  if [ ${#box[@]} -gt 0 ]; then box=(bwrap --dev-bind / / "${box[@]}"); fi  # hidden folders are empty for pi and everything it starts; without bwrap it does not start
+  if [ ${#box[@]} -gt 0 ]; then
+    # bwrap's user namespace maps only our uid, so root-owned ssh config files appear as nobody and
+    # OpenSSH refuses them ("Bad owner or permissions"), breaking ssh/offload in hidden orchestrators.
+    # Bind a user-owned empty ssh_config over the system one; ~/.ssh/config is still read.
+    local sshcfg="$S/ssh_config"; [ -f "$sshcfg" ] || : > "$sshcfg"
+    if [ -e /etc/ssh/ssh_config ]; then box=(--ro-bind "$sshcfg" /etc/ssh/ssh_config "${box[@]}"); fi
+    box=(bwrap --dev-bind / / "${box[@]}")
+  fi  # hidden folders are empty for pi and everything it starts; without bwrap it does not start
   if [ $# -eq 0 ] && compgen -G "$HOME/.pi/agent/sessions/$(printf -- '--%s--' "$(pwd | sed 's#^/##; s#/#-#g')")/*.jsonl" >/dev/null; then exec "${box[@]}" "$pibin" "${fixed[@]}" --continue; fi
   exec "${box[@]}" "$pibin" "${fixed[@]}" "$@"
 }

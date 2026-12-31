@@ -164,7 +164,10 @@ test("pio passes an orchestrator's fixed args on every start, also when it conti
     ["-c", 'bwrap() { "$HOME/bin/bwrap" "$@"; }; export -f bwrap; exec "$0" "$@"', join(root, "bin/pio"), "run", "hid", "--name", "hid"],
     { env, encoding: "utf8" },
   );
-  assert.equal(boxed, `bwrap|--dev-bind|/|/|--tmpfs|${join(home, "secret")}|pi|--x|--name|hid|`);
+  assert.equal(
+    boxed,
+    `bwrap|--dev-bind|/|/|--ro-bind|${join(home, "state/ssh_config")}|/etc/ssh/ssh_config|--tmpfs|${join(home, "secret")}|pi|--x|--name|hid|`,
+  );
 });
 
 test("a reserved seat is only used when asked for by its id, never by bin name or spare-quota fill", (t) => {
