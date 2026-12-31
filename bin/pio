@@ -40,11 +40,14 @@ node_dir() { # directory of the node that runs pi, so a launch never depends on 
 hc_map() { # prints ORCH_NAME<tab>ADDRESS for live hc terminals whose process really carries ORCH_NAME (a restored plain pi does not); fails when hc is unreachable
   [ -x "$HC" ] || return 1
   local raw addr out pid orch
-  raw=$("$HC" ls --json 2>/dev/null) || return 1
-  printf '%s' "$raw" | jq -e '.terminals | type == "array"' >/dev/null 2>&1 || return 1
+  for _ in 1 2 3; do # a busy hc core can miss one call under load; retry before treating hc as unreachable
+    if out=$("$HC" ls --json 2>&1) && printf '%s' "$out" | jq -e '.terminals | type == "array"' >/dev/null 2>&1; then raw=$out; break; fi
+    sleep 1
+  done
+  [ -n "${raw:-}" ] || { echo "pio: hc ls --json failed: $(printf '%s' "${out:-}" | head -c 160)" >&2; return 1; }
   while read -r addr; do
     [ -n "$addr" ] || continue
-    out=$("$HC" get "$addr" 2>/dev/null) || { echo "pio: hc get $addr failed" >&2; return 1; }
+    out=$("$HC" get "$addr" 2>&1) || { echo "pio: hc get $addr failed: $(printf '%s' "$out" | head -c 160)" >&2; return 1; }
     pid=$(printf '%s' "$out" | jq -r '(.foreground.pid // .pid) // empty' 2>/dev/null)
     [ -n "$pid" ] || continue
     orch=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^ORCH_NAME=//p' | head -1)
