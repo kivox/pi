@@ -1,0 +1,132 @@
+#!/usr/bin/env node
+// tmp-clean - remove leaked temp files from the orchestra TMPDIR.
+//   tmp-clean [--dry-run] [--age-hours N] [--hex-age-seconds N] [--dir DIR]
+// Removes:
+//   1. empty 32-hex directories older than --hex-age-seconds (default 3600): typescript-language-server
+//      creates two per TS LSP instance per project (getInstanceTempDir) and never removes them.
+//   2. top-level entries older than --age-hours (default 24) that no process has open (fd, cwd or exe).
+// Never removes entries that are open, the pi-subagents run directory, or the node compile caches.
+// Prints how many directories/entries were removed and how many bytes were freed.
+import * as fs from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+let dry = false;
+let ageHours = 24;
+let hexAgeSeconds = 3600;
+let dir = process.env.TMPDIR || join(homedir(), ".cache/orchestra/tmp");
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === "--dry-run") dry = true;
+  else if (a === "--age-hours") ageHours = Number(args[++i]);
+  else if (a === "--hex-age-seconds") hexAgeSeconds = Number(args[++i]);
+  else if (a === "--dir") dir = args[++i];
+  else {
+    console.error(`tmp-clean: unknown argument ${a}`);
+    process.exit(2);
+  }
+}
+if (!Number.isFinite(ageHours) || ageHours < 0 || !Number.isFinite(hexAgeSeconds) || hexAgeSeconds < 0) {
+  console.error("tmp-clean: --age-hours and --hex-age-seconds must be non-negative numbers");
+  process.exit(2);
+}
+dir = dir.replace(/\/+$/, "");
+if (!fs.existsSync(dir)) {
+  console.log(`tmp-clean: ${dir} does not exist`);
+  process.exit(0);
+}
+
+const HEX32 = /^[0-9a-f]{32}$/;
+// Managed directories that are not leaks even when they are old.
+const PROTECTED = [/^pi-subagents-/, /^node-compile-cache$/, /^jiti$/];
+const now = Date.now();
+
+// Top-level entries that some process is using: open files, cwd or executable.
+const open = new Set();
+const note = (target) => {
+  if (target.startsWith(`${dir}/`)) open.add(target.slice(dir.length + 1).split("/")[0]);
+};
+for (const pid of fs.readdirSync("/proc")) {
+  if (!/^\d+$/.test(pid)) continue;
+  for (const what of ["cwd", "exe"]) {
+    try {
+      note(fs.readlinkSync(`/proc/${pid}/${what}`));
+    } catch {}
+  }
+  let fds = [];
+  try {
+    fds = fs.readdirSync(`/proc/${pid}/fd`);
+  } catch {
+    continue;
+  }
+  for (const fd of fds) {
+    try {
+      note(fs.readlinkSync(`/proc/${pid}/fd/${fd}`));
+    } catch {}
+  }
+}
+
+function sizeOf(p) {
+  const st = fs.lstatSync(p);
+  if (!st.isDirectory()) return st.size;
+  let total = 0;
+  for (const e of fs.readdirSync(p, { withFileTypes: true })) {
+    const c = join(p, e.name);
+    try {
+      if (e.isSymbolicLink()) continue;
+      total += e.isDirectory() ? sizeOf(c) : fs.lstatSync(c).size;
+    } catch {}
+  }
+  return total;
+}
+
+let hexRemoved = 0;
+let entriesRemoved = 0;
+let bytes = 0;
+const removedNames = [];
+for (const name of fs.readdirSync(dir)) {
+  const p = join(dir, name);
+  let st;
+  try {
+    st = fs.lstatSync(p);
+  } catch {
+    continue;
+  }
+  if (open.has(name)) continue;
+  if (PROTECTED.some((re) => re.test(name))) continue;
+  const ageMs = now - st.mtimeMs;
+  if (HEX32.test(name) && st.isDirectory()) {
+    // Only an empty 32-hex directory is the tsserver leak; a non-empty one is somebody's data.
+    let empty = false;
+    try {
+      empty = fs.readdirSync(p).length === 0;
+    } catch {}
+    if (empty && ageMs >= hexAgeSeconds * 1000) {
+      if (!dry) {
+        try {
+          fs.rmdirSync(p);
+        } catch {
+          continue;
+        }
+      }
+      hexRemoved++;
+    }
+    continue;
+  }
+  if (ageMs >= ageHours * 3600 * 1000) {
+    const size = sizeOf(p);
+    if (!dry) fs.rmSync(p, { recursive: true, force: true });
+    entriesRemoved++;
+    bytes += size;
+    removedNames.push(name);
+  }
+}
+console.log(
+  `tmp-clean: ${dir}: ${hexRemoved} empty 32-hex dirs removed, ${entriesRemoved} stale entries removed, ${(bytes / 1048576).toFixed(1)} MB freed${dry ? " [dry-run]" : ""}`,
+);
+if (removedNames.length) {
+  const shown = removedNames.slice(0, 20).join(", ");
+  console.log(`  removed: ${shown}${removedNames.length > 20 ? ` ... (${removedNames.length - 20} more)` : ""}`);
+}
+process.exit(0);
