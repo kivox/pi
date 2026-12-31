@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # offload - run a build, test or benchmark on an idle machine instead of this one. Machines: offload.hosts in config.json (ssh names).
 #   offload [-m HOST] [-C DIR] [-t SECONDS] [-g PATH]... -- COMMAND...
-# Copies the repository (tracked and new files, without ignored files or .env*) to the machine, runs COMMAND there and returns
+# Copies the repository (tracked and new files, without ignored files or .env* except the non-secret templates .env.example/.env.sample/.env.template) to the machine, runs COMMAND there and returns
 # its output and exit code. -g brings a file or folder the command produced back. Without -m it takes the machine with the most idle CPUs that still has 4 GB free.
 # The copy is kept between runs, so dependencies and build caches stay warm. Nothing here is changed except what -g brings back.
 set -euo pipefail
