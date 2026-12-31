@@ -25,9 +25,17 @@ test("offload scans changed and staged files, skips credentials and links, and r
   mkdirSync(join(dir, ".cache/orchestra/tmp"), { recursive: true });
   put("config.json", '{"offload":{"hosts":["fake"]}}');
   put("ssh", "#!/bin/bash\nexit 0");
-  put("rsync", '#!/bin/bash\nfor last do :; done; case $last in */scan/) exec /usr/bin/rsync "$@";; */) echo "$*" >> "$HOME/copies";; esac');
+  put(
+    "rsync",
+    '#!/bin/bash\nfor last do :; done; case $last in */scan/) exec /usr/bin/rsync "$@";; */) ' +
+      'for a in "$@"; do case $a in --files-from=*) cp "$(echo "$a" | cut -d= -f2-)" "$HOME/copied";; esac; done; ' +
+      'echo "$*" >> "$HOME/copies";; esac',
+  );
   put("gitleaks", '#!/bin/bash\nls -1 "$2" > "$HOME/scanned"');
   put("src/changed");
+  put("src/.env.example", "PORT=1");
+  put("src/.env.sample", "PORT=1");
+  put("src/.env.template", "PORT=1");
   git("-C", "src", "add", ".");
   git("-C", "src", "commit", "-qm", "base");
   put("src/changed", "edited");
@@ -38,6 +46,10 @@ test("offload scans changed and staged files, skips credentials and links, and r
   run(`${root}bin/offload`, "-C", "src", "-m", "fake", "-g", "dist/", "--", "true");
   assert.equal(readFileSync(join(dir, "scanned"), "utf8"), "changed\nnew\nstaged\n");
   assert.match(readFileSync(join(dir, "copies"), "utf8"), /\/dist /);
+  // Non-secret .env templates (for example a tracked core/.env.example read by tests) are copied; every other .env* stays home.
+  const copied = readFileSync(join(dir, "copied"), "utf8");
+  for (const f of [".env.example", ".env.sample", ".env.template"]) assert.ok(copied.includes(`${f}\0`), `${f} is copied`);
+  assert.ok(!copied.includes("local.env"), "local.env is not copied");
 });
 
 test("Go builds with explicit output stay local", (t) => {
