@@ -49,10 +49,12 @@ hc_map() { # prints ORCH_NAME<tab>ADDRESS for live hc terminals whose process re
   [ -n "${raw:-}" ] || { echo "pio: hc ls --json failed: $(printf '%s' "${out:-}" | head -c 160)" >&2; return 1; }
   while read -r addr; do
     [ -n "$addr" ] || continue
+    case "$addr" in */*) continue;; esac # remote machine terminal: /proc is not here
     out=$("$HC" get "$addr" 2>&1) || { echo "pio: hc get $addr failed: $(printf '%s' "$out" | head -c 160)" >&2; return 1; }
     pid=$(printf '%s' "$out" | jq -r '(.foreground.pid // .pid) // empty' 2>/dev/null)
     [ -n "$pid" ] || continue
-    orch=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^ORCH_NAME=//p' | head -1)
+    orch=""
+    if [ -r "/proc/$pid/environ" ]; then orch=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^ORCH_NAME=//p' | head -1 || true); fi
     [ -n "$orch" ] && printf '%s\t%s\n' "$orch" "$addr"
   done < <(printf '%s' "$raw" | jq -r '.terminals[] | select(.state=="live") | .address' 2>/dev/null || true)
   return 0
@@ -62,9 +64,9 @@ hc_find() { # NAME: address of the live hc terminal that really runs NAME (ORCH_
   map=$(hc_map) || return 1
   printf '%s\n' "$map" | awk -F '\t' -v n="$1" '$1==n {print $2; exit}' | grep . || return 1
 }
-hc_find_any() { # NAME: any live hc terminal for NAME (by name or orch label), including a stale restored plain pi
+hc_find_any() { # NAME: any live local hc terminal for NAME (by name or orch label), including a stale restored plain pi
   [ -x "$HC" ] || return 1
-  "$HC" ls --json 2>/dev/null | jq -r --arg n "$1" '.terminals[] | select(.state=="live" and ((.labels.orch // "")==$n or .name==$n)) | .address' 2>/dev/null | head -1 | grep . || return 1
+  "$HC" ls --json 2>/dev/null | jq -r --arg n "$1" '.terminals[] | select(.state=="live" and (.address | contains("/") | not) and ((.labels.orch // "")==$n or .name==$n)) | .address' 2>/dev/null | head -1 | grep . || return 1
 }
 hc_clear_stale() { # NAME: kill any live hc terminal for NAME when it is not up
   local t; t=$(hc_find_any "$1" || true)

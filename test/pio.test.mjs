@@ -142,16 +142,27 @@ test("pio status, read and down follow the ORCH_NAME terminal and not a stale hc
   writeScript(join(t.bin, "pi"), "exit 0");
   const pi = sleeper(t.dir, { ORCH_NAME: "app" });
   writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: pi, busy: false }));
-  writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t1", name: "app", state: "live" }] }));
+  // A remote machine terminal is listed too; its pid is not local, so hc_map must skip it quietly.
+  writeFileSync(
+    join(t.dir, "hc-ls.json"),
+    JSON.stringify({
+      terminals: [
+        { address: "edge/t9", name: "remote", state: "live" },
+        { address: "t1", name: "app", state: "live" },
+      ],
+    }),
+  );
   writeFileSync(join(t.dir, "hc-get.json"), JSON.stringify({ pid: pi }));
   const env = hcEnv(t);
 
   const status = run(env, ["status"]);
   assert.equal(status.status, 0, status.stderr);
+  assert.equal(status.stderr, "");
   assert.match(status.stdout, /up {4}app {2}\(t1\)/);
 
   const read = run(env, ["read", "app", "20"]);
   assert.equal(read.status, 0, read.stderr);
+  assert.equal(read.stderr, "");
   assert.match(read.stdout, /SCREEN read t1 --lines 20/);
 
   writeFileSync(join(t.dir, "hc-kill.pid"), String(pi));
