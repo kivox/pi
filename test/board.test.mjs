@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 
 process.env.ORCH_STATE = mkdtempSync(join(tmpdir(), "orch-"));
-const { openBoard, render } = await import("../lib/board.mjs");
+const { openBoard, render, retryLocked } = await import("../lib/board.mjs");
 const known = () => ["hq", "app", "fleet"];
 const board = (me, file, sent = []) => openBoard({ me, file, known, notify: (to, m) => sent.push([to, m.text]) });
 const file = () => join(mkdtempSync(join(tmpdir(), "board-")), "b.db");
@@ -116,6 +116,51 @@ test("a claimed card answers only to its claimant until the lease runs out", () 
   db.close();
   assert.equal(app.take(id).id, id);
   assert.throws(() => fleet.note(id, "interference after the takeover"), /claimed by app/);
+});
+
+test("retryLocked retries SQLITE_PROTOCOL and SQLITE_BUSY then succeeds", () => {
+  let calls = 0;
+  const err = (errcode, message) => Object.assign(new Error(message), { code: "ERR_SQLITE_ERROR", errcode });
+  const value = retryLocked(
+    () => {
+      calls++;
+      if (calls === 1) throw err(15, "locking protocol");
+      if (calls === 2) throw err(5, "database is locked");
+      return "ok";
+    },
+    { baseMs: 1 },
+  );
+  assert.equal(value, "ok");
+  assert.equal(calls, 3);
+});
+
+test("retryLocked does not retry other errors and stops after attempts", () => {
+  let calls = 0;
+  assert.throws(
+    () =>
+      retryLocked(
+        () => {
+          calls++;
+          throw new Error("no such table");
+        },
+        { baseMs: 1 },
+      ),
+    /no such table/,
+  );
+  assert.equal(calls, 1, "non-lock errors are thrown at once");
+  calls = 0;
+  assert.throws(
+    () =>
+      retryLocked(
+        () => {
+          calls++;
+          throw Object.assign(new Error("locking protocol"), { code: "ERR_SQLITE_ERROR", errcode: 15 });
+        },
+        { attempts: 3, baseMs: 1 },
+      ),
+    /locking protocol/,
+  );
+  assert.equal(calls, 3, "retries stop after attempts");
 });
 
 test("many parallel writers never see the database locked", async () => {
