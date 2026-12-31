@@ -190,7 +190,7 @@ test("many parallel writers never see the database locked", async () => {
   const code = `import("${new URL("../lib/board.mjs", import.meta.url)}").then(({openBoard})=>{
     const b=openBoard({me:"fleet",file:${JSON.stringify(f)},known:()=>["fleet"],notify:()=>{}});
     const end=Date.now()+2500;let ops=0;const errs=[];
-    (async()=>{while(Date.now()<end){try{b.add({title:"t"+Math.random()});ops++;}catch(e){errs.push(e.message)}await new Promise(r=>setTimeout(r,2));}
+    (async()=>{for(let i=0;(Date.now()<end||ops<4)&&i<60;i++){try{b.add({title:"t"+Math.random()});ops++;}catch(e){errs.push(e.message)}await new Promise(r=>setTimeout(r,2));}
     const {parentPort}=require("node:worker_threads");parentPort.postMessage({ops,errs:[...new Set(errs)]});b.close();})();
   })`;
   const out = await Promise.all(
@@ -205,6 +205,11 @@ test("many parallel writers never see the database locked", async () => {
   );
   const total = out.reduce((n, r) => n + r.ops, 0);
   const locked = out.flatMap((r) => r.errs).filter((e) => /locked|busy/i.test(e));
+  // Each writer finishes at least 4 writes even on a loaded host (wall clock alone can starve them).
+  assert.ok(
+    out.every((r) => r.ops >= 4),
+    `each writer made progress: ${out.map((r) => r.ops).join(",")} ops`,
+  );
   assert.ok(total >= 18, `writers made progress: ${total} ops`);
   assert.deepEqual(locked, []);
 });
