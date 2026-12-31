@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -38,6 +38,29 @@ function writeScript(path, body) {
   writeFileSync(path, `#!/bin/sh\n${body}\n`);
   chmodSync(path, 0o755);
   return path;
+}
+
+// The usual tools but no node, like the hc server PATH on a host without a system node.
+function nodeFreePath(dir) {
+  const nobin = join(dir, "nobin");
+  mkdirSync(nobin, { recursive: true });
+  for (const src of ["/usr/bin", "/bin"]) {
+    let names = [];
+    try {
+      names = readdirSync(src);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (/^(node|nodejs|npm|npx|corepack)$/.test(name)) continue;
+      const target = join(nobin, name);
+      if (existsSync(target)) continue;
+      try {
+        symlinkSync(join(src, name), target);
+      } catch {}
+    }
+  }
+  return nobin;
 }
 
 function setup(projects = { app: { args: [], env: {} } }) {
@@ -115,7 +138,7 @@ test("pio run resolves pi and its node without the hc server PATH", () => {
     'echo "PI:$ORCH_NAME:$ORCH_AGENT:$*"\necho "NODE=$(command -v node || true)"\necho "LENS=${PI_LENS_LSP_IDLE_EVICT_MS:-}"',
   );
   const node = writeScript(join(t.home, ".local", "share", "tcpsystems", "tools", "node-26.12.1-linux-x64", "bin", "node"), 'echo "fake node"');
-  const env = { HOME: t.home, PATH: "/usr/bin:/bin", ORCHESTRA_HOME: t.R, ORCH_STATE: t.S };
+  const env = { HOME: t.home, PATH: nodeFreePath(t.dir), ORCHESTRA_HOME: t.R, ORCH_STATE: t.S };
   const r = run(env, ["run", "app"]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /PI:app:app:/);

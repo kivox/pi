@@ -7,7 +7,8 @@
 set -euo pipefail
 # Repo-local gitleaks config (default ruleset + allowlists for known prose false positives).
 KB_SELF="$(readlink -f "${BASH_SOURCE[0]:-$0}")"
-export GITLEAKS_CONFIG="$(dirname "$(dirname "$KB_SELF")")/.gitleaks.toml"
+GITLEAKS_CONFIG="$(dirname "$(dirname "$KB_SELF")")/.gitleaks.toml"
+export GITLEAKS_CONFIG
 B=viking://resources/orchestra; M="${ORCH_STATE:-$HOME/.local/state/orchestra}/kb-sync"; slug() { tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g' | cut -c1-80; }
 put() { ov write "$2" --from-file "$1" --mode replace "${@:3}" >/dev/null 2>&1 || ov write "$2" --from-file "$1" --mode create "${@:3}" >/dev/null; }
 clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1; then

@@ -30,7 +30,10 @@ function deadPid() {
 function processStart(pid) {
   const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
   const close = stat.lastIndexOf(")");
-  const fields = stat.slice(close + 1).trim().split(/\s+/);
+  const fields = stat
+    .slice(close + 1)
+    .trim()
+    .split(/\s+/);
   const ticks = Number(fields[19]);
   let offset = 0;
   try {
@@ -103,8 +106,14 @@ test("lens-prune removes dead child rows of live instances and keeps live ones a
 
   // The pi-lens generation lock was used and released, and the legacy lock file was removed.
   const locks = readdirSync(`${file}.locks`);
-  assert.ok(locks.some((n) => /^lock\.\d+$/.test(n)), "generation lock file written");
-  assert.ok(locks.some((n) => /^lock\.\d+\.released$/.test(n)), "generation lock released");
+  assert.ok(
+    locks.some((n) => /^lock\.\d+$/.test(n)),
+    "generation lock file written",
+  );
+  assert.ok(
+    locks.some((n) => /^lock\.\d+\.released$/.test(n)),
+    "generation lock released",
+  );
   assert.ok(!existsSync(`${file}.lock`), "legacy lock file released");
 
   const again = execFileSync(process.execPath, [bin, "--file", file], { encoding: "utf8" });
