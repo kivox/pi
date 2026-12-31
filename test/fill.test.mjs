@@ -9,9 +9,8 @@ import { withBrief, workerBrief } from "../lib/fill.mjs";
 const fill = readFileSync(join(import.meta.dirname, "..", "bin", "fill"), "utf8");
 
 test("bin/fill carries no private worker brief path", () => {
-  assert.doesNotMatch(fill, /poteto-mode/);
-  assert.doesNotMatch(fill, /src\/kivox\/skills/);
-  assert.doesNotMatch(fill, /Read ~\/src\//);
+  assert.doesNotMatch(fill, /~\/src\/|\/home\//);
+  assert.match(fill, /workerBrief\(process\.env, config\(\)\)/);
 });
 
 test("workerBrief reads ORCH_WORKER_BRIEF, then config.json fill.workerBrief, else empty", () => {
