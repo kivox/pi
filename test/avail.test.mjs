@@ -140,6 +140,7 @@ test("seats marked off in seats.json are not usable, never announced as back, an
     `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(join(h, "intercom-sent"))}, "sent");`,
   );
   const future = new Date(Date.now() + 3600 * 1000).toISOString();
+  const futureEpoch = Math.floor(Date.now() / 1000) + 3600;
   const offReason = "Claude outside the Claude Code plan";
   writeFileSync(
     join(h, "seats.json"),
@@ -147,6 +148,7 @@ test("seats marked off in seats.json are not usable, never announced as back, an
       seats: {
         "agy1-claude": { vendor: "google", kind: "acp", bin: "agy", account: "a1", max: 1, classes: {}, pool: "claude", off: offReason },
         "agy1-gemini": { vendor: "google", kind: "acp", bin: "agy", account: "a1", max: 1, classes: {}, pool: "gemini" },
+        cline: { vendor: "cline", kind: "acp", bin: "cline", account: "c1", max: 1, classes: {}, off: "Cline needs an auth check" },
       },
     }),
   );
@@ -161,6 +163,15 @@ test("seats marked off in seats.json are not usable, never announced as back, an
       seats: {
         "agy1-claude": { state: "dead", windows: [], source: "stub", checked_at: 0, note: "", ok: false },
         "agy1-gemini": { state: "dead", windows: [], source: "stub", checked_at: 0, note: "", ok: false },
+        "api:openrouter": {
+          state: "live",
+          windows: [{ name: "weekly", used_pct: 50, resets_at: futureEpoch }],
+          source: "stub",
+          checked_at: 0,
+          note: "",
+          ok: true,
+        },
+        ghost: { state: "live", windows: [{ name: "weekly", used_pct: 10, resets_at: futureEpoch }], source: "stub", checked_at: 0, note: "", ok: true },
       },
     }),
   );
@@ -192,6 +203,8 @@ test("seats marked off in seats.json are not usable, never announced as back, an
   const show = execFileSync("python3", [join(root, "bin", "avail"), "show"], { encoding: "utf8", env });
   assert.match(show, new RegExp(`off\\s+agy1-claude\\s+.*off: ${offReason}`), "avail show labels the seat off with its reason");
   assert.doesNotMatch(show, /live\s+agy1-claude/, "avail show never calls an off seat live");
+  assert.match(show, /off\s+cline\s+off: Cline needs an auth check/, "avail show labels an unprobed off seat");
+  assert.match(show, /live\s+api:openrouter/, "avail show still lists api:* rows");
 
   const estateOut = execFileSync(process.execPath, [join(root, "bin", "estate")], { encoding: "utf8", env });
   const estate = readFileSync(join(h, "library", "skills", "estate", "SKILL.md"), "utf8");
@@ -201,6 +214,10 @@ test("seats marked off in seats.json are not usable, never announced as back, an
   assert.doesNotMatch(usable, /agy1-claude/, "estate does not list an off seat as usable");
   assert.match(estate, new RegExp(`\\| agy1-claude \\| .* \\| off: ${offReason} \\|`), "estate table keeps the off reason visible");
   assert.doesNotMatch(estate, /\| agy1-claude \| .* \| usable \|/, "estate never marks an off seat usable");
+  assert.match(estate, /\| cline \| \? \| off: Cline needs an auth check \|/, "estate lists an unprobed off seat with its reason");
+  assert.match(estate, /\| api:openrouter \| 50% \| usable \|/, "estate keeps api:* rows");
+  assert.match(usable, /api:openrouter 50%/, "api row is in the usable summary");
+  assert.doesNotMatch(estate, /\| ghost \|/, "estate does not surface unknown non-api rows");
 
   rmSync(h, { recursive: true, force: true });
 });

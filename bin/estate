@@ -50,7 +50,7 @@ const seats = status.length
     })
   : Object.entries(avail.seats ?? {}).map(([id, s]) => rowFromAvail(id, s));
 const known = new Set(seats.map((s) => s.id));
-for (const [id, s] of Object.entries(avail.seats ?? {})) if (!known.has(id)) seats.push(rowFromAvail(id, s));
+for (const [id, s] of Object.entries(avail.seats ?? {})) if (!known.has(id) && id.startsWith("api:")) seats.push(rowFromAvail(id, s));
 const usable = seats.filter((s) => s.ok);
 const soon = usable.filter((s) => s.expires && s.expires - now < 48 * 3600 && s.left > 10);
 const list = (a) => a.map((s) => (s.left == null ? s.id : `${s.id} ${Math.round(s.left)}%`)).join(", ") || "none";
