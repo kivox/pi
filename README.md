@@ -10,6 +10,7 @@ A [pi](https://pi.dev) package that runs several project orchestrators on one ma
   `{"some-id": {"at": "2027-01-14 09:00", "text": "..."}}`. The same id never repeats; a new date replaces the old one.
 - **Routing:** `auto/*` virtual models that fail over between providers and remember who is out of quota.
 - **Seats:** jobs for other coding CLIs, scheduled against their quota windows (`seat`, `avail`).
+- **Fill:** idle subscription seats pick up READY board cards and standing jobs (`fill`, `ORCHESTRA_HOME/standing.json`). Set `fill.workerBrief` in `ORCHESTRA_HOME/config.json` (or `ORCH_WORKER_BRIEF`) to prepend a line to every seat brief; no default is shipped.
 - **Offload:** tests, vet, lint and type checks run on idle build machines (`offload`, `shims/`).
 - **Modes and workflows:** `ultrathink`, `ultracode`, cross-review, research, audit.
 

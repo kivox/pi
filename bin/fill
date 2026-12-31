@@ -4,6 +4,8 @@
 //   { "max": 4, "jobs": [ { "id", "cwd", "class", "every_h", "prompt", "context" } ] }
 // Read-only seats of some CLIs cannot run commands, so "context" (a shell command run here in cwd) is added to the prompt.
 // A seat is used when more of its weekly quota is left than of its week: what would otherwise expire unused.
+// Seat briefs start with an optional worker line: ORCH_WORKER_BRIEF or ORCHESTRA_HOME/config.json
+//   { "fill": { "workerBrief": "Read ... before anything else." } }. The package ships no default.
 //   fill          start what fits, wait, record results in STATE/findings and on the card
 //   fill --plan   only say what it would start
 import { spawn, spawnSync } from "node:child_process";
@@ -11,7 +13,8 @@ import fs from "node:fs";
 import { cpus, loadavg } from "node:os";
 import { join, resolve } from "node:path";
 import { openBoard } from "../lib/board.mjs";
-import { ensure, expand, HOME, PACKAGE, readJson, STATE, writeJson } from "../lib/home.mjs";
+import { withBrief, workerBrief } from "../lib/fill.mjs";
+import { config, ensure, expand, HOME, PACKAGE, readJson, STATE, writeJson } from "../lib/home.mjs";
 
 const plan = process.argv.includes("--plan");
 const now = Math.floor(Date.now() / 1000);
@@ -34,8 +37,7 @@ const free = seats.filter((s) => !s.reserved && surplus(s) > 0).sort((a, b) => s
 
 const stateFile = join(STATE, "fill.json");
 const last = readJson(stateFile, {});
-// A standard first line for seat briefs; configurable because the path is installation-specific.
-const worker = process.env.ORCH_WORKER_BRIEF ?? "Read ~/src/kivox/skills/vendor/pstack/skills/poteto-mode/worker.md before anything else.";
+const brief = workerBrief(process.env, config());
 const board = openBoard({ me: "hq" });
 const cards = board
   .cards({})
@@ -46,12 +48,15 @@ const cards = board
     card: c,
     cwd: join(HOME, c.project),
     class: "research",
-    prompt: `${worker}\nInvestigate board card #${c.id} of project ${c.project}: ${c.title}\n${c.why ?? ""}\nAGENTS.md and STATE.md here say what the project covers and where its code is. Read only: change nothing, send nothing, contact no one, and never use or test a credential you come across. Report what you found with the evidence, then the single next step and who should take it. Under 500 words.`,
+    prompt: withBrief(
+      `Investigate board card #${c.id} of project ${c.project}: ${c.title}\n${c.why ?? ""}\nAGENTS.md and STATE.md here say what the project covers and where its code is. Read only: change nothing, send nothing, contact no one, and never use or test a credential you come across. Report what you found with the evidence, then the single next step and who should take it. Under 500 words.`,
+      brief,
+    ),
   }));
 const standing = cfg.jobs
   .filter((j) => now - (last[j.id] ?? 0) >= (j.every_h ?? 24) * 3600)
   .sort((a, b) => (last[a.id] ?? 0) - (last[b.id] ?? 0))
-  .map((j) => ({ ...j, cwd: expand(j.cwd), prompt: `${worker}\n${j.prompt}` }));
+  .map((j) => ({ ...j, cwd: expand(j.cwd), prompt: withBrief(j.prompt, brief) }));
 const work = [...cards, ...standing].filter((j) => fs.existsSync(j.cwd));
 
 const picks = free.slice(0, work.length).map((s, i) => ({ seat: s, job: work[i] }));

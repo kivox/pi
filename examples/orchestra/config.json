@@ -2,5 +2,6 @@
   "channels": [],
   "plugins": [],
   "page": { "port": 41242 },
-  "offload": { "hosts": [] }
+  "offload": { "hosts": [] },
+  "fill": { "workerBrief": "Read AGENTS.md before anything else." }
 }
