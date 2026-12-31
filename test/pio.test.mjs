@@ -64,6 +64,10 @@ function setup(projects = { app: { args: [], env: {} } }) {
 const HC_STUB = `echo "hc $*" >> "$HC_LOG"
 case "$1" in
   ls)
+    if [ -n "$HC_FAIL_LS" ]; then
+      fail=$(cat "$HC_FAIL_LS" 2>/dev/null || echo 0)
+      if [ "$fail" -gt 0 ]; then echo $((fail-1)) > "$HC_FAIL_LS"; echo "transient hc failure" >&2; exit 1; fi
+    fi
     if [ -f "$HC_LS_FILE" ]; then cat "$HC_LS_FILE"; else echo '{"terminals":[]}'; fi;;
   get)
     if [ -f "$HC_GET_FILE" ]; then cat "$HC_GET_FILE"; else echo '{}'; fi;;
@@ -217,6 +221,21 @@ test("pio read reports when the orchestrator is in neither hc nor herdr", () => 
   const r = run(hcEnv(t), ["read", "app"]);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /not running in hc or herdr/);
+});
+
+test("pio status retries hc ls when it fails transiently", () => {
+  const t = setup();
+  writeScript(join(t.bin, "hc"), HC_STUB);
+  writeScript(join(t.bin, "pi"), "exit 0");
+  const pi = sleeper(t.dir, { ORCH_NAME: "app" });
+  writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: pi, busy: false }));
+  writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t1", name: "app", state: "live" }] }));
+  writeFileSync(join(t.dir, "hc-get.json"), JSON.stringify({ pid: pi }));
+  writeFileSync(join(t.dir, "hc-fail-ls"), "2"); // the first two `hc ls --json` calls fail
+  const r = run(hcEnv(t, { HC_FAIL_LS: join(t.dir, "hc-fail-ls") }), ["status"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /up {4}app {2}\(t1\)/);
+  assert.equal((hcLog(t).match(/hc ls --json/g) || []).length, 3);
 });
 
 test("pio heal keeps a verified hc orchestrator as fresh", async () => {
