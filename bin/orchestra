@@ -70,7 +70,7 @@ if (cmd === "init") {
 } else if (cmd === "doctor") {
   const rows = [];
   const check = (ok, what, fix) => rows.push(`${ok ? "ok  " : "FIX "} ${what}${ok ? "" : `: ${fix}`}`);
-  for (const [c, why] of [["pi", "npm i -g @earendil-works/pi-coding-agent"], ["jq", "needed by pio"], ["herdr", "pio up starts orchestrators in its tabs; pio NAME works without"]]) check(which(c), c, why);
+  for (const [c, why] of [["pi", "npm i -g @earendil-works/pi-coding-agent"], ["jq", "needed by pio"], ["hc", "pio up starts orchestrators in hc (herdr-core); install herdr-core or set HC_BIN"]]) check(which(c), c, why);
   try {
     const ver = execFileSync("pi", ["--version"], { encoding: "utf8" }).trim();
     check(ver.startsWith("1.12."), `pi ${ver}`, "install pi 1.12.0; older sessions crash after the upgrade");
