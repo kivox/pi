@@ -224,9 +224,15 @@ function prune(data) {
   let removedChildren = 0;
   let unknownChildren = 0;
   let changedInstances = 0;
+  let skippedInstances = 0;
   for (const inst of data.instances) {
     if (!inst || !Array.isArray(inst.lspChildren)) continue;
     totalChildren += inst.lspChildren.length;
+    // Leave a dead instance and its child rows alone: pi-lens's orphan sweep uses them.
+    if (typeof inst.pid !== "number" || !isAlive(inst.pid, inst.processStart)) {
+      skippedInstances++;
+      continue;
+    }
     const kept = inst.lspChildren.filter((child) => {
       if (!child || typeof child.pid !== "number" || !Number.isInteger(child.pid) || child.pid <= 0) {
         unknownChildren++;
@@ -240,12 +246,9 @@ function prune(data) {
       inst.lspChildCount = kept.length;
       removedChildren += removed;
       changedInstances++;
-    } else if (inst.lspChildCount !== kept.length) {
-      inst.lspChildCount = kept.length;
-      changedInstances++;
     }
   }
-  return { instances: data.instances.length, totalChildren, removedChildren, unknownChildren, changedInstances };
+  return { instances: data.instances.length, totalChildren, removedChildren, unknownChildren, changedInstances, skippedInstances };
 }
 
 if (!fs.existsSync(file)) {
@@ -253,17 +256,19 @@ if (!fs.existsSync(file)) {
   process.exit(0);
 }
 
-// Remove temp files a killed earlier run may have left beside the registry.
-try {
-  const base = file.split("/").pop();
-  for (const name of fs.readdirSync(dirname(file))) {
-    if (!name.startsWith(`${base}.lens-prune.`) || !name.endsWith(".tmp")) continue;
-    const p = join(dirname(file), name);
-    try {
-      if (Date.now() - fs.statSync(p).mtimeMs > 3600000) fs.unlinkSync(p);
-    } catch {}
-  }
-} catch {}
+// Remove temp files a killed earlier run may have left beside the registry (not in a dry run).
+if (!dry) {
+  try {
+    const base = file.split("/").pop();
+    for (const name of fs.readdirSync(dirname(file))) {
+      if (!name.startsWith(`${base}.lens-prune.`) || !name.endsWith(".tmp")) continue;
+      const p = join(dirname(file), name);
+      try {
+        if (Date.now() - fs.statSync(p).mtimeMs > 3600000) fs.unlinkSync(p);
+      } catch {}
+    }
+  } catch {}
+}
 
 let registry;
 try {
@@ -308,7 +313,7 @@ if (dry) {
 
 if (!quiet) {
   console.log(
-    `lens-prune: ${file}: ${stats.instances} instances, ${stats.totalChildren} child rows, ${stats.removedChildren} dead removed, ${stats.totalChildren - stats.removedChildren} kept${stats.unknownChildren > 0 ? `, ${stats.unknownChildren} unknown kept` : ""}${dry ? " [dry-run]" : unchanged ? " [unchanged]" : ""}`,
+    `lens-prune: ${file}: ${stats.instances} instances, ${stats.totalChildren} child rows, ${stats.removedChildren} dead removed, ${stats.totalChildren - stats.removedChildren} kept${stats.unknownChildren > 0 ? `, ${stats.unknownChildren} unknown kept` : ""}${stats.skippedInstances > 0 ? `, ${stats.skippedInstances} dead instances skipped` : ""}${dry ? " [dry-run]" : unchanged ? " [unchanged]" : ""}`,
   );
 }
 process.exit(0);

@@ -1,8 +1,8 @@
-// bin/lens-prune removes dead lspChildren rows from pi-lens's instances.json and keeps live ones.
+// bin/lens-prune removes dead lspChildren rows of live instances from pi-lens's instances.json and keeps live ones.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -25,6 +25,8 @@ function deadPid() {
 }
 
 // Same identity string pi-lens records (readLinuxProcessStart): <start ticks minus boottime offset>@<boot_id>.
+// This duplicates the script's arithmetic on purpose; the 31/31 match against the live instances.json
+// (2026-12-31) is the independent check of the format.
 function processStart(pid) {
   const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
   const close = stat.lastIndexOf(")");
@@ -39,7 +41,7 @@ function processStart(pid) {
   return `${ticks - offset}@${boot}`;
 }
 
-test("lens-prune removes dead child rows and keeps live ones", (t) => {
+test("lens-prune removes dead child rows of live instances and keeps live ones and dead instances", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "lens-prune-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "instances.json");
@@ -69,19 +71,23 @@ test("lens-prune removes dead child rows and keeps live ones", (t) => {
   writeFileSync(file, JSON.stringify(data));
 
   const dry = execFileSync(process.execPath, [bin, "--file", file, "--dry-run"], { encoding: "utf8" });
-  assert.match(dry, /2 instances, 6 child rows, 4 dead removed, 2 kept, 1 unknown kept \[dry-run\]/);
+  assert.match(dry, /2 instances, 6 child rows, 3 dead removed, 3 kept, 1 unknown kept, 1 dead instances skipped \[dry-run\]/);
   assert.equal(JSON.parse(readFileSync(file, "utf8")).instances[0].lspChildren.length, 5, "dry run changes nothing");
 
   const out = execFileSync(process.execPath, [bin, "--file", file], { encoding: "utf8" });
-  assert.match(out, /2 instances, 6 child rows, 4 dead removed, 2 kept, 1 unknown kept/);
+  assert.match(out, /2 instances, 6 child rows, 3 dead removed, 3 kept, 1 unknown kept, 1 dead instances skipped/);
   const after = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(
     after.instances[0].lspChildren.map((c) => c.serverId),
     ["live", "unknown-shape"],
   );
   assert.equal(after.instances[0].lspChildCount, 2);
-  assert.deepEqual(after.instances[1].lspChildren, []);
-  assert.equal(after.instances[1].lspChildCount, 0);
+  // Dead instances are left alone (pi-lens's orphan sweep uses their child rows).
+  assert.deepEqual(
+    after.instances[1].lspChildren.map((c) => c.serverId),
+    ["typescript"],
+  );
+  assert.equal(after.instances[1].lspChildCount, 1);
 
   // The pi-lens generation lock was used and released, and the legacy lock file was removed.
   const locks = readdirSync(`${file}.locks`);
@@ -90,11 +96,28 @@ test("lens-prune removes dead child rows and keeps live ones", (t) => {
   assert.ok(!existsSync(`${file}.lock`), "legacy lock file released");
 
   const again = execFileSync(process.execPath, [bin, "--file", file], { encoding: "utf8" });
-  assert.match(again, /2 instances, 2 child rows, 0 dead removed, 2 kept, 1 unknown kept \[unchanged\]/);
+  assert.match(again, /2 instances, 3 child rows, 0 dead removed, 3 kept, 1 unknown kept, 1 dead instances skipped \[unchanged\]/);
 });
 
 test("lens-prune --file without a value exits 2", () => {
   const r = spawnSync(process.execPath, [bin, "--file"], { encoding: "utf8" });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /--file needs a path/);
+});
+
+test("lens-prune exits 1 and writes nothing while the pi-lens lock is held", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lens-prune-lock-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "instances.json");
+  const dead = deadPid();
+  const original = JSON.stringify({
+    instances: [{ pid: process.pid, lspChildren: [{ pid: dead, serverId: "gone" }], lspChildCount: 1 }],
+  });
+  writeFileSync(file, original);
+  mkdirSync(`${file}.locks`, { recursive: true });
+  writeFileSync(`${file}.locks/lock.1`, `${process.pid} ${Date.now()}\n`);
+  const r = spawnSync(process.execPath, [bin, "--file", file], { encoding: "utf8" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /could not acquire/);
+  assert.equal(readFileSync(file, "utf8"), original, "file untouched while locked");
 });
