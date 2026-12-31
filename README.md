@@ -1,6 +1,6 @@
 # @kivox/pi
 
-A [pi](https://github.com/badlogic/pi-mono) package that runs several project orchestrators on one machine and the hosts around it.
+A [pi](https://pi.dev) package that runs several project orchestrators on one machine and the hosts around it.
 
 - **Orchestrators:** one long-lived pi session per project, each with its own charter and state, talking to the others.
 - **Board:** a shared SQLite kanban with claims and dependencies (`board` tool, `/board`).
