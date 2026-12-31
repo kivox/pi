@@ -16,10 +16,10 @@ B=viking://resources/orchestra; M="${ORCH_STATE:-$HOME/.local/state/orchestra}/k
 # retried (2 s, 4 s by default; KB_RETRY_DELAY shortens it in tests) instead of dropping the file.
 put() {
   local src=$1 uri=$2 err="" e1="" e2="" i
-  shift 2
+  local -a extra=("${@:3}")
   for i in 1 2 3; do
-    if e1=$(ov write "$uri" --from-file "$src" --mode replace "$@" 2>&1 >/dev/null); then return 0; fi
-    if e2=$(ov write "$uri" --from-file "$src" --mode create "$@" 2>&1 >/dev/null); then return 0; fi
+    if e1=$(ov write "$uri" --from-file "$src" --mode replace "${extra[@]}" 2>&1 >/dev/null); then return 0; fi
+    if e2=$(ov write "$uri" --from-file "$src" --mode create "${extra[@]}" 2>&1 >/dev/null); then return 0; fi
     err="$e1 $e2"
     if grep -qiE "CONFLICT|resource is busy|is being processed|timeout|timed out|temporar" <<<"$err"; then
       sleep $(( ${KB_RETRY_DELAY:-2} * i ))
