@@ -4,7 +4,10 @@
   "description": "Orchestra for pi: one long-running orchestrator per project, a shared kanban board, model routing with failover, scripted workflows, and your phone as the control room",
   "type": "module",
   "license": "MIT",
-  "repository": "github:kivox/pi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://git.ilovefe.et/k/pi.git"
+  },
   "keywords": [
     "pi-package",
     "pi",
