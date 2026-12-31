@@ -148,7 +148,7 @@ def refresh(everything):
     for c in reg.get("credentials", []):
         p = providers.setdefault(c.get("provider") or "?", {"working": 0, "failing": 0})
         p["working" if c.get("status") == "WORKING" else "failing"] += 1
-    save(F, {"generated_at": int(now()), "seats": rows, "providers": providers, "providers_at": reg.get("generated_at"), "runtime": runtime()})
+    save(F, {"generated_at": int(now()), "seats": rows, "providers": providers, "providers_at": reg.get("generated_at"), "runtime": runtime(rows)})
     back = [s for s, r in rows.items() if ok(s, r) and was.get(s) is False and r["state"] != "unknown"]
     print(f"checked {len(todo)} accounts")
     try:
@@ -211,7 +211,7 @@ def probe_timeout(default):
         return default
 
 
-def runtime():
+def runtime(rows=None):
     """Harness and observability sinks. Names and status only; no credentials."""
     import shutil
     out = {}
@@ -233,9 +233,17 @@ def runtime():
             out["hc"] = {"ok": False, "note": "hc ls failed" if rc is not None else err}
     grok = shutil.which("grok")
     if grok:
-        rc, text, err = run_cmd([grok, "models"], probe_timeout(12))
-        body = (text + err).lower()
-        out["grok"] = {"ok": "logged in" in body, "note": "signed in" if "logged in" in body else ("not signed in" if rc is not None else err)}
+        # probe_grok already runs `grok models` (every 900 s): reuse its row instead of paying
+        # another 1-13 s call on every 5-min refresh (and the 12 s runtime timeout's false 'down').
+        row = (rows or {}).get("grok") or {}
+        if row.get("state") == "loggedout":
+            out["grok"] = {"ok": False, "note": "not signed in"}
+        elif row.get("state") == "unknown" and row.get("note") == "signed in":
+            out["grok"] = {"ok": True, "note": "signed in"}
+        else:  # no reading yet, or the probe could not answer: try once with a longer timeout
+            rc, text, err = run_cmd([grok, "models"], probe_timeout(30))
+            body = (text + err).lower()
+            out["grok"] = {"ok": "logged in" in body, "note": "signed in" if "logged in" in body else ("not signed in" if rc is not None else err)}
     observe = load(ROOT / "config.json", {}).get("observe") or {}
     sinks = {}
     if observe.get("victoriametrics"):
