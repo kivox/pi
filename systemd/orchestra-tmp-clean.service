@@ -1,0 +1,9 @@
+[Unit]
+Description=Orchestra: clean leaked 32-hex tsserver dirs and stale temp files in TMPDIR
+
+[Service]
+Type=oneshot
+Environment=PATH={{PATH}} TMPDIR=%h/.cache/orchestra/tmp
+ExecStart={{PACKAGE}}/bin/tmp-clean
+TimeoutStartSec=300
+Nice=10

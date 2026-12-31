@@ -1,0 +1,10 @@
+[Unit]
+Description=Orchestra: clean leaked temp dirs every 30 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

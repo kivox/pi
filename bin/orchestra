@@ -12,7 +12,7 @@ import { config, expand, HOME, names, PACKAGE, projects, writeJson } from "../li
 
 const [cmd, arg] = process.argv.slice(2);
 const AGENT = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi/agent");
-const COMMANDS = ["orchestra", "pio", "board", "owner", "seat", "avail", "a2a", "offload", "kb", "repo-audit", "fill", "wip-save", "estate", "metrics"];
+const COMMANDS = ["orchestra", "pio", "board", "owner", "seat", "avail", "a2a", "offload", "kb", "repo-audit", "fill", "wip-save", "estate", "metrics", "tmp-clean"];
 const which = (c) => (process.env.PATH ?? "").split(delimiter).some((d) => fs.existsSync(join(d, c)));
 const die = (m) => {
   console.error(`orchestra: ${m}`);
@@ -64,7 +64,7 @@ if (cmd === "init") {
     const path = [...new Set([at, dirname(process.execPath), join(homedir(), ".npm-global/bin"), "/usr/local/bin", "/usr/bin", "/bin"])].join(":");
     for (const f of fs.readdirSync(join(PACKAGE, "systemd"))) fs.writeFileSync(join(units, f), fs.readFileSync(join(PACKAGE, "systemd", f), "utf8").replaceAll("{{PACKAGE}}", PACKAGE).replaceAll("{{NODE}}", process.execPath).replaceAll("{{PATH}}", path));
     execFileSync("systemctl", ["--user", "daemon-reload"]);
-    console.log("Units are written. Start them: systemctl --user enable --now orchestrad.service orchestra-avail.timer orchestra-a2a.service wip-save.timer orchestra-fill.timer orchestra-watch.timer orchestra-heal.timer orchestra-metrics.timer");
+    console.log("Units are written. Start them: systemctl --user enable --now orchestrad.service orchestra-avail.timer orchestra-a2a.service wip-save.timer orchestra-fill.timer orchestra-watch.timer orchestra-heal.timer orchestra-metrics.timer orchestra-tmp-clean.timer");
   }
   if (!at || !(process.env.PATH ?? "").split(delimiter).includes(at)) console.log(`Add ${at} to PATH.`);
 } else if (cmd === "doctor") {
