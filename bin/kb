@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # kb - shared memory for all orchestrators, on an OpenViking server (needs the ov command).
-#   kb ask "question"            what is known, as one digest with viking:// sources
-#   kb find "words" [N]          ranked hits (default 20)      kb read URI      print one document
+#   kb ask "question" [N]        what is known, as one digest with viking:// sources (default 20)
+#   kb find "words" [N]          ranked file-level resource hits (default 20)      kb read URI      print one document
 #   kb add TITLE [FILE]          save a note from FILE or stdin (decision, root cause, measurement, how-to)
 #   kb sync                      push changed charters, states and field guides (run by orchestra-models.timer)
 set -euo pipefail
@@ -24,8 +24,8 @@ clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1
     echo "kb: this looks like it contains a secret, or gitleaks failed; not saved" >&2; return 1
   fi; }
 case ${1:-} in
-  ask) timeout 30 ov search "${2:?question}" --mode context;;
-  find) timeout 30 ov find "${2:?words}" -n "${3:-20}";;
+  ask) timeout 30 ov search "${2:?question}" --mode context -n "${3:-20}";;
+  find) timeout 30 ov find "${2:?words}" -n "${3:-20}" --context-type resource -L 2;;
   read) timeout 30 ov read "${2:?uri}";;
   add) t=$(mktemp -p "$HOME/.cache/orchestra/tmp"); trap 'rm -f "$t"' EXIT; { printf '# %s\n\n%s, by %s\n\n' "${2:?title}" "$(date -u +%F)" "${OPENVIKING_PEER_ID:-$(whoami)}"; cat -- "${3:-/dev/stdin}"; } > "$t"; clean "$t"
        u="$B/notes/$(date -u +%Y%m%d)-$(slug "$2").md"; put "$t" "$u"; echo "$u";;
