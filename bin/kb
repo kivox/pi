@@ -12,19 +12,36 @@ KB_SELF="$(readlink -f "${BASH_SOURCE[0]:-$0}")"
 GITLEAKS_CONFIG="$(dirname "$(dirname "$KB_SELF")")/.gitleaks.toml"
 export GITLEAKS_CONFIG
 B=viking://resources/orchestra; M="${ORCH_STATE:-$HOME/.local/state/orchestra}/kb-sync"; slug() { tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g' | cut -c1-80; }
-put() { ov write "$2" --from-file "$1" --mode replace "${@:3}" >/dev/null 2>&1 || ov write "$2" --from-file "$1" --mode create "${@:3}" >/dev/null; }
-clean() { if gitleaks stdin --no-banner --log-level error < "$1" >/dev/null 2>&1; then
+# Write one document, replacing it or creating it. A transient OpenViking conflict/busy/timeout is
+# retried (2 s, 4 s by default; KB_RETRY_DELAY shortens it in tests) instead of dropping the file.
+put() {
+  local src=$1 uri=$2 err="" e1="" e2="" i
+  shift 2
+  for i in 1 2 3; do
+    if e1=$(ov write "$uri" --from-file "$src" --mode replace "$@" 2>&1 >/dev/null); then return 0; fi
+    if e2=$(ov write "$uri" --from-file "$src" --mode create "$@" 2>&1 >/dev/null); then return 0; fi
+    err="$e1 $e2"
+    if grep -qiE "CONFLICT|resource is busy|is being processed|timeout|timed out|temporar" <<<"$err"; then
+      sleep $(( ${KB_RETRY_DELAY:-2} * i ))
+      continue
+    fi
+    break
+  done
+  echo "kb: write failed for $uri: $(head -c 400 <<<"$err" | tr '\n' ' ')" >&2
+  return 1
+}
+clean() { local file=$1 label=${2:-$1}; if gitleaks stdin --no-banner --log-level error < "$file" >/dev/null 2>&1; then
     # gitleaks 8.x has no NVIDIA rule; additionally reject known NVIDIA key shapes
     # (pattern check only; never echo the value). nvapi- keys are case-insensitive
     # base64-ish tokens that may contain '-' and '_'.
     # A bare name in prose ("the NVIDIA_API_KEY= pattern") is not a key: the name must be
     # followed by a secret-shaped value. nvapi- and sk-nv- keys are case-insensitive tokens.
-    if grep -qiE "nvapi-[a-z0-9_-]{10,}|NVIDIA_API_KEY[[:blank:]]*[=:][[:blank:]]*[\"']?[a-z0-9_-]{20,}|\\bsk-nv[a-z0-9_-]{10,}" "$1"; then
-      echo "kb: this looks like it contains an NVIDIA API key; not saved" >&2; return 1
+    if grep -qiE "nvapi-[a-z0-9_-]{10,}|NVIDIA_API_KEY[[:blank:]]*[=:][[:blank:]]*[\"']?[a-z0-9_-]{20,}|\\bsk-nv[a-z0-9_-]{10,}" "$file"; then
+      echo "kb: $label looks like it contains an NVIDIA API key; not saved" >&2; return 1
     fi
     return 0
   else
-    echo "kb: this looks like it contains a secret, or gitleaks failed; not saved" >&2; return 1
+    echo "kb: $label looks like it contains a secret, or gitleaks failed; not saved" >&2; return 1
   fi; }
 case ${1:-} in
   ask) timeout 60 ov search --mode context -n "${3:-20}" -- "${2:?question}";;
@@ -33,9 +50,10 @@ case ${1:-} in
   grep) timeout 60 ov grep -i -u "${3:-$B}" -n "${4:-20}" -- "${2:?pattern}";;
   glob) timeout 60 ov glob -u "${3:-$B}" -n "${4:-50}" -s -- "${2:?pattern}";;
   read) timeout 30 ov read "${2:?uri}";;
-  add) t=$(mktemp -p "$HOME/.cache/orchestra/tmp"); trap 'rm -f "$t"' EXIT; { printf '# %s\n\n%s, by %s\n\n' "${2:?title}" "$(date -u +%F)" "${OPENVIKING_PEER_ID:-$(whoami)}"; cat -- "${3:-/dev/stdin}"; } > "$t"; clean "$t"
+  add) t=$(mktemp -p "$HOME/.cache/orchestra/tmp"); trap 'rm -f "$t"' EXIT; { printf '# %s\n\n%s, by %s\n\n' "${2:?title}" "$(date -u +%F)" "${OPENVIKING_PEER_ID:-$(whoami)}"; cat -- "${3:-/dev/stdin}"; } > "$t"; clean "$t" "the note"
        u="$B/notes/$(date -u +%Y%m%d)-$(slug "$2").md"; put "$t" "$u"; echo "$u";;
-  sync) mkdir -p "$M"; cd "${ORCHESTRA_HOME:-$HOME/orchestra}"; n=0
-       for f in AGENTS.md */AGENTS.md */STATE.md */GROUNDING.md library/DECISIONS.md library/skills/*/SKILL.md library/RESEARCH-INDEX.md library/RESEARCH-STANDARD.md */research/*.md */reports/*.md; do h=$(sha256sum < "$f" 2>/dev/null | cut -c1-64); k="$M/$(tr / _ <<<"$f")"; [ "$(cat "$k" 2>/dev/null)" = "$h" ] && continue; clean "$f" || continue; if put "$f" "$B/$f"; then echo "$h" > "$k"; n=$((n+1)); fi; done; echo "kb: $n documents updated";;
+  sync) mkdir -p "$M"; cd "${ORCHESTRA_HOME:-$HOME/orchestra}"; n=0; failed=0
+       for f in AGENTS.md */AGENTS.md */STATE.md */GROUNDING.md library/DECISIONS.md library/skills/*/SKILL.md library/RESEARCH-INDEX.md library/RESEARCH-STANDARD.md */research/*.md */reports/*.md; do [ -f "$f" ] || continue; h=$(sha256sum < "$f" | cut -c1-64); k="$M/$(tr / _ <<<"$f")"; [ "$(cat "$k" 2>/dev/null)" = "$h" ] && continue; clean "$f" || continue; if put "$f" "$B/$f"; then echo "$h" > "$k"; n=$((n+1)); else failed=$((failed+1)); fi; done
+       echo "kb: $n documents updated"; if [ "$failed" -gt 0 ]; then echo "kb: $failed documents failed" >&2; exit 1; fi;;
   *) sed -n '2,8p' "$0" >&2; exit 2;;
 esac
