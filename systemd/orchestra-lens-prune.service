@@ -1,0 +1,9 @@
+[Unit]
+Description=Orchestra: remove dead pi-lens instance registry child rows
+
+[Service]
+Type=oneshot
+Environment=PATH={{PATH}}
+ExecStart={{PACKAGE}}/bin/lens-prune
+TimeoutStartSec=120
+Nice=10
