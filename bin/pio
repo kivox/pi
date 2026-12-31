@@ -51,10 +51,14 @@ hc_map() { # prints ORCH_NAME<tab>ADDRESS for live hc terminals whose process re
     [ -n "$addr" ] || continue
     case "$addr" in */*) continue;; esac # remote machine terminal: /proc is not here
     out=$("$HC" get "$addr" 2>&1) || { echo "pio: hc get $addr failed: $(printf '%s' "$out" | head -c 160)" >&2; return 1; }
-    pid=$(printf '%s' "$out" | jq -r '(.foreground.pid // .pid) // empty' 2>/dev/null)
-    [ -n "$pid" ] || continue
+    pid=$(printf '%s' "$out" | jq -r '(.foreground.pid // .pid) // empty' 2>/dev/null) || { echo "pio: hc get $addr returned unreadable JSON" >&2; return 1; }
+    [ -n "$pid" ] || { echo "pio: hc get $addr has no pid" >&2; return 1; }
     orch=""
-    if [ -r "/proc/$pid/environ" ]; then orch=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^ORCH_NAME=//p' | head -1 || true); fi
+    if [ -r "/proc/$pid/environ" ]; then
+      orch=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^ORCH_NAME=//p' | head -1 || true)
+    elif [ -d "/proc/$pid" ]; then
+      echo "pio: /proc/$pid/environ is not readable" >&2; return 1 # cannot verify: leave every orchestrator alone
+    fi
     [ -n "$orch" ] && printf '%s\t%s\n' "$orch" "$addr"
   done < <(printf '%s' "$raw" | jq -r '.terminals[] | select(.state=="live") | .address' 2>/dev/null || true)
   return 0
@@ -174,7 +178,7 @@ case "${1:-hq}" in
     "${PIO%/*}/avail" | head -1; "${PIO%/*}/seat" status | tail -1;;
   heal) # Recycle only an idle orchestrator older than pi binary (or still on legacy herdr when ORCH_TERM=hc). Busy ones keep running.
     bin=$(pi_path) || { echo "pio: pi not found; cannot compare orchestrator age to pi" >&2; exit 1; }
-    bin_m=$(stat -c %Y "$bin"); rc=0
+    bin_m=$(stat -L -c %Y "$bin"); rc=0
     hc_live=""
     if [ "$TERM_BACKEND" = hc ]; then
       hc_live=$(hc_map) || { echo "pio: hc is not reachable; not recycling any orchestrator" >&2; exit 1; }

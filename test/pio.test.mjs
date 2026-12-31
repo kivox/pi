@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -255,6 +255,44 @@ test("pio status retries hc ls when it fails transiently", () => {
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /up {4}app {2}\(t1\)/);
   assert.equal((hcLog(t).match(/hc ls --json/g) || []).length, 3);
+});
+
+test("pio heal recycles nothing when hc get is incomplete", () => {
+  for (const [name, body] of [
+    ["no-pid", "{}"],
+    ["bad-json", "not json"],
+  ]) {
+    const t = setup();
+    writeScript(join(t.bin, "hc"), HC_STUB);
+    writeScript(join(t.bin, "pi"), "exit 0");
+    const pi = sleeper(t.dir, { ORCH_NAME: "app" });
+    writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: pi, busy: false }));
+    writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t1", name: "app", state: "live" }] }));
+    writeFileSync(join(t.dir, "hc-get.json"), body);
+    const r = run(hcEnv(t), ["heal"]);
+    assert.notEqual(r.status, 0, `${name}: heal must fail on incomplete hc get`);
+    assert.doesNotMatch(r.stdout, /recycle app/);
+    assert.doesNotThrow(() => process.kill(pi, 0), `${name}: the orchestrator must survive`);
+  }
+});
+
+test("pio heal compares the pi symlink target's mtime", () => {
+  const t = setup();
+  writeScript(join(t.bin, "hc"), HC_STUB);
+  writeScript(join(t.bin, "herdr"), "exit 1");
+  const target = writeScript(join(t.dir, "pi-target"), "exit 0");
+  mkdirSync(join(t.home, ".local", "bin"), { recursive: true });
+  symlinkSync(target, join(t.home, ".local", "bin", "pi"));
+  const pi = sleeper(t.dir, { ORCH_NAME: "app" });
+  writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: pi, busy: false }));
+  writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t1", name: "app", state: "live" }] }));
+  writeFileSync(join(t.dir, "hc-get.json"), JSON.stringify({ pid: pi }));
+  writeFileSync(join(t.dir, "hc-kill.pid"), String(pi));
+  const future = Math.floor(Date.now() / 1000) + 3600; // a newer pi than the running orchestrator, only visible through the symlink
+  utimesSync(target, future, future);
+  const r = run(hcEnv(t), ["heal"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /recycle app/);
 });
 
 test("pio heal keeps a verified hc orchestrator as fresh", async () => {
