@@ -243,7 +243,7 @@ test("a write transaction retries after a lock error and commits once", async ()
   assert.equal(b.get(card.id).title, "retry after lock");
 });
 
-test("a write transaction retries after SQLITE_BUSY and commits once", async () => {
+test("a write transaction completes while another connection holds the write lock", async () => {
   const f = file();
   const b = openBoard({ me: "app", file: f, known, notify: () => {}, busyTimeoutMs: 0, txRetry: { attempts: 14, baseMs: 5 } });
   b.add({ title: "Seed" });
