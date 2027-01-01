@@ -621,8 +621,11 @@ test("shell-guard blocks protected fleet unit mutations", async () => {
   await deny("ssh burst-ci-1-public hostname");
   await allow("ssh station hostname");
   await allow("ssh -G ci1"); // config dump only is allowed
+  const userHome = process.env.HOME;
+  assert.ok(userHome, "tests need HOME");
   await deny("echo bad >> ~/AGENTS.md");
-  await deny("cat > /home/kivox/AGENTS.md");
+  await deny(`cat > ${userHome}/AGENTS.md`);
+  await deny('cat > "$HOME/AGENTS.md"');
   await deny("sed -i 's/old/new/' ~/AGENTS.md");
   await deny("cp backup ~/AGENTS.md");
   await allow("cat ~/AGENTS.md");
