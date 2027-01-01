@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { ChannelType, Collection, MessageFlags } from "discord.js";
 import { create } from "../daemon/channels/discord.mjs";
 import { commands, slash } from "../daemon/discord-commands.mjs";
 import { card, format, messageText, preview, summary } from "../daemon/discord-format.mjs";
-import { mention, pingOnSay, publish, reconcile, renderBoard, syncCards } from "../daemon/discord-layout.mjs";
+import { mention, pingOnSay, publish, reconcile, renderBoard, snapshot, syncCards } from "../daemon/discord-layout.mjs";
 
 const save = () => {};
 test("Discord migrates only scoped channels and archives and restores by ID", async () => {
@@ -638,4 +643,60 @@ test("a click whose answer throws shows the redacted error to the owner, ephemer
   assert.ok(last.flags & MessageFlags.Ephemeral);
   // the secret is redacted, never echoed verbatim
   assert.ok(!last.content.includes("sk-live"));
+});
+
+const withExclusiveLock = async (file, fn, holdMs = 350) => {
+  const code = `const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(process.argv[1], { timeout: 1000 });
+    db.exec("PRAGMA locking_mode=EXCLUSIVE");
+    db.exec("BEGIN IMMEDIATE");
+    db.exec("INSERT INTO log(card,at,who,text) VALUES (7,0,'holder','lock')");
+    console.log("locked");
+    setTimeout(() => { db.exec("ROLLBACK"); db.close(); }, Number(process.argv[2]));`;
+  const holder = spawn(process.execPath, ["-e", code, file, String(holdMs)], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => {
+    let buf = "";
+    holder.stdout.on("data", (d) => {
+      buf += d;
+      if (buf.includes("locked")) resolve();
+    });
+    holder.once("exit", (c) => reject(new Error(`holder exited ${c}`)));
+  });
+  const exited = new Promise((resolve) => holder.once("exit", resolve));
+  try {
+    return await fn();
+  } finally {
+    await exited;
+  }
+};
+
+test("snapshot waits for a transient SQLite lock instead of failing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "discord-snapshot-"));
+  const file = join(dir, "board.db");
+  const db = new DatabaseSync(file);
+  db.exec("CREATE TABLE card(id INTEGER PRIMARY KEY, title TEXT, project TEXT, col TEXT, prio INTEGER)");
+  db.exec("CREATE TABLE log(card INTEGER, at INTEGER, who TEXT, text TEXT)");
+  db.prepare("INSERT INTO card VALUES(7,'Fix the thing','app','doing',2)").run();
+  db.prepare("INSERT INTO log VALUES(7,0,'app','created')").run();
+  db.exec("PRAGMA journal_mode=WAL");
+  db.close();
+  const old = process.env.ORCH_BOARD;
+  process.env.ORCH_BOARD = file;
+  try {
+    let out;
+    let waited = 0;
+    await withExclusiveLock(file, () => {
+      const started = Date.now();
+      out = snapshot();
+      waited = Date.now() - started;
+    });
+    assert.ok(waited >= 250, `snapshot waited for the lock to clear (waited ${waited} ms)`);
+    assert.equal(out.cards.length, 1);
+    assert.equal(out.cards[0].title, "Fix the thing");
+    assert.equal(out.end, 1);
+  } finally {
+    if (old === undefined) delete process.env.ORCH_BOARD;
+    else process.env.ORCH_BOARD = old;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

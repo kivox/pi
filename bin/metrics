@@ -64,7 +64,7 @@ function lines() {
   // cards finished in the last week. Labels are bounded (13 projects, 6 columns).
   let db;
   try {
-    db = new Database(join(STATE, "board.db"), { readOnly: true }); // node:sqlite spells it readOnly
+    db = new Database(join(STATE, "board.db"), { readOnly: true, timeout: 3_000 }); // node:sqlite spells it readOnly; wait for board writers
     for (const r of db.prepare("SELECT project, col, COUNT(*) n FROM card GROUP BY project, col").all())
       add("orchestra_card_state", { orchestrator: r.project, state: r.col }, r.n);
     // Only transition rows count ("<col> -> <col>…"), not notes that happen to contain "->".

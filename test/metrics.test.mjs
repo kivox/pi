@@ -1,7 +1,7 @@
 // bin/metrics exporter slice (#202): process-checked up, expected-up, board, question and seat series.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,5 +82,57 @@ test("a live board.db yields card state, transition and cycle series", () => {
   assert.match(out, /orchestra_card_state\{orchestrator="a",state="done"\} 2/);
   assert.match(out, /orchestra_card_transitions_total\{orchestrator="a"\} 1/); // the note with "->" does not count
   assert.match(out, /orchestra_card_cycle_seconds\{orchestrator="a"\} 1/); // created -> the done transition; the 8-day-old card is excluded
+  rmSync(home, { recursive: true, force: true });
+});
+
+const withExclusiveLock = async (file, fn, holdMs = 350) => {
+  const code = `const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(process.argv[1], { timeout: 1000 });
+    db.exec("PRAGMA locking_mode=EXCLUSIVE");
+    db.exec("BEGIN IMMEDIATE");
+    db.exec("INSERT INTO log(card,at,who,text) VALUES (1,0,'holder','lock')");
+    console.log("locked");
+    setTimeout(() => { db.exec("ROLLBACK"); db.close(); }, Number(process.argv[2]));`;
+  const holder = spawn(process.execPath, ["-e", code, file, String(holdMs)], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => {
+    let buf = "";
+    holder.stdout.on("data", (d) => {
+      buf += d;
+      if (buf.includes("locked")) resolve();
+    });
+    holder.once("exit", (c) => reject(new Error(`holder exited ${c}`)));
+  });
+  const exited = new Promise((resolve) => holder.once("exit", resolve));
+  try {
+    return await fn();
+  } finally {
+    await exited;
+  }
+};
+
+test("the exporter waits for a transient SQLite lock instead of skipping card metrics", async () => {
+  mkdirSync(join(home, "state"), { recursive: true });
+  writeFileSync(join(home, "projects.json"), JSON.stringify({ orchestrators: { a: {} } }));
+  const file = join(home, "state", "board.db");
+  const db = new DatabaseSync(file);
+  db.exec(
+    "CREATE TABLE card(id INTEGER PRIMARY KEY, title TEXT NOT NULL, project TEXT NOT NULL, col TEXT NOT NULL, prio INTEGER, created INTEGER NOT NULL, updated INTEGER NOT NULL)",
+  );
+  db.exec("CREATE TABLE log(card INTEGER, at INTEGER, who TEXT, text TEXT)");
+  const t0 = Math.floor(Date.now() / 1000);
+  db.prepare("INSERT INTO card VALUES (1, 't', 'a', 'done', 2, ?, ?)").run(t0 - 3600, t0);
+  db.prepare("INSERT INTO log VALUES (1, ?, 'a', 'ready -> done: proven')").run(t0 - 3599);
+  db.exec("PRAGMA journal_mode=WAL");
+  db.close();
+  let out;
+  let waited = 0;
+  await withExclusiveLock(file, () => {
+    const started = Date.now();
+    out = scrape();
+    waited = Date.now() - started;
+  });
+  assert.ok(waited >= 250, `metrics waited for the lock to clear (waited ${waited} ms)`);
+  assert.match(out, /orchestra_card_state\{orchestrator="a",state="done"\} 1/);
+  assert.doesNotMatch(out, /board\.db unreadable/);
   rmSync(home, { recursive: true, force: true });
 });

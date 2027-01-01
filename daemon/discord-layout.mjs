@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ChannelType, MessageFlags, PermissionFlagsBits as P } from "discord.js";
+import { retryLocked } from "../lib/board.mjs";
 import { HOME, readJson, STATE } from "../lib/home.mjs";
 import { redact } from "./core.mjs";
 
@@ -64,18 +65,26 @@ export async function reconcile(g, owners, legacy, names, s, save) {
 export function snapshot(cursor) {
   const file = process.env.ORCH_BOARD ?? join(STATE, "board.db");
   if (!existsSync(file)) return { cards: [], events: [], missing: true };
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    db.exec("BEGIN");
-    const cards = db.prepare("SELECT id,title,project,col,prio FROM card WHERE col NOT IN ('done','dropped') ORDER BY prio,id").all();
-    const end = db.prepare("SELECT coalesce(max(rowid),0) AS id FROM log").get().id;
-    const events = db
-      .prepare("SELECT l.rowid AS seq,l.text,l.who,c.id,c.title,c.project,c.col FROM log l JOIN card c ON c.id=l.card WHERE l.rowid>? ORDER BY l.rowid")
-      .all(cursor ?? end);
-    return { cards, events, end };
-  } finally {
-    db.close();
-  }
+  // A read-only connection still needs to wait for a board writer/checkpoint: without a busy timeout it
+  // failed with SQLITE_BUSY/BUSY_SNAPSHOT under write bursts (orchestrad logged 'discord refresh
+  // ERR_SQLITE_ERROR' hourly). Retry the whole read transaction in case the WAL snapshot goes stale.
+  return retryLocked(
+    () => {
+      const db = new DatabaseSync(file, { readOnly: true, timeout: 3_000 });
+      try {
+        db.exec("BEGIN");
+        const cards = db.prepare("SELECT id,title,project,col,prio FROM card WHERE col NOT IN ('done','dropped') ORDER BY prio,id").all();
+        const end = db.prepare("SELECT coalesce(max(rowid),0) AS id FROM log").get().id;
+        const events = db
+          .prepare("SELECT l.rowid AS seq,l.text,l.who,c.id,c.title,c.project,c.col FROM log l JOIN card c ON c.id=l.card WHERE l.rowid>? ORDER BY l.rowid")
+          .all(cursor ?? end);
+        return { cards, events, end };
+      } finally {
+        db.close();
+      }
+    },
+    { attempts: 3, baseMs: 100 },
+  );
 }
 
 export async function syncCards(g, projects, s, save, { cards, events, end }) {
