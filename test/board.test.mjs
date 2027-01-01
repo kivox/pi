@@ -203,6 +203,58 @@ test("openBoard does not need a write lock when the schema is current", () => {
   }
 });
 
+const withHeldWriteLock = async (file, fn, holdMs = 300) => {
+  const code = `const { DatabaseSync } = require("node:sqlite");
+    const { parentPort, workerData } = require("node:worker_threads");
+    const db = new DatabaseSync(workerData.file, { timeout: 1000 });
+    db.exec("BEGIN IMMEDIATE");
+    db.exec("INSERT INTO card(kind,title,project,asked_by,col,prio,created,updated) VALUES ('code','holder','app','app','inbox',2,1,1)");
+    parentPort.postMessage("locked");
+    setTimeout(() => { db.exec("ROLLBACK"); db.close(); parentPort.postMessage("released"); }, workerData.holdMs);`;
+  const holder = new Worker(code, { eval: true, workerData: { file, holdMs } });
+  const seen = [];
+  let wake;
+  holder.on("message", (m) => {
+    seen.push(m);
+    wake?.();
+  });
+  const exit = new Promise((resolve, reject) => holder.once("exit", (c) => (c === 0 ? resolve() : reject(new Error(`holder exited ${c}`)))));
+  const waitFor = async (m) => {
+    while (!seen.includes(m)) await new Promise((resolve) => (wake = resolve));
+  };
+  await waitFor("locked");
+  try {
+    return await fn();
+  } finally {
+    await waitFor("released");
+    await exit;
+  }
+};
+
+test("a write transaction retries after a lock error and commits once", async () => {
+  // Shared cache makes a held write lock fail immediately with SQLITE_LOCKED (errcode 262), so the test is
+  // deterministic without waiting out a 30 s busy timeout. The retry window (~40 s) covers a loaded host.
+  const uri = `file:${file()}?cache=shared`;
+  const b = openBoard({ me: "app", file: uri, known, notify: () => {}, busyTimeoutMs: 0, txRetry: { attempts: 14, baseMs: 5 } });
+  b.add({ title: "Seed" });
+  const { card } = await withHeldWriteLock(uri, () => b.add({ title: "retry after lock" }));
+  assert.equal(b.cards().filter((c) => c.title === "retry after lock").length, 1);
+  assert.equal(b.cards().filter((c) => c.title === "holder").length, 0);
+  assert.equal(b.get(card.id).title, "retry after lock");
+});
+
+test("a write transaction retries after SQLITE_BUSY and commits once", async () => {
+  const f = file();
+  const b = openBoard({ me: "app", file: f, known, notify: () => {}, busyTimeoutMs: 0, txRetry: { attempts: 14, baseMs: 5 } });
+  b.add({ title: "Seed" });
+  const started = Date.now();
+  const { card } = await withHeldWriteLock(f, () => b.add({ title: "retry after busy" }));
+  assert.ok(Date.now() - started >= 50, "waited for the write lock to clear");
+  assert.equal(b.cards().filter((c) => c.title === "retry after busy").length, 1);
+  assert.equal(b.cards().filter((c) => c.title === "holder").length, 0);
+  assert.equal(b.get(card.id).title, "retry after busy");
+});
+
 test("many parallel writers never see the database locked", async () => {
   const f = file();
   board("app", f).add({ title: "Seed", ready: true });
