@@ -119,6 +119,42 @@ export function createCore() {
       .map((f) => readJson(join(STATE, "questions", f)))
       .filter((q) => q && !q.answer)
       .sort((a, b) => a.at - b.at);
+  // Everything waiting on a human: approvals, questions, blocked cards, expired leases and
+  // outbox messages the daemon gave up on. Read-only; the page renders this first.
+  const needsYou = () => {
+    const out = [];
+    for (const q of open())
+      out.push({
+        kind: q.approve ? "approval" : "question",
+        agent: q.agent,
+        id: q.id,
+        text: q.question,
+        options: q.options ?? [],
+        at: q.at,
+      });
+    const board = openBoard({ me: "owner" });
+    let cards = [];
+    try {
+      cards = board.cards();
+    } finally {
+      board.close();
+    }
+    for (const c of cards.filter((x) => x.col === "blocked").sort((a, b) => a.prio - b.prio || a.updated - b.updated))
+      out.push({ kind: "blocked", project: c.project, card: c.id, text: c.title, waits: c.waits ?? [], at: c.updated * 1000 });
+    for (const c of cards.filter((x) => x.col === "doing" && x.stale).sort((a, b) => (a.lease ?? 0) - (b.lease ?? 0)))
+      out.push({ kind: "stale", project: c.project, card: c.id, text: c.title, claim: c.claim, at: (c.lease ?? c.updated) * 1000 });
+    const dir = join(STATE, "outbox");
+    for (const f of (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter((x) => x.endsWith(".json.failed")).sort()) {
+      const p = join(dir, f);
+      const o = readJson(p, {});
+      let at = Date.now();
+      try {
+        at = fs.statSync(p).mtimeMs;
+      } catch {}
+      out.push({ kind: "outbox", agent: o.agent ?? "?", text: o.text ?? f, tries: o.tries ?? 0, at, file: f });
+    }
+    return out;
+  };
   async function ask(o) {
     // Callers pass options as an array or as one pipe-joined string (bin/owner splits, other callers
     // forget); a joined string as a single option makes every button click answer with all of them at
@@ -661,6 +697,7 @@ export function createCore() {
     deliver,
     say,
     open,
+    needsYou,
     question: (id) => (/^[a-z0-9]+$/.test(id ?? "") ? readJson(qfile(id)) : undefined),
     answer,
     received,
