@@ -1,6 +1,6 @@
 // daemon/page.mjs POST actions: CSRF/origin/host rejection, question answers, failed outbox retry/stop.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,7 +88,11 @@ test("POST actions need host, origin and csrf; answers and failed outbox actions
     assert.ok(csrf, "page embeds a csrf token");
     assert.ok(page.body.includes('name="action" value="answer"'));
     assert.ok(page.body.includes('name="action" value="outbox"'));
-    assert.ok(!page.body.includes('http-equiv="refresh"'), "no auto-refresh while forms are present");
+    assert.ok(!page.body.includes('http-equiv="refresh"'), "no auto-refresh while a typed answer form is present");
+    assert.ok(page.body.includes('<a href="/">Refresh</a>'));
+    assert.equal(page.headers["cache-control"], "no-store");
+    assert.match(page.headers["content-security-policy"], /frame-ancestors 'none'/);
+    assert.equal(page.headers["x-frame-options"], "DENY");
 
     assert.equal((await request("GET", "/", { headers: { Host: "evil.test" } })).status, 404);
     assert.equal((await request("GET", "/other")).status, 404);
@@ -107,6 +111,17 @@ test("POST actions need host, origin and csrf; answers and failed outbox actions
     assert.equal((await post(good, { headers: { "content-type": "text/plain" } })).status, 415, "non-form body is rejected");
     assert.equal((await post(good, { headers: { "sec-fetch-site": "cross-site" } })).status, 403, "cross-site fetch metadata is rejected");
     assert.equal((await post({ ...good, action: "delete" })).status, 400, "unknown action is rejected");
+    const big = new URLSearchParams({ csrf, action: "answer", id: "q1", text: "x".repeat(70000) }).toString();
+    assert.equal(
+      (
+        await request("POST", "/", {
+          headers: { origin: base, "content-type": "application/x-www-form-urlencoded", "content-length": String(Buffer.byteLength(big)) },
+          body: big,
+        })
+      ).status,
+      413,
+      "oversized form is rejected",
+    );
     assert.equal(readJson(join(state, "questions", "a1.json")).answer, undefined, "rejected posts mutate nothing");
     assert.ok(existsSync(join(state, "outbox", "100-1-0.json.failed")));
     assert.ok(existsSync(join(state, "outbox", "200-1-1.json.failed")));
@@ -118,6 +133,8 @@ test("POST actions need host, origin and csrf; answers and failed outbox actions
     assert.equal(readJson(join(state, "questions", "a1.json")).answer, "Always allow");
     assert.match(readFileSync(join(home, "MANDATES.md"), "utf8"), /app: Deploy v2\?/);
     assert.ok(inbox("app").some((m) => m.text.includes("[The owner answered your question a1]") && m.text.includes("Answer: Always allow")));
+    assert.equal((await post({ csrf, action: "answer", id: "a1", index: "0" })).status, 409, "already-answered question is 409");
+    assert.equal((await post({ csrf, action: "answer", id: "zzzz", text: "no" })).status, 404, "missing question is 404");
 
     // Plain question by option and by typed answer.
     r = await post({ csrf, action: "answer", id: "q1", index: "0" });
@@ -148,6 +165,10 @@ test("POST actions need host, origin and csrf; answers and failed outbox actions
     assert.equal((await post({ csrf, action: "outbox", op: "retry", file: "100-1-0.json" })).status, 400);
     assert.equal((await post({ csrf, action: "outbox", op: "retry", file: "999-1-0.json.failed" })).status, 404);
     assert.equal((await post({ csrf, action: "outbox", op: "stop", file: "200-1-1.json.stopped" })).status, 400);
+    writeJson(join(state, "outbox", "300-1-2.json.failed"), { kind: "say", agent: "ghost", text: "ghost" });
+    assert.equal((await post({ csrf, action: "outbox", op: "retry", file: "300-1-2.json.failed" })).status, 400, "unknown-agent outbox item is rejected");
+    assert.ok(existsSync(join(state, "outbox", "300-1-2.json.failed")));
+    rmSync(join(state, "outbox", "300-1-2.json.failed"));
     assert.equal(readJson(join(state, "questions", "a1.json")).answer, "Always allow");
     assert.equal(core.needsYou().filter((x) => x.kind === "outbox").length, 0);
   } finally {

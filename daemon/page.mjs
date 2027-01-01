@@ -8,7 +8,7 @@ import { readJson, STATE } from "../lib/home.mjs";
 
 const esc = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const CSS = `:root{color-scheme:light dark}body{font:15px/1.4 system-ui;margin:20px}main{display:grid;grid-template-columns:repeat(6,minmax(190px,1fr));gap:12px;overflow-x:auto}
-h1{font-size:20px}h2{font-size:14px;margin:0 0 8px}h2 span,p{opacity:.65}section{background:color-mix(in srgb,CanvasText 5%,Canvas);border-radius:8px;padding:10px;align-self:start}
+h1{font-size:20px}h1 a{font-size:13px;font-weight:normal}h2{font-size:14px;margin:0 0 8px}h2 span,p{opacity:.65}section{background:color-mix(in srgb,CanvasText 5%,Canvas);border-radius:8px;padding:10px;align-self:start}
 article{background:Canvas;border-radius:6px;padding:8px 10px;margin-bottom:8px}article.hot{outline:2px solid #d9534f}p{margin:4px 0 0;font-size:13px}li{margin:4px 0}
 section.needs{margin-bottom:16px;border-left:4px solid #d9534f}section.needs li span{opacity:.65;font-size:13px}
 div.acts{margin-top:2px}form.act{display:inline-block;margin:4px 4px 0 0}form.act button,form.act input{font:inherit;padding:2px 6px}form.act input[type=text]{width:16em;max-width:100%}`;
@@ -75,10 +75,10 @@ export function render(core, { csrf = "" } = {}) {
     const acts = actions(x);
     return `<li><b>${esc(KIND[x.kind] ?? x.kind)}</b> ${esc(x.agent ?? x.project ?? "")}${x.card !== undefined ? ` #${esc(x.card)}` : ""}: ${esc(clip(x.text))}${x.waits?.length ? ` <span>after #${esc(x.waits.join(", #"))}</span>` : ""}${x.claim ? ` <span>claimed by ${esc(x.claim)}</span>` : ""}${x.options?.length ? ` <span>${esc(x.options.join(" / "))}</span>` : ""}${x.tries ? ` <span>${esc(x.tries)} tries</span>` : ""} <span>${esc(ago(Math.floor((x.at ?? Date.now()) / 1000)))}</span>${acts ? `<div class="acts">${acts}</div>` : ""}</li>`;
   };
-  // Auto-refresh only when there is no form to fill in, so typing an answer is never lost.
-  const hasForms = needs.some((x) => x.kind === "approval" || x.kind === "question" || x.kind === "outbox");
-  return `<!doctype html><html lang="en"><meta charset="utf-8">${hasForms ? "" : '<meta http-equiv="refresh" content="20">'}<meta name="viewport" content="width=device-width"><title>Orchestra board</title><style>${CSS}</style>
-<h1>Orchestra board</h1><p>${who}${core.paused() ? " &middot; rounds paused" : ""}</p>
+  // Auto-refresh only when there is no typed answer input to fill in, so typing is never lost.
+  const hasTypedAnswer = needs.some((x) => x.kind === "question");
+  return `<!doctype html><html lang="en"><meta charset="utf-8">${hasTypedAnswer ? "" : '<meta http-equiv="refresh" content="20">'}<meta name="viewport" content="width=device-width"><title>Orchestra board</title><style>${CSS}</style>
+<h1>Orchestra board <a href="/">Refresh</a></h1><p>${who}${core.paused() ? " &middot; rounds paused" : ""}</p>
 ${needs.length ? `<section class="needs"><h2>Needs you <span>${needs.length}</span></h2><ul>${needs.map(need).join("")}</ul></section>` : ""}<main>${COLUMNS.map(column).join("")}</main></html>`;
 }
 
@@ -103,13 +103,19 @@ function outboxAction(core, op, name) {
   }
   const item = readJson(src, null);
   if (!item || typeof item !== "object" || Array.isArray(item)) fail(400, "outbox item is not valid JSON");
+  if (!core.names().includes(item.agent)) fail(400, "outbox item names an unknown orchestrator");
   const target = join(dir, name.replace(/\.failed$/, ""));
   if (fs.existsSync(target)) fail(409, "an outbox file with that name already exists");
   item.tries = 0;
   delete item.retryAt;
-  const tmp = join(dir, `.${name}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify(item, null, 1), { mode: 0o600 });
-  fs.renameSync(tmp, target);
+  const tmp = join(dir, `.${name}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(item, null, 1), { mode: 0o600 });
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
   fs.rmSync(src, { force: true });
   core.log("page", `retried outbox ${name}`);
 }
@@ -130,8 +136,10 @@ async function act(core, form, csrf) {
       if (!text.trim()) fail(400, "answer is empty");
       a = { text };
     }
-    const result = await core.answer(id, a, "web");
-    if (!String(result).startsWith("Sent to ")) fail(400, String(result));
+    const result = String(await core.answer(id, a, "web"));
+    if (result.startsWith("Already answered")) fail(409, result);
+    if (result.startsWith("That question no longer exists")) fail(404, result);
+    if (!result.startsWith("Sent to ")) fail(400, result);
     core.log("page", `answered question ${id} from web`);
     return;
   }
@@ -154,9 +162,12 @@ export function servePage(core, port = 41242) {
     if (!allowedHosts().includes(q.headers.host) || q.url !== "/") return s.writeHead(404).end();
     if (q.method === "GET") {
       try {
-        s.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'" }).end(
-          render(core, { csrf }),
-        );
+        s.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+          "x-frame-options": "DENY",
+        }).end(render(core, { csrf }));
       } catch (e) {
         core.log("page", e.message);
         s.end();
@@ -173,6 +184,8 @@ export function servePage(core, port = 41242) {
       .trim()
       .toLowerCase();
     if (type !== "application/x-www-form-urlencoded") return s.writeHead(415).end("expected a form");
+    const declared = Number(q.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > FORM_LIMIT) return s.writeHead(413).end("form too large");
     void (async () => {
       try {
         let size = 0;
