@@ -35,7 +35,7 @@ export function render(core) {
     .join(" &middot; ");
   const needs = core.needsYou();
   const need = (x) =>
-    `<li><b>${esc(KIND[x.kind] ?? x.kind)}</b> ${esc(x.agent ?? x.project ?? "")}${x.card ? ` #${x.card}` : ""}: ${esc(clip(x.text))}${x.options?.length ? ` <span>${esc(x.options.join(" / "))}</span>` : ""}${x.tries ? ` <span>${x.tries} tries</span>` : ""} <span>${esc(ago(Math.floor((x.at ?? Date.now()) / 1000)))}</span></li>`;
+    `<li><b>${esc(KIND[x.kind] ?? x.kind)}</b> ${esc(x.agent ?? x.project ?? "")}${x.card !== undefined ? ` #${esc(x.card)}` : ""}: ${esc(clip(x.text))}${x.waits?.length ? ` <span>after #${esc(x.waits.join(", #"))}</span>` : ""}${x.claim ? ` <span>claimed by ${esc(x.claim)}</span>` : ""}${x.options?.length ? ` <span>${esc(x.options.join(" / "))}</span>` : ""}${x.tries ? ` <span>${esc(x.tries)} tries</span>` : ""} <span>${esc(ago(Math.floor((x.at ?? Date.now()) / 1000)))}</span></li>`;
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="20"><meta name="viewport" content="width=device-width"><title>Orchestra board</title><style>${CSS}</style>
 <h1>Orchestra board</h1><p>${who}${core.paused() ? " &middot; rounds paused" : ""}</p>
 ${needs.length ? `<section class="needs"><h2>Needs you <span>${needs.length}</span></h2><ul>${needs.map(need).join("")}</ul></section>` : ""}<main>${COLUMNS.map(column).join("")}</main></html>`;

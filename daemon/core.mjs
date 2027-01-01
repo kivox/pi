@@ -113,8 +113,7 @@ export function createCore() {
   // ---------- questions ----------
   const qfile = (id) => join(STATE, "questions", `${id}.json`);
   const open = () =>
-    fs
-      .readdirSync(join(STATE, "questions"))
+    (fs.existsSync(join(STATE, "questions")) ? fs.readdirSync(join(STATE, "questions")) : [])
       .filter((f) => f.endsWith(".json"))
       .map((f) => readJson(join(STATE, "questions", f)))
       .filter((q) => q && !q.answer)
@@ -123,7 +122,7 @@ export function createCore() {
   // outbox messages the daemon gave up on. Read-only; the page renders this first.
   const needsYou = () => {
     const out = [];
-    for (const q of open())
+    for (const q of [...open()].sort((a, b) => Number(!!b.approve) - Number(!!a.approve) || a.at - b.at))
       out.push({
         kind: q.approve ? "approval" : "question",
         agent: q.agent,
