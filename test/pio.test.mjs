@@ -410,6 +410,27 @@ test("pio heal recycles an idle orchestrator when its project .pi/settings.json 
   assert.match(r.stdout, /recycle app/);
 });
 
+test("pio heal compares a symlinked settings.json target's mtime", () => {
+  const t = setup();
+  writeScript(join(t.bin, "hc"), HC_STUB);
+  writeScript(join(t.bin, "pi"), "exit 0");
+  const pi = sleeper(t.dir, { ORCH_NAME: "app" });
+  writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: pi, busy: false }));
+  writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t1", name: "app", state: "live" }] }));
+  writeFileSync(join(t.dir, "hc-get.json"), JSON.stringify({ pid: pi }));
+  writeFileSync(join(t.dir, "hc-kill.pid"), String(pi));
+  const target = join(t.dir, "settings-target.json");
+  writeFileSync(target, "{}");
+  const settings = join(t.home, ".pi", "agent", "settings.json");
+  mkdirSync(dirname(settings), { recursive: true });
+  symlinkSync(target, settings);
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  utimesSync(target, future, future);
+  const r = run(hcEnv(t), ["heal"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /recycle app/);
+});
+
 test("pio heal keeps an orchestrator started after mcp.json or settings.json changes as fresh", () => {
   const t = setup();
   writeScript(join(t.bin, "hc"), HC_STUB);

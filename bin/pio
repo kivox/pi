@@ -212,7 +212,7 @@ case "${1:-hq}" in
       newest=$bin_m
       for cfg in "$agent_mcp" "$agent_settings" "$R/$n/.pi/mcp.json" "$R/$n/.pi/settings.json"; do # pi reads mcp.json and settings.json only at session start
         [ -f "$cfg" ] || continue
-        m=$(stat -c %Y "$cfg" 2>/dev/null) || continue
+        m=$(stat -L -c %Y "$cfg" 2>/dev/null) || continue
         [ "$m" -gt "$newest" ] && newest=$m
       done
       in_hc=$(printf '%s\n' "$hc_live" | awk -F '\t' -v k="$n" '$1==k {print $2; exit}'); needs_migrate=false
