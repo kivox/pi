@@ -353,6 +353,25 @@ test("pio heal recycles an idle orchestrator when the global mcp.json is newer",
   assert.match(r.stdout, /recycle app/);
 });
 
+test("pio heal recycles an idle orchestrator when the global settings.json is newer", () => {
+  const t = setup();
+  writeScript(join(t.bin, "hc"), HC_STUB);
+  writeScript(join(t.bin, "pi"), "exit 0");
+  const pi = sleeper(t.dir, { ORCH_NAME: "app" });
+  writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: pi, busy: false }));
+  writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t1", name: "app", state: "live" }] }));
+  writeFileSync(join(t.dir, "hc-get.json"), JSON.stringify({ pid: pi }));
+  writeFileSync(join(t.dir, "hc-kill.pid"), String(pi));
+  const settings = join(t.home, ".pi", "agent", "settings.json");
+  mkdirSync(dirname(settings), { recursive: true });
+  writeFileSync(settings, "{}");
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  utimesSync(settings, future, future);
+  const r = run(hcEnv(t), ["heal"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /recycle app/);
+});
+
 test("pio heal recycles an idle orchestrator when its project .pi/mcp.json is newer", () => {
   const t = setup();
   writeScript(join(t.bin, "hc"), HC_STUB);
@@ -372,7 +391,7 @@ test("pio heal recycles an idle orchestrator when its project .pi/mcp.json is ne
   assert.match(r.stdout, /recycle app/);
 });
 
-test("pio heal keeps an orchestrator started after the mcp.json change as fresh", () => {
+test("pio heal recycles an idle orchestrator when its project .pi/settings.json is newer", () => {
   const t = setup();
   writeScript(join(t.bin, "hc"), HC_STUB);
   writeScript(join(t.bin, "pi"), "exit 0");
@@ -380,11 +399,35 @@ test("pio heal keeps an orchestrator started after the mcp.json change as fresh"
   writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: pi, busy: false }));
   writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t1", name: "app", state: "live" }] }));
   writeFileSync(join(t.dir, "hc-get.json"), JSON.stringify({ pid: pi }));
-  for (const mcp of [join(t.home, ".pi", "agent", "mcp.json"), join(t.R, "app", ".pi", "mcp.json")]) {
-    mkdirSync(dirname(mcp), { recursive: true });
-    writeFileSync(mcp, '{"mcpServers":{}}');
+  writeFileSync(join(t.dir, "hc-kill.pid"), String(pi));
+  const settings = join(t.R, "app", ".pi", "settings.json");
+  mkdirSync(dirname(settings), { recursive: true });
+  writeFileSync(settings, "{}");
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  utimesSync(settings, future, future);
+  const r = run(hcEnv(t), ["heal"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /recycle app/);
+});
+
+test("pio heal keeps an orchestrator started after mcp.json or settings.json changes as fresh", () => {
+  const t = setup();
+  writeScript(join(t.bin, "hc"), HC_STUB);
+  writeScript(join(t.bin, "pi"), "exit 0");
+  const pi = sleeper(t.dir, { ORCH_NAME: "app" });
+  writeFileSync(join(t.S, "live", "app.json"), JSON.stringify({ up: true, pid: pi, busy: false }));
+  writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t1", name: "app", state: "live" }] }));
+  writeFileSync(join(t.dir, "hc-get.json"), JSON.stringify({ pid: pi }));
+  for (const cfg of [
+    join(t.home, ".pi", "agent", "mcp.json"),
+    join(t.home, ".pi", "agent", "settings.json"),
+    join(t.R, "app", ".pi", "mcp.json"),
+    join(t.R, "app", ".pi", "settings.json"),
+  ]) {
+    mkdirSync(dirname(cfg), { recursive: true });
+    writeFileSync(cfg, cfg.endsWith("settings.json") ? "{}" : '{"mcpServers":{}}');
     const past = Math.floor(Date.now() / 1000) - 3600;
-    utimesSync(mcp, past, past);
+    utimesSync(cfg, past, past);
   }
   const r = run(hcEnv(t), ["heal"]);
   assert.equal(r.status, 0, r.stderr);

@@ -188,10 +188,12 @@ case "${1:-hq}" in
       else echo "      $n"; fi
     done
     "${PIO%/*}/avail" | head -1; "${PIO%/*}/seat" status | tail -1;;
-  heal) # Recycle only an idle orchestrator older than pi binary or the MCP configs (or still on legacy herdr when ORCH_TERM=hc). Busy ones keep running.
+  heal) # Recycle only an idle orchestrator older than pi binary, MCP configs or Pi settings (or still on legacy herdr when ORCH_TERM=hc). Busy ones keep running.
     bin=$(pi_path) || { echo "pio: pi not found; cannot compare orchestrator age to pi" >&2; exit 1; }
     bin_m=$(stat -L -c %Y "$bin"); rc=0
-    agent_mcp="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/mcp.json"
+    agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+    agent_mcp="$agent_dir/mcp.json"
+    agent_settings="$agent_dir/settings.json"
     hc_live=""
     if [ "$TERM_BACKEND" = hc ]; then
       hc_ok=false
@@ -208,7 +210,7 @@ case "${1:-hq}" in
       busy=$(jq -r '.busy // false' "$S/live/$n.json" 2>/dev/null) || busy=false
       start=$(stat -c %Y "/proc/$pid" 2>/dev/null) || { echo "gone $n"; continue; }
       newest=$bin_m
-      for cfg in "$agent_mcp" "$R/$n/.pi/mcp.json"; do # pi reads mcp.json only at session start
+      for cfg in "$agent_mcp" "$agent_settings" "$R/$n/.pi/mcp.json" "$R/$n/.pi/settings.json"; do # pi reads mcp.json and settings.json only at session start
         [ -f "$cfg" ] || continue
         m=$(stat -c %Y "$cfg" 2>/dev/null) || continue
         [ "$m" -gt "$newest" ] && newest=$m
