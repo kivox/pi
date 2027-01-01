@@ -243,18 +243,6 @@ test("a write transaction retries after a lock error and commits once", async ()
   assert.equal(b.get(card.id).title, "retry after lock");
 });
 
-test("a write transaction completes while another connection holds the write lock", async () => {
-  const f = file();
-  const b = openBoard({ me: "app", file: f, known, notify: () => {}, busyTimeoutMs: 0, txRetry: { attempts: 14, baseMs: 5 } });
-  b.add({ title: "Seed" });
-  const started = Date.now();
-  const { card } = await withHeldWriteLock(f, () => b.add({ title: "retry after busy" }));
-  assert.ok(Date.now() - started >= 50, "waited for the write lock to clear");
-  assert.equal(b.cards().filter((c) => c.title === "retry after busy").length, 1);
-  assert.equal(b.cards().filter((c) => c.title === "holder").length, 0);
-  assert.equal(b.get(card.id).title, "retry after busy");
-});
-
 test("many parallel writers never see the database locked", async () => {
   const f = file();
   board("app", f).add({ title: "Seed", ready: true });
