@@ -77,9 +77,10 @@ hc_find_any() { # NAME: any live local hc terminal for NAME (by name or orch lab
   [ -x "$HC" ] || return 1
   "$HC" ls --json 2>/dev/null | jq -r --arg n "$1" '.terminals[] | select(.state=="live" and (.address | contains("/") | not) and ((.labels.orch // "")==$n or .name==$n)) | .address' 2>/dev/null | head -1 | grep . || return 1
 }
-hc_clear_stale() { # NAME: kill any live hc terminal for NAME when it is not up
+hc_clear_stale() { # NAME: kill any live hc terminal for NAME when it is not up; always succeeds (start runs under set -e)
   local t; t=$(hc_find_any "$1" || true)
-  [ -n "$t" ] && { "$HC" kill "$t" >/dev/null 2>&1 || true; }
+  if [ -n "$t" ]; then "$HC" kill "$t" >/dev/null 2>&1 || true; fi
+  return 0
 }
 clear_restored() { # NAME WORKSPACE: closes tabs of NAME that run without the identity
   command -v herdr >/dev/null 2>&1 || return 0

@@ -183,6 +183,41 @@ test("pio up starts a terminal through hc even when herdr-server is down", () =>
   assert.equal(live.up, true);
 });
 
+test("pio fresh starts a terminal through hc when no live hc terminal exists", () => {
+  const t = setup();
+  writeScript(join(t.bin, "hc"), HC_STUB);
+  writeScript(join(t.bin, "herdr"), "exit 1");
+  writeScript(join(t.bin, "pi"), "exit 0");
+  sleeper(t.dir); // the process hc would start
+  const env = hcEnv(t);
+  const r = run(env, ["fresh", "app"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /app is up \(hc\)/);
+  const log = hcLog(t);
+  assert.doesNotMatch(log, /hc kill/);
+  assert.match(log, /hc run --bg --keep --no-parent --no-notify --outlive-parent --name app --cwd /);
+  assert.match(log, / run app --name app$/m);
+  const live = JSON.parse(readFileSync(join(t.S, "live", "app.json"), "utf8"));
+  assert.equal(live.up, true);
+});
+
+test("pio fresh clears a stale hc terminal before starting", () => {
+  const t = setup();
+  writeScript(join(t.bin, "hc"), HC_STUB);
+  writeScript(join(t.bin, "herdr"), "exit 1");
+  writeScript(join(t.bin, "pi"), "exit 0");
+  const stale = sleeper(t.dir, {});
+  writeFileSync(join(t.dir, "hc-ls.json"), JSON.stringify({ terminals: [{ address: "t9", name: "app", state: "live" }] }));
+  writeFileSync(join(t.dir, "hc-kill.pid"), String(stale));
+  const r = run(hcEnv(t), ["fresh", "app"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /app is up \(hc\)/);
+  const log = hcLog(t);
+  assert.match(log, /hc kill t9/);
+  assert.match(log, /hc run --bg --keep --no-parent --no-notify --outlive-parent --name app --cwd /);
+  assert.match(log, / run app --name app$/m);
+});
+
 test("pio status, read and down follow the ORCH_NAME terminal and not a stale hc one", () => {
   const t = setup();
   writeScript(join(t.bin, "hc"), HC_STUB);
